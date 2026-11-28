@@ -74,7 +74,8 @@ def test_rejected_login_logs_challenge_and_password_hint(caplog):
     failed = [r.getMessage() for r in caplog.records if "Login -" in r.getMessage()]
     assert len(failed) == 3
     assert all('algorithm="SHA256"' in m and "user=customer" in m for m in failed)
-    assert any("MD5 format" in r.getMessage() for r in caplog.records)
+    hint = [r.getMessage() for r in caplog.records if "MD5 format" in r.getMessage()]
+    assert len(hint) == 1 and "Settings > User Management" in hint[0]
     assert PASSWORD not in caplog.text
 
 

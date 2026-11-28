@@ -826,7 +826,8 @@ class FroniusV2(BaseInverter):
                     "[Inverter] Inverter rejects user/password (401). If the credentials "
                     "are correct: a password set before firmware 1.38.6 may still be "
                     "stored in the old MD5 format. Set the '%s' password once again in "
-                    "the inverter web interface and enter it here.",
+                    "the inverter web interface (Settings > User Management) and enter "
+                    "it here.",
                     self.user,
                 )
             raise RuntimeError(
