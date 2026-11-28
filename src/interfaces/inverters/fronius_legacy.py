@@ -18,7 +18,6 @@ import requests
 from ..base_inverter import BaseInverter  # pylint: disable=relative-beyond-top-level
 
 logger = logging.getLogger("__main__").getChild("FroniusLegacy")
-logger.setLevel(logging.INFO)
 logger.info("[Inverter] Loading Fronius Legacy interface")
 
 

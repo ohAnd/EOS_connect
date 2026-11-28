@@ -12,7 +12,6 @@ import requests
 from ..base_inverter import BaseInverter  # pylint: disable=relative-beyond-top-level
 
 logger = logging.getLogger("__main__").getChild("FroniusV2")
-logger.setLevel(logging.INFO)
 logger.info("[Inverter] Loading Fronius GEN24 V2 interface")
 
 
@@ -806,13 +805,31 @@ class FroniusV2(BaseInverter):
                 self.login_attempts = 0
                 return
 
-            logger.error("[Inverter] Login -%d- failed, Response: %s", i, response)
-            logger.error("[Inverter] Response-raw: %s", response.raw)
+            # The challenge carries realm, algorithm and nonce, never the password
+            logger.error(
+                "[Inverter] Login -%d- failed, Response: %s | user=%s auth=%s | challenge=%s",
+                i,
+                response,
+                self.user,
+                self.algorithm,
+                response.headers.get("X-WWW-Authenticate", ""),
+            )
             if self.subsequent_login:
                 logger.info("[Inverter] Retrying login in 10 seconds")
                 time.sleep(10)
         if self.login_attempts >= 3:
             logger.info("[Inverter] Login failed 3 times .. aborting")
+            if response.status_code == 401 and self.algorithm == "SHA256":
+                # A password set before firmware 1.38.6 may still be stored as an MD5
+                # hash. No MD5 fallback here, the user is pointed to resetting it (#398).
+                logger.error(
+                    "[Inverter] Inverter rejects user/password (401). If the credentials "
+                    "are correct: a password set before firmware 1.38.6 may still be "
+                    "stored in the old MD5 format. Set the '%s' password once again in "
+                    "the inverter web interface (Settings > User Management) and enter "
+                    "it here.",
+                    self.user,
+                )
             raise RuntimeError(
                 "[Inverter] Login failed repeatedly .. wrong credentials?"
             )

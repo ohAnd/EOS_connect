@@ -268,6 +268,26 @@ KeyError: 0</code></pre>
                             it is logged. Log excerpts from this message are safe to paste into a
                             bug report.</p>
 
+                        <h3 id="tb-fronius-login">The Fronius inverter rejects the login</h3>
+                        <p><strong>Symptom:</strong> on startup the log shows three rejected
+                            logins in a row, then gives up:</p>
+                        <pre><code>[Inverter] Login -0- failed, Response: &lt;Response [401]&gt; | user=customer auth=SHA256 | challenge=Digest realm="Webinterface area", ...
+[Inverter] Login failed 3 times .. aborting
+[Inverter] Inverter rejects user/password (401). If the credentials are correct: a password
+  set before firmware 1.38.6 may still be stored in the old MD5 format. ...</code></pre>
+                        <p><strong>Fix:</strong> check user and password under <em>Settings
+                                &rsaquo; Inverter</em> first &mdash; EOS Connect uses the password
+                            exactly as entered, a space copied along with it included. If both are
+                            right, set the <code>customer</code> password once more in the
+                            inverter's own web interface under <em>Settings &rsaquo; User
+                                Management</em> and enter the new one in EOS Connect.</p>
+                        <p>From firmware 1.38.6 on, EOS Connect signs the login with SHA256 only.
+                            A password that was last set on older firmware can still be stored in
+                            the MD5 format on the inverter, and then never matches; setting it again
+                            stores it the current way. The challenge in the log line carries realm,
+                            algorithm and a one-time nonce, never the password, so the excerpt is
+                            safe to paste into a bug report.</p>
+
                         <h3 id="tb-evcc-price-partial">EVCC supplies only part of the day</h3>
                         <p><strong>What you see:</strong> with <code>price.source</code> set to
                             <code>evcc</code>, the log reports fewer rates than the 48-hour horizon
