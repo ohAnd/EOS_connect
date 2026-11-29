@@ -289,3 +289,81 @@ class TestPvPlausibilityWarning:
 
         assert first == 1
         assert caplog.text.count("interpreted as") == 1
+
+
+class TestHeliosForecastViaHomeAssistant:
+    """
+    Issue #377: Helios Forecast read straight from Home Assistant, no template.
+
+    Helios hangs its curve on ``sensor.helios_forecast_power_now`` as the
+    ``forecast`` attribute: one point every 15 minutes from local midnight for seven
+    days, predicted power in W plus a P10/P90 band. Pointing the timeseries source
+    at ``/api/states/<entity>`` with ``data_path: attributes.forecast`` and
+    ``value_unit: W`` is the whole configuration.
+    """
+
+    URL = "http://homeassistant:8123/api/states/sensor.helios_forecast_power_now"
+
+    @staticmethod
+    def _ha_state(watts_at):
+        base = midnight_today_utc()
+        forecast = []
+        for i in range(7 * 96):
+            start = base + timedelta(minutes=15 * i)
+            watts = watts_at(start.hour)
+            forecast.append(
+                {
+                    "datetime": start.isoformat(),
+                    "watts": watts,
+                    "p10": watts * 0.8 if i % 2 else None,
+                    "p90": watts * 1.1 if i % 2 else None,
+                }
+            )
+        return {
+            "entity_id": "sensor.helios_forecast_power_now",
+            "state": "0",
+            "attributes": {"forecast": forecast, "unit_of_measurement": "W"},
+        }
+
+    def _fetch(self, time_frame_base):
+        source_config = {
+            "source": "timeseries",
+            "data_url": self.URL,
+            "data_path": "attributes.forecast",
+            "value_unit": "W",
+            "data_token": "ha-long-lived-token",
+        }
+        pv = make_pv_interface(source_config, time_frame_base=time_frame_base)
+        pv.configuration_valid = True
+        response = MagicMock()
+        response.raise_for_status.return_value = None
+        response.json.return_value = self._ha_state(
+            lambda hour: 2000.0 if 10 <= hour < 14 else 0.0
+        )
+        with patch("requests.get", return_value=response) as mock_get:
+            values = pv.get_summarized_pv_forecast()
+        return values, mock_get
+
+    def test_hourly_slots_get_the_energy_of_each_hour(self):
+        values, mock_get = self._fetch(TIME_FRAME_BASE_HOURLY)
+
+        assert mock_get.call_args.args[0] == self.URL
+        assert len(values) == 48
+        assert values[9] == pytest.approx(0.0)
+        assert values[10:14] == pytest.approx([2000.0] * 4)
+        assert values[34:38] == pytest.approx([2000.0] * 4)  # tomorrow
+        assert sum(values) == pytest.approx(16000.0)  # two days, days 3-7 ignored
+
+    def test_quarter_hourly_slots_get_a_quarter_of_the_power(self):
+        values, _ = self._fetch(TIME_FRAME_BASE_15MIN)
+
+        assert len(values) == 192
+        assert values[39] == pytest.approx(0.0)
+        assert values[40] == pytest.approx(500.0)  # 2000 W for 15 min
+        assert sum(values) == pytest.approx(16000.0)
+
+    def test_the_token_is_sent_as_bearer(self):
+        _, mock_get = self._fetch(TIME_FRAME_BASE_HOURLY)
+
+        headers = mock_get.call_args.kwargs.get("headers", {})
+        assert headers.get("Authorization") == "Bearer ha-long-lived-token"
