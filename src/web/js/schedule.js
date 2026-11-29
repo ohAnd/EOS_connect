@@ -41,7 +41,7 @@ class ScheduleManager {
         const slot = Slots.payloadSlot(data_response, timeFrameBase, serverTime);
         const perHour = Slots.slotsPerHour(timeFrameBase);
         const firstHour = Math.floor(slot / perHour);
-        const evoptInCharge = data_controls["used_optimization_source"] === "evopt";
+        const evoptInCharge = ChartManager.horizonStartsNow(data_controls);
 
         const maxChargeW = ChartManager.maxChargePowerW(data_request);
         const acChargeWh = data_response["ac_charge"].map(value => value * maxChargeW);

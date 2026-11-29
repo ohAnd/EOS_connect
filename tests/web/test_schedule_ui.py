@@ -72,7 +72,7 @@ def test_the_table_shows_the_charge_in_the_hour_the_chart_does(page):
 
 # --- the rows, before they are drawn ----------------------------------------------------
 
-def _rows(page, ac_charge, current_slot=70, base=900):
+def _rows(page, ac_charge, current_slot=70, base=900, source="eos"):
     slots = 192 if base == 900 else 48
     remaining = slots - current_slot
     payload = {
@@ -91,7 +91,7 @@ def _rows(page, ac_charge, current_slot=70, base=900):
                 "Einnahmen_Euro_pro_Stunde": [0.0] * remaining,
             },
         },
-        "controls": {"used_time_frame_base": base, "used_optimization_source": "eos"},
+        "controls": {"used_time_frame_base": base, "used_optimization_source": source},
     }
     return page.evaluate(
         """(p) => ScheduleManager.buildRows(p.request, p.response, p.controls)
@@ -127,3 +127,14 @@ def test_an_hourly_install_is_not_folded(page):
     assert len(rows) == 24
     assert rows[0]["label"] == "17:00"
     assert rows[0]["expense"] == pytest.approx(0.01)
+
+
+@pytest.mark.parametrize("source", ["evopt", "local_evopt"])
+def test_under_either_evopt_the_first_row_shows_the_time_of_the_run(page, source):
+    """Both start their horizon now, as the chart already shows; the rest stay on the hour."""
+    rows = _rows(page, [0.0] * 192, source=source)
+    assert [row["label"] for row in rows[:2]] == ["17:39", "18:00"]
+
+
+def test_under_eos_the_first_row_is_the_full_hour(page):
+    assert _rows(page, [0.0] * 192)[0]["label"] == "17:00"

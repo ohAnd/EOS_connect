@@ -36,6 +36,20 @@ class ChartManager {
     }
 
     /**
+     * Whether the optimizer's horizon starts at the current time.
+     *
+     * Both the remote ("evopt") and the built-in ("local_evopt") EVopt solver start
+     * there rather than at a slot boundary, so the first entry is labelled with the
+     * time of the run. The chart and the schedule both ask here.
+     *
+     * @param {Object} controls - the controls payload
+     * @returns {boolean}
+     */
+    static horizonStartsNow(controls) {
+        return ["evopt", "local_evopt"].includes(controls["used_optimization_source"]);
+    }
+
+    /**
      * Two sets of managed-load schedules as one, summed per slot.
      *
      * The solver's placements and the forecast contributions are disjoint by design -
@@ -138,11 +152,7 @@ class ChartManager {
         const slot = Slots.payloadSlot(data_response, timeFrameBase, serverTime);
         const length = result["Last_Wh_pro_Stunde"].length;
         const align = series => Slots.alignToAxis(series, slot, length, timeFrameBase);
-        // Both the remote ("evopt") and the built-in ("local_evopt") EVopt solver
-        // start their horizon at the current time rather than at a slot boundary.
-        const evoptInCharge = ["evopt", "local_evopt"].includes(
-            data_controls["used_optimization_source"]
-        );
+        const evoptInCharge = ChartManager.horizonStartsNow(data_controls);
 
         // Slot starts in the user's zone. Under EVopt the first entry starts now.
         const starts = Array.from({ length }, (_, i) =>
