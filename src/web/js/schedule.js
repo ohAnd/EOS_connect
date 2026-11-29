@@ -4,6 +4,9 @@
  * Extracted from legacy index.html
  */
 
+/** The second icon shown next to an EVCC mode in the first row. */
+const EVCC_MODE_PLANNED_ICON = { 3: 1, 4: 2, 5: 2, 6: 0 };
+
 class ScheduleManager {
     constructor() {
         console.log('[ScheduleManager] Initialized');
@@ -17,152 +20,92 @@ class ScheduleManager {
     }
 
     /**
-     * Folds 15-min slots into hours, aggregating each hour with `reduceHour`.
+     * The table's rows: one per clock hour, the next 24 hours.
      *
-     * Two layouts arrive here. The control arrays (`ac_charge`,
-     * `discharge_allowed`, `dc_charge`) start at local midnight: pass
-     * `full = true` and every four slots from index 0 are one clock hour, so
-     * hour h is slots 4h..4h+3. The `result` arrays start at the current slot:
-     * with `full = false` the first hour takes only the quarters left in the
-     * hour of `baseTimestamp`, and full hours follow.
+     * Pure: no DOM, no globals. At 15-minute resolution the slots are folded into
+     * clock hours. The `result` arrays start at the response's slot and the control
+     * arrays (`ac_charge`, `discharge_allowed`, `dc_charge`) at midnight, so each is
+     * folded from its own start (#374) and the control arrays are indexed from the
+     * response's hour.
      *
-     * @param {Array<number>} dataArray - 15-min slot values.
-     * @param {string|Date} baseTimestamp - when the first slot of a `result` array starts.
-     * @param {boolean} full - true for an array anchored at midnight.
-     * @param {function(Array<number>): number} reduceHour - aggregates one hour's slots.
-     * @returns {Array<number>} one value per hour.
+     * @param {Object} data_request - the optimize request
+     * @param {Object} data_response - the optimize response
+     * @param {Object} data_controls - the controls payload
+     * @param {Object|null} priceInfo - price_info.json
+     * @returns {Array<Object>} rows, see the map below
      */
-    foldQuartersToHours(dataArray, baseTimestamp, full, reduceHour) {
-        var i = 0;
-        var hourlyData = [];
-        if (!full) {
-            var baseMinute = new Date(baseTimestamp).getMinutes();
-            // How many quarters left in the current hour (including the current one)
-            var quartersLeft = Math.ceil((60 - baseMinute) / 15);
-            if (quartersLeft > 0 && dataArray.length >= quartersLeft) {
-                hourlyData.push(reduceHour(dataArray.slice(0, quartersLeft)));
-                i = quartersLeft;
-            }
-        }
-        for (; i < dataArray.length; i += 4) {
-            var chunk = dataArray.slice(i, i + 4);
-            if (chunk.length > 0) {
-                hourlyData.push(reduceHour(chunk));
-            }
-        }
-        return hourlyData;
-    }
+    static buildRows(data_request, data_response, data_controls, priceInfo = null) {
+        const result = data_response["result"];
+        const timeFrameBase = data_controls["used_time_frame_base"];
+        const serverTime = new Date(data_response["timestamp"]);
+        const slot = Slots.payloadSlot(data_response, timeFrameBase, serverTime);
+        const perHour = Slots.slotsPerHour(timeFrameBase);
+        const firstHour = Math.floor(slot / perHour);
+        const evoptInCharge = ChartManager.horizonStartsNow(data_controls);
 
-    /**
-     * Converts 15-min interval data to hourly averages.
-     * See foldQuartersToHours for `baseTimestamp` and `full`.
-     * @returns {Array<number>} Array of hourly averages.
-     */
-    convertQuarterlyToHourly(dataArray, baseTimestamp, full = false) {
-        return this.foldQuartersToHours(dataArray, baseTimestamp, full,
-            chunk => chunk.reduce((a, b) => a + b, 0) / chunk.length);
-    }
+        const maxChargeW = ChartManager.maxChargePowerW(data_request);
+        const acChargeWh = data_response["ac_charge"].map(value => value * maxChargeW);
 
-    /**
-     * Converts 15-min interval data to hourly sums.
-     * See foldQuartersToHours for `baseTimestamp` and `full`.
-     * @returns {Array<number>} Array of hourly sums.
-     */
-    convertQuarterlyToHourlySum(dataArray, baseTimestamp, full = false) {
-        return this.foldQuartersToHours(dataArray, baseTimestamp, full,
-            chunk => chunk.reduce((a, b) => a + b, 0));
+        const fromSlot = (series, reduce) =>
+            Slots.foldToHours(series, slot, timeFrameBase, reduce);
+        const fromMidnight = (series, reduce) =>
+            Slots.foldToHours(series, 0, timeFrameBase, reduce);
+        // Hourly data is used as it is - the flags are not normalised to 0/1 there.
+        const flags = series => (perHour > 1 ? fromMidnight(series, Slots.ANY) : series);
+
+        const price = fromSlot(result["Electricity_price"], Slots.MEAN);
+        const soc = fromSlot(result["akku_soc_pro_stunde"], Slots.MEAN);
+        const expense = fromSlot(result["Kosten_Euro_pro_Stunde"], Slots.SUM);
+        const income = fromSlot(result["Einnahmen_Euro_pro_Stunde"], Slots.SUM);
+        const acCharge = fromMidnight(acChargeWh, Slots.SUM);
+        const dischargeAllowed = flags(data_response["discharge_allowed"]);
+        const dcCharge = flags(data_response["dc_charge"] || []);
+
+        const forecastRow = priceInfo && priceInfo.forecast_start_index !== null
+            ? Slots.offsetFrom(priceInfo.forecast_start_index, slot, perHour)
+            : null;
+
+        return price.slice(0, 24).map((value, index) => {
+            const hour = firstHour + index;
+            const start = evoptInCharge && index === 0
+                ? serverTime
+                : Slots.slotStartTime(data_response, hour * perHour, timeFrameBase);
+            return {
+                label: Slots.hhmm(start),
+                // What a manual override's end time is compared against.
+                at: new Date(serverTime.getTime() + index * 3600 * 1000),
+                mode: acCharge[hour] ? 0 : (dischargeAllowed[hour] === 1 ? 2 : 1),
+                acChargeWh: acCharge[hour],
+                pvCharge: dcCharge.length > hour && dcCharge[hour] > 0,
+                price: value,
+                isForecast: forecastRow !== null && index >= forecastRow,
+                expense: Number(expense[index]),
+                income: Number(income[index]),
+                soc: Number(soc[index]),
+            };
+        });
     }
 
     /**
      * Show schedule for next 24 hours
      */
     showSchedule(data_request, data_response, data_controls, priceInfo = null) {
-        //console.log("------- showSchedule -------");
-        var serverTime = new Date(data_response["timestamp"]);
-        var discharge_allowed = data_response["discharge_allowed"];
-        var ac_charge = data_response["ac_charge"];
-        var dc_charge = data_response["dc_charge"] || [];
-        var pv_charge_ctrl_enabled = (data_controls["current_states"] &&
-            data_controls["current_states"]["pv_battery_charge_control_enabled"]) || false;
-        var inverter_mode_num = data_controls["current_states"]["inverter_mode_num"];
-        var manual_override_active = data_controls["current_states"]["override_active"];
-        var manual_override_active_until = data_controls["current_states"]["override_end_time"];
-        var max_charge_power_w = data_request["pv_akku"] && data_request["pv_akku"].hasOwnProperty("max_ladeleistung_w") ? data_request["pv_akku"]["max_ladeleistung_w"] : data_request["pv_akku"] ? data_request["pv_akku"]["max_charge_power_w"] : 0;
+        const states = data_controls["current_states"];
+        this.render(ScheduleManager.buildRows(data_request, data_response, data_controls, priceInfo), {
+            inverterMode: states["inverter_mode_num"],
+            overrideActive: states["override_active"],
+            overrideEnd: states["override_end_time"],
+            pvChargeControl: states["pv_battery_charge_control_enabled"] || false,
+        });
+    }
 
-        const time_frame_base = data_controls["used_time_frame_base"];
-        const evopt_in_charge = data_controls["used_optimization_source"] === "evopt";
-        // The hourly slot the response was produced in - the table's row 0.
-        // After the quarter-hourly arrays are folded to hours below, every
-        // index into them is hour-based, so fold the slot the same way.
-        var currentHour = Math.floor(
-            ChartManager.payloadSlot(data_response, time_frame_base, serverTime)
-            * time_frame_base / 3600
-        );
-
-        ac_charge = ac_charge.map((value, index) => value * max_charge_power_w);
-        var priceData = data_response["result"]["Electricity_price"];
-        var socData = data_response["result"]["akku_soc_pro_stunde"];
-        var expenseData = data_response["result"]["Kosten_Euro_pro_Stunde"];
-        var incomeData = data_response["result"]["Einnahmen_Euro_pro_Stunde"];
-
-        if (time_frame_base === 900) {
-            priceData = this.convertQuarterlyToHourly(
-                data_response["result"]["Electricity_price"],
-                data_response["timestamp"]
-            );
-            socData = this.convertQuarterlyToHourly(
-                data_response["result"]["akku_soc_pro_stunde"],
-                data_response["timestamp"]
-            );
-            expenseData = this.convertQuarterlyToHourlySum(
-                data_response["result"]["Kosten_Euro_pro_Stunde"],
-                data_response["timestamp"]
-            );
-            incomeData = this.convertQuarterlyToHourlySum(
-                data_response["result"]["Einnahmen_Euro_pro_Stunde"],
-                data_response["timestamp"]
-            );
-            // The control arrays start at midnight, unlike the result arrays
-            // above: fold them by clock hour, then index with currentHour.
-            ac_charge = this.convertQuarterlyToHourlySum(
-                ac_charge,
-                data_response["timestamp"],
-                true
-            );
-
-            // Transform discharge_allowed to hourly values (avg then round)
-            discharge_allowed = this.convertQuarterlyToHourly(
-                discharge_allowed,
-                data_response["timestamp"],
-                true
-            ).map(val => val > 0 ? 1 : 0);
-            // Transform dc_charge to hourly values (avg then round)
-            dc_charge = this.convertQuarterlyToHourly(
-                dc_charge,
-                data_response["timestamp"],
-                true
-            ).map(val => val > 0 ? 1 : 0);
-        }
-
-        // Log price info for debugging
-        if (priceInfo && priceInfo.forecast_start_index !== null) {
-        }
-
-        // Adjust forecast_start_index for display
-        let adjustedForecastStartIndex = priceInfo ? priceInfo.forecast_start_index : null;
-        
-        if (adjustedForecastStartIndex !== null) {
-            if (time_frame_base === 900) {
-                // Convert from quarterly (15-min) index to hourly index
-                // 4 quarterly slots = 1 hour, so divide by 4
-                adjustedForecastStartIndex = Math.floor(adjustedForecastStartIndex / 4);
-            }
-
-            // forecast_start_index is absolute (from midnight); the table rows
-            // are relative to the response's hourly slot computed above.
-            adjustedForecastStartIndex = Math.max(0, adjustedForecastStartIndex - currentHour);
-        }
-
+    /**
+     * Draw the rows into #discharge_scheduler.
+     *
+     * @param {Array<Object>} rows - from buildRows
+     * @param {Object} state - the inverter's live state
+     */
+    render(rows, state) {
         document.getElementById('schedule_currency_symbol').innerText = localization.currency_symbol;
         document.getElementById('price_minor_unit_label').innerText = `${localization.currency_minor_unit}/kWh`;
         document.querySelector('#discharge_scheduler .table-header .table-cell[title]').setAttribute(
@@ -170,46 +113,35 @@ class ScheduleManager {
             `Shows your cost (Pay) and income (Earn) for this time slot. Format: Pay / Earn in ${localization.currency_symbol}.`
         );
 
-        // clear all entries in div discharge_scheduler
-        var tableBody = document.querySelector("#discharge_scheduler .table-body");
+        const tableBody = document.querySelector("#discharge_scheduler .table-body");
         tableBody.innerHTML = '';
 
-        var soc_before = null;
+        let socBefore = null;
 
-        priceData.forEach((value, index) => {
-            if (index > 23) return;
-
-            var currentModeAtHour = (ac_charge[(index + currentHour)]) ? 0 : (discharge_allowed[(index + currentHour)] === 1) ? 2 : 1;
-
-            if ((index + 1) % 4 === 0 && (index + 1) !== 0) {
-                var row = document.createElement('div');
-                row.className = 'table-row';
-                row.style.borderBottom = "1px solid #707070";
-                row.style.height = "5px";
-                tableBody.appendChild(row); // Append the row to the table body
-                var row = document.createElement('div');
-                row.className = 'table-row';
-                row.style.height = "5px";
-                tableBody.appendChild(row); // Append the row to the table body
+        rows.forEach((entry, index) => {
+            // A gap after every fourth row.
+            if ((index + 1) % 4 === 0) {
+                const ruled = document.createElement('div');
+                ruled.className = 'table-row';
+                ruled.style.borderBottom = "1px solid #707070";
+                ruled.style.height = "5px";
+                tableBody.appendChild(ruled);
+                const spacer = document.createElement('div');
+                spacer.className = 'table-row';
+                spacer.style.height = "5px";
+                tableBody.appendChild(spacer);
             }
 
-            var row = document.createElement('div');
+            const row = document.createElement('div');
             row.className = 'table-row';
 
-            var cell1 = document.createElement('div');
+            const cell1 = document.createElement('div');
             cell1.className = 'table-cell';
-            const labelTime = new Date(serverTime.getTime() + (index * 60 * 60 * 1000));
-            if (evopt_in_charge && index === 0) {
-                cell1.innerHTML = labelTime.getHours().toString().padStart(2, '0') + ":" +
-                    labelTime.getMinutes().toString().padStart(2, '0');
-            } else {
-                cell1.innerHTML = labelTime.getHours().toString().padStart(2, '0') + ":00";
-            }
-
+            cell1.innerHTML = entry.label;
             cell1.style.textAlign = "right";
             row.appendChild(cell1);
 
-            var cell2 = document.createElement('div');
+            const cell2 = document.createElement('div');
             cell2.className = 'table-cell';
             const buttonDiv = document.createElement('div');
             buttonDiv.style.border = "1px solid #ccc";
@@ -219,85 +151,59 @@ class ScheduleManager {
             buttonDiv.style.display = "inline-block";
             buttonDiv.style.textAlign = "center";
 
-            // car charging override active
-            if (index === 0 && inverter_mode_num > 2) {
-                // override first hour - if eos connect overriding eos by evcc
-                buttonDiv.style.color = EOS_CONNECT_ICONS[inverter_mode_num].color;
-                if (inverter_mode_num === 3) { // MODE_AVOID_DISCHARGE_EVCC_FAST
-                    buttonDiv.innerHTML = " <i class='fa-solid " + EOS_CONNECT_ICONS[inverter_mode_num].icon + "'></i> <i class='fa-solid " + EOS_CONNECT_ICONS[1].icon + "'></i> ";
-                } else if (inverter_mode_num === 4) { // MODE_DISCHARGE_ALLOWED_EVCC_PV
-                    buttonDiv.innerHTML = " <i class='fa-solid " + EOS_CONNECT_ICONS[inverter_mode_num].icon + "'></i> <i class='fa-solid " + EOS_CONNECT_ICONS[2].icon + "'></i> ";
-                } else if (inverter_mode_num === 5) { //MODE_DISCHARGE_ALLOWED_EVCC_MIN_PV
-                    buttonDiv.innerHTML = " <i class='fa-solid " + EOS_CONNECT_ICONS[inverter_mode_num].icon + "'></i> <i class='fa-solid " + EOS_CONNECT_ICONS[2].icon + "'></i> ";
-                } else if (inverter_mode_num === 6) { //MODE_CHARGE_FROM_GRID_EVCC_FAST
-                    buttonDiv.innerHTML = " <i class='fa-solid " + EOS_CONNECT_ICONS[inverter_mode_num].icon + "'></i> <i class='fa-solid " + EOS_CONNECT_ICONS[0].icon + "'></i> ";
+            const icon = mode => "<i class='fa-solid " + EOS_CONNECT_ICONS[mode].icon + "'></i>";
+            if (index === 0 && state.inverterMode > 2) {
+                // EOS Connect overrides the plan for the e-car (EVCC) in the first row.
+                buttonDiv.style.color = EOS_CONNECT_ICONS[state.inverterMode].color;
+                const planned = EVCC_MODE_PLANNED_ICON[state.inverterMode];
+                if (planned !== undefined) {
+                    buttonDiv.innerHTML = " " + icon(state.inverterMode) + " " + icon(planned) + " ";
                 }
-            }
-            // 30 minutes in seconds = 30 * 60 = 1800
-            else if (manual_override_active && (manual_override_active_until - (labelTime.getTime() / 1000)) > -(45 * 60)) {
-                buttonDiv.style.color = EOS_CONNECT_ICONS[inverter_mode_num].color;
-                buttonDiv.innerHTML = "<i style='color:orange;' class='fa-solid fa-triangle-exclamation'></i> <i class='fa-solid " + EOS_CONNECT_ICONS[inverter_mode_num].icon + "'></i>";
+            } else if (state.overrideActive && (state.overrideEnd - (entry.at.getTime() / 1000)) > -(45 * 60)) {
+                buttonDiv.style.color = EOS_CONNECT_ICONS[state.inverterMode].color;
+                buttonDiv.innerHTML = "<i style='color:orange;' class='fa-solid fa-triangle-exclamation'></i> " + icon(state.inverterMode);
             } else {
-                buttonDiv.style.color = EOS_CONNECT_ICONS[currentModeAtHour].color;
-                buttonDiv.innerHTML += "<i class='fa-solid " + EOS_CONNECT_ICONS[currentModeAtHour].icon + "'></i>";
-                if (ac_charge[(index + currentHour)]) {
-                    buttonDiv.innerHTML += " <span style='font-size: xx-small;'>" + (ac_charge[(index + currentHour)] / 1000).toFixed(1) + " kWh</span>";
+                buttonDiv.style.color = EOS_CONNECT_ICONS[entry.mode].color;
+                buttonDiv.innerHTML += icon(entry.mode);
+                if (entry.acChargeWh) {
+                    buttonDiv.innerHTML += " <span style='font-size: xx-small;'>" + (entry.acChargeWh / 1000).toFixed(1) + " kWh</span>";
                     buttonDiv.style.padding = "0 10px";
                     buttonDiv.style.width = "";
-                } else {
-                    // PV charge indicator: only shown when pv_battery_charge_control_enabled
-                    if (pv_charge_ctrl_enabled) {
-                        const pvIdx = index + currentHour;
-                        const pvChargeActive = dc_charge.length > pvIdx && dc_charge[pvIdx] > 0;
-                        buttonDiv.innerHTML += pvChargeActive
-                            ? " <i class='fa-solid fa-solar-panel' title='PV charging battery' style='font-size:xx-small; color:#FFA500;'></i>"
-                            : " <i class='fa-solid fa-solar-panel' title='No PV charging planned' style='font-size:xx-small; opacity:0.2;'></i>";
-                    }
+                } else if (state.pvChargeControl) {
+                    buttonDiv.innerHTML += entry.pvCharge
+                        ? " <i class='fa-solid fa-solar-panel' title='PV charging battery' style='font-size:xx-small; color:#FFA500;'></i>"
+                        : " <i class='fa-solid fa-solar-panel' title='No PV charging planned' style='font-size:xx-small; opacity:0.2;'></i>";
                 }
             }
-
-            // prep SOC cell
-            const socVal = Number(socData[index]);
-            const socStr = socVal.toFixed(1);
-            const socColor = (soc_before !== null && socVal > soc_before) ? 'darkgrey' : (soc_before !== null && socVal < soc_before) ? 'white' : 'lightgray';
-
-            // store for next iteration
-            soc_before = socVal; // store for next iteration
-
-            // prep expensse / income cell
-            const expenseVal = Number(expenseData[index]);
-            const incomeVal = Number(incomeData[index]);
-            const expenseStr = expenseVal.toFixed(2);
-            const incomeStr = incomeVal.toFixed(2);
-            const expenseColor = expenseVal >= 0.005 ? 'lightgray' : 'rgba(131, 131, 131, 1)';
-            const incomeColor = incomeVal >= 0.005 ? 'lightgray' : 'rgba(131, 131, 131, 1)';
-            const in_out_text = `<span style="color: ${expenseColor}">${expenseStr}</span> / <span style="color: ${incomeColor}">${incomeStr}</span>`;
-
             cell2.appendChild(buttonDiv);
             cell2.style.textAlign = "center";
             row.appendChild(cell2);
 
-            var cell3 = document.createElement('div');
+            const cell3 = document.createElement('div');
             cell3.className = 'table-cell';
-            cell3.innerHTML = (priceData[index] * 100000).toFixed(1);
+            cell3.innerHTML = (entry.price * 100000).toFixed(1);
             cell3.style.textAlign = "center";
-            
-            // Apply gray color to forecasted prices
-            if (adjustedForecastStartIndex !== null && index >= adjustedForecastStartIndex) {
-                cell3.style.color = 'rgba(131, 131, 131, 1)';  // Darker gray for forecasted prices
+            if (entry.isForecast) {
+                cell3.style.color = 'rgba(131, 131, 131, 1)';
             }
-            
             row.appendChild(cell3);
 
-            var cell4 = document.createElement('div');
+            const dim = value => (value >= 0.005 ? 'lightgray' : 'rgba(131, 131, 131, 1)');
+            const cell4 = document.createElement('div');
             cell4.className = 'table-cell';
-            cell4.innerHTML = in_out_text;
+            cell4.innerHTML = `<span style="color: ${dim(entry.expense)}">${entry.expense.toFixed(2)}</span> / ` +
+                `<span style="color: ${dim(entry.income)}">${entry.income.toFixed(2)}</span>`;
             cell4.style.textAlign = "center";
             row.appendChild(cell4);
 
-            var cell5 = document.createElement('div');
+            // SOC: brighter while it falls, darker while it rises.
+            const socColor = socBefore === null ? 'lightgray'
+                : entry.soc > socBefore ? 'darkgrey'
+                : entry.soc < socBefore ? 'white' : 'lightgray';
+            socBefore = entry.soc;
+            const cell5 = document.createElement('div');
             cell5.className = 'table-cell';
-            cell5.innerHTML = '<span style="color: ' + socColor + '">' + socStr + '</span>';
+            cell5.innerHTML = '<span style="color: ' + socColor + '">' + entry.soc.toFixed(1) + '</span>';
             cell5.style.textAlign = "center";
             row.appendChild(cell5);
 

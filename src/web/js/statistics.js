@@ -28,33 +28,25 @@ class StatisticsManager {
         let feed_in_data = data_response["result"]["Netzeinspeisung_Wh_pro_Stunde"];
         // The result arrays start at the response's slot; "rest of today" is
         // counted from the backend's absolute slot, not a browser clock.
-        const responseSlot = ChartManager.payloadSlot(
+        const responseSlot = Slots.payloadSlot(
             data_response,
             time_frame_base,
             new Date(data_response["timestamp"])
         );
 
-        if (time_frame_base === 3600) {
-            // Hourly: first value is current hour, then next hours up to 23:00
-            yield_today = data_request["ems"]["pv_prognose_wh"].slice(0, 24).reduce((acc, value) => acc + value, 0) / 1000;
-            yield_tomorrow = data_request["ems"]["pv_prognose_wh"].slice(24, 48).reduce((acc, value) => acc + value, 0) / 1000;
+        if (time_frame_base === 900 || time_frame_base === 3600) {
+            // pv_prognose_wh is two days from midnight; the result arrays start at
+            // the response's slot, so "rest of today" is what is left of day one.
+            const slotsPerDay = Slots.slotsPerDay(time_frame_base);
+            const pv = data_request["ems"]["pv_prognose_wh"];
+            const sum = values => values.reduce((acc, value) => acc + value, 0);
+            yield_today = sum(pv.slice(0, slotsPerDay)) / 1000;
+            yield_tomorrow = sum(pv.slice(slotsPerDay, 2 * slotsPerDay)) / 1000;
 
-            // expense_data[0] = current hour, expense_data[1] = next hour, etc.
-            const remainingToday = Math.max(0, 24 - responseSlot);
-            expense_today = expense_data.slice(0, remainingToday).reduce((acc, value) => acc + value, 0).toFixed(2);
-            income_today = income_data.slice(0, remainingToday).reduce((acc, value) => acc + value, 0).toFixed(2);
-            feed_in_today = feed_in_data.slice(0, remainingToday).reduce((acc, value) => acc + value, 0) / 1000;
-        } else if (time_frame_base === 900) {
-            // 15-min: first value is current quarter, then next quarters up to 23:45
-            yield_today = data_request["ems"]["pv_prognose_wh"].slice(0, 96).reduce((acc, value) => acc + value, 0) / 1000;
-            yield_tomorrow = data_request["ems"]["pv_prognose_wh"].slice(96, 192).reduce((acc, value) => acc + value, 0) / 1000;
-
-            // expense_data[0] = current quarter, expense_data[1] = next quarter, etc.
-            const remainingToday = Math.max(0, 96 - responseSlot);
-            expense_today = expense_data.slice(0, remainingToday).reduce((acc, value) => acc + value, 0).toFixed(2);
-            income_today = income_data.slice(0, remainingToday).reduce((acc, value) => acc + value, 0).toFixed(2);
-            feed_in_today = feed_in_data.slice(0, remainingToday).reduce((acc, value) => acc + value, 0) / 1000;
-
+            const remainingToday = Math.max(0, slotsPerDay - responseSlot);
+            expense_today = sum(expense_data.slice(0, remainingToday)).toFixed(2);
+            income_today = sum(income_data.slice(0, remainingToday)).toFixed(2);
+            feed_in_today = sum(feed_in_data.slice(0, remainingToday)) / 1000;
         } else {
             // Fallback: use all as today
             yield_today = data_request["ems"]["pv_prognose_wh"].reduce((acc, value) => acc + value, 0) / 1000;
@@ -152,8 +144,8 @@ class StatisticsManager {
             // array length: an hourly install publishes a 48-value two-day horizon, which
             // read as "48 slots per day" would double every "today" total and push
             // "tomorrow" past the end of the array.
-            const slotsPerHour = Math.max(1, Math.round(3600 / (Number(pa.used_time_frame_base) || 3600)));
-            const slotsPerDay = 24 * slotsPerHour;
+            const slotsPerHour = Slots.slotsPerHour(pa.used_time_frame_base);
+            const slotsPerDay = Slots.slotsPerDay(pa.used_time_frame_base);
 
             /** Sum one timeframe of one day from a Wh-per-slot array, returning kWh. */
             const sumTimeframe = (arr, dayIndex, timeframeId) => {

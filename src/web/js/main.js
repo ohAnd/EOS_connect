@@ -12,7 +12,7 @@
 * SLOT INDEXING: never derived from a clock. The backend publishes the
 * authoritative "current_slot" and "anchor" in the controls payload and the
 * optimize response; everything that indexes a midnight-anchored array reads
-* them via ChartManager.payloadSlot()/slotStartTime(). getHours() runs in the
+* them via Slots.payloadSlot()/slotStartTime(). getHours() runs in the
 * BROWSER's zone and is one slot off on DST days - labels only.
 *
 * This allows users in different timezones to see when events happen in their local time
@@ -542,9 +542,7 @@ async function init() {
         const { request: data_request, response: data_response, controls: data_controls, priceInfo: data_priceInfo } = allData;
 
         // Extract max_charge_power_w from request data
-        max_charge_power_w = data_request["pv_akku"] && data_request["pv_akku"].hasOwnProperty("max_ladeleistung_w")
-            ? data_request["pv_akku"]["max_ladeleistung_w"]
-            : data_request["pv_akku"] ? data_request["pv_akku"]["max_charge_power_w"] : 0;
+        max_charge_power_w = ChartManager.maxChargePowerW(data_request);
 
         // localization settings from server
         localization["currency"] = data_controls["localization"]["currency"] || "EUR*";

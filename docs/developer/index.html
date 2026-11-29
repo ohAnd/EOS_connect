@@ -1112,6 +1112,15 @@ docs: update MQTT topic table</code></pre>
                     <p>Two directories are easy to confuse. <code>src/web/</code> is the application's own
                         dashboard and settings UI, served by Flask from the running process.
                         <code>docs/</code> is this GitHub Pages site. They share no assets and no CSS.</p>
+                    <p>In the dashboard, everything that maps the optimizer's slots to clock time goes through
+                        <code>src/web/js/slots.js</code>: the current slot (<code>payloadSlot</code>), a slot's
+                        start (<code>slotStartTime</code>, from the payload's <code>anchor</code>), the rotation
+                        of a midnight-based array onto the chart's axis (<code>alignToAxis</code>) and the folding
+                        of quarter-hours into clock hours (<code>foldToHours</code>). The chart and the schedule
+                        first build plain per-slot series (<code>ChartManager.buildSlotSeries</code>,
+                        <code>ScheduleManager.buildRows</code>) and only then draw them, so both can be tested
+                        without a canvas or DOM. A view that does this arithmetic itself drifts from the others
+                        by a slot, so new views use these helpers too.</p>
                 </div>
 
                 <div class="content-section">
