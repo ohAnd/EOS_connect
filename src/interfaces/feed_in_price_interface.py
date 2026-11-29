@@ -51,6 +51,7 @@ except ImportError:  # imported as src.interfaces (tests)
 from .forecast_metadata import ForecastMetadataMixin
 from .price_interface import (
     STROMLIGNING_HEADERS,
+    STROMLIGNING_RESOLUTION_MINUTES,
     fill_price_gaps,
     stromligning_forecast_marker,
 )
@@ -71,7 +72,6 @@ logger.info("[FEEDIN-IF] loading module")
 ELPRIS_API_BASE = "https://www.elprisenligenu.dk/api/v1/prices"
 AKKUDOKTOR_API_PRICES = "https://api.akkudoktor.net/prices"
 STROMLIGNING_PRODUCTION_API = "https://stromligning.dk/api/prices/production"
-STROMLIGNING_RESOLUTION_MINUTES = {"15m": 15, "30m": 30, "1h": 60, "60m": 60}
 
 # Currency each source serves, where the source itself decides it. Sources the
 # user configures the unit for (fixed, evcc, timeseries) are left out on purpose:
