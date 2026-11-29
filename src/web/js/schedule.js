@@ -191,8 +191,8 @@ class ScheduleManager {
                     buttonDiv.style.width = "";
                 } else if (state.pvChargeControl) {
                     buttonDiv.innerHTML += entry.pvCharge
-                        ? " <i class='fa-solid fa-solar-panel' title='PV charging battery' style='font-size:xx-small; color:#FFA500;'></i>"
-                        : " <i class='fa-solid fa-solar-panel' title='No PV charging planned' style='font-size:xx-small; opacity:0.2;'></i>";
+                        ? " <i class='fa-solid fa-solar-panel' title='PV may charge the battery' style='font-size:xx-small; color:#FFA500;'></i>"
+                        : " <i class='fa-solid fa-solar-panel' title='PV goes to the grid, not the battery' style='font-size:xx-small; opacity:0.2;'></i>";
                 }
             }
             cell2.appendChild(buttonDiv);

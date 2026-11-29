@@ -580,7 +580,7 @@ curl -X POST "http://localhost:8081/api/backup/import?dry_run=1" \
                                 <tr>
                                     <td><code>control/eos_dc_charge_demand</code></td>
                                     <td>W</td>
-                                    <td>PV charge power the optimizer is asking for</td>
+                                    <td>PV charge power the battery may take; 0 where the plan sends PV to the grid instead</td>
                                 </tr>
                                 <tr>
                                     <td><code>control/eos_discharge_allowed</code></td>

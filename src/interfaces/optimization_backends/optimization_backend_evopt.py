@@ -864,6 +864,7 @@ class EVOptBackend:
         charging_power = full_arrays["charging_power"]
         discharging_power = full_arrays["discharging_power"]
         grid_import = full_arrays["grid_import"]
+        grid_export = full_arrays.get("grid_export") or []
 
         # Determine c_max and d_max (fallback to observed max)
         c_max = battery_params["c_max"]
@@ -911,8 +912,13 @@ class EVOptBackend:
 
                 ac_charge.append(max(0.0, min(1.0, frac)))
 
-                # dc_charge: 1 if charging, 0 otherwise
-                dc_charge.append(1.0 if cp > 0.0 else 0.0)
+                # dc_charge: may PV charge the battery? With PV charge control on
+                # this caps the real charge power, so 0 must mean the plan sends
+                # PV to the grid instead - not merely that it expects no surplus.
+                # A slot planned without export has nothing to protect: PV that
+                # turns out higher than forecast belongs in the battery.
+                ge = float(grid_export[i]) if i < len(grid_export) else 0.0
+                dc_charge.append(1.0 if cp > 0.0 or ge <= 1e-6 else 0.0)
             else:
                 ac_charge.append(0.0)
                 dc_charge.append(0.0)
