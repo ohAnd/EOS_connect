@@ -3053,6 +3053,27 @@
       "display_group": "Home Assistant"
     },
     {
+      "key": "mqtt.publish_forecast_series",
+      "type": "bool",
+      "default": false,
+      "section": "mqtt",
+      "level": "expert",
+      "description": "Publish the plan as time series (SOC, grid, load, PV, control, cost) - one retained JSON message per series under eos_connect/forecast/",
+      "labels": [
+        "restart_required"
+      ],
+      "help_url": "config-system.html#mqtt",
+      "validation": {},
+      "depends_on": {
+        "mqtt.enabled": [
+          true,
+          "enabled"
+        ]
+      },
+      "hot_reload": false,
+      "display_group": "Home Assistant"
+    },
+    {
       "key": "refresh_time",
       "type": "int",
       "default": 3,
