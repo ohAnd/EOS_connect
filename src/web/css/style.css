@@ -3,7 +3,7 @@
 @media (min-width: 769px) {
     #energyChart {
         width: 100% !important;
-        height: 90% !important;
+        height: 100% !important;
         display: block;
     }
     .content {
@@ -338,16 +338,31 @@ body {
     height: 80%;
 }
 
+/*
+ * The bottom row sits on the same four columns as the tiles above it: Schedule is as
+ * wide as one tile of a four-tile row, Optimization takes the other three. With the
+ * managed-loads tile the top row has five columns and Schedule keeps its width.
+ *
+ * Both boxes are flex columns, so the header and the content share the box's height
+ * instead of the content taking all of it and pushing the page a header taller than
+ * the screen.
+ */
 .left-box {
-    width: 75%;
+    flex: 1;
+    min-width: 0;
     margin: 10px;
     padding: 10px;
     border-radius: 10px;
     background-color: rgb(78, 78, 78);
+    display: flex;
+    flex-direction: column;
 }
 
 .right-box {
-    width: 24%;
+    /* A tile's share of the row (25%) less its 10px margin either side. */
+    box-sizing: border-box;
+    width: calc(25% - 20px);
+    flex: none;
     margin: 10px;
     padding: 10px;
     border-radius: 10px;
@@ -364,6 +379,77 @@ body {
     text-align: center;
     border-radius: 10px;
     position: relative;
+}
+
+/* Badges and switches at the right edge of a panel header, side by side */
+.header_actions {
+    position: absolute;
+    top: 10px;
+    right: 10px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.header_actions>.header_notification {
+    position: static;
+}
+
+/* A header too narrow to lay its actions over the title puts them beside it. */
+.header_with_actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.header_with_actions>.header_title {
+    flex: 1;
+    min-width: 0;
+}
+
+.header_with_actions>.header_actions {
+    position: static;
+    margin-top: 0;
+}
+
+/* "15 min | 1 h" switch in the chart and schedule headers */
+.view-resolution {
+    display: inline-flex;
+    border-radius: 5px;
+    overflow: hidden;
+    font-size: 0.65em;
+}
+
+.view-resolution[hidden] {
+    display: none;
+}
+
+.view-resolution button {
+    background-color: rgb(58, 58, 58);
+    color: lightgray;
+    border: none;
+    padding: 4px 7px;
+    font: inherit;
+    cursor: pointer;
+}
+
+.view-resolution .label-short {
+    display: none;
+}
+
+@media (max-width: 768px) {
+    .view-resolution .label-long {
+        display: none;
+    }
+
+    .view-resolution .label-short {
+        display: inline;
+    }
+}
+
+.view-resolution button.active {
+    background-color: rgb(200, 200, 200);
+    color: rgb(40, 40, 40);
 }
 
 .header_notification {
@@ -507,6 +593,17 @@ th {
     .right-box {
         width: auto;
         height: auto;
+        flex: none;
+    }
+
+    /*
+     * Stacked, nothing above the chart gives it a height, and Chart.js keeps whatever
+     * the canvas had: 150px on a fresh load, the landscape height after turning the
+     * phone. A height of its own makes both the same and lets the chart follow a turn.
+     */
+    .left-box>.content {
+        flex: none;
+        height: clamp(200px, 62vw, 70vh);
     }
 
     /* .right-box {
@@ -526,6 +623,17 @@ th {
 
     #mobileview_rotate {
         display: block;
+    }
+
+    /* One line like the other panels: the switch shrinks to a single badge with the
+       current resolution (a tap switches, view_resolution.js), and the last-run time
+       makes room for it. The countdown on the left stays. */
+    .view-resolution button:not(.active) {
+        display: none;
+    }
+
+    .header_actions #timestamp_last_run {
+        display: none;
     }
 }
 
@@ -580,6 +688,10 @@ th {
     font-style: italic;
     text-align: center;
     padding-bottom: 0.5em;
+    /* Stays in view while the 96 quarter-hour rows scroll underneath. */
+    position: sticky;
+    top: 0;
+    background-color: rgb(78, 78, 78);
 }
 
 .table-body .table-cell:first-child {
