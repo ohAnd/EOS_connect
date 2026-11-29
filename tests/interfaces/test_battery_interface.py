@@ -269,6 +269,26 @@ def test_set_min_soc_and_max_soc(default_config):
     assert bi.max_soc_set == 90  # Should be set to configured max
 
 
+def test_price_ct_per_kwh_matches_battery_overview(fast_battery_interface):
+    """The MQTT price uses the overview's unit: €/Wh * 100000 = ct/kWh."""
+    fast_battery_interface.price_euro_per_wh = 0.000123456
+    assert fast_battery_interface.get_price_ct_per_kwh() == 12.35
+
+
+def test_pv_share_is_none_without_price_calculation(fast_battery_interface):
+    """Without the dynamic price calculation there is no analysis to report."""
+    fast_battery_interface.price_handler.price_calculation_enabled = False
+    assert fast_battery_interface.get_pv_share() is None
+
+
+def test_pv_share_comes_from_the_last_analysis(fast_battery_interface):
+    """With the price calculation on, the PV share is the analysis ratio."""
+    handler = fast_battery_interface.price_handler
+    handler.price_calculation_enabled = True
+    handler.last_analysis_results = {**handler.last_analysis_results, "ratio": 73.4}
+    assert fast_battery_interface.get_pv_share() == 73.4
+
+
 def test_get_max_charge_power_dyn(default_config):
     """
     Test dynamic calculation of max charge power.

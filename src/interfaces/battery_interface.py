@@ -573,6 +573,21 @@ class BatteryInterface:
         """
         return self.price_euro_per_wh
 
+    def get_price_ct_per_kwh(self):
+        """
+        Returns the current battery price in ct/kWh, as the battery overview shows it.
+        """
+        return round(self.price_euro_per_wh * 100000, 2)
+
+    def get_pv_share(self):
+        """
+        Returns the PV share of the charged energy in percent, or None while the
+        dynamic price calculation is off - there is no analysis to take it from.
+        """
+        if not self.price_handler.price_calculation_enabled:
+            return None
+        return self.price_handler.get_analysis_results().get("ratio")
+
     def get_stored_energy_info(self):
         """
         Returns detailed information about the stored energy cost analysis.
