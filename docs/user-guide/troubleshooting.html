@@ -264,18 +264,15 @@ KeyError: 0</code></pre>
                             forecasts it fetched. With several PV installations, each one that fails
                             falls back to its own last curve, so the total stays what it was
                             &mdash; also when only some of them fail. The outside-temperature
-                            forecast is held for up to 24 cycles (about six hours at the default
-                            interval); after that the 15&nbsp;&deg;C placeholder is used, and managed
-                            loads with an outdoor sensor of their own switch to that sensor. A
-                            held curve is shifted at midnight, so it keeps describing the right
-                            day; one older than a day is replaced by the default.</p>
-                        <p><strong>Earlier versions</strong> added the summed forecast into itself
-                            once per installation on every failed cycle: with four installations
-                            the PV forecast grew fourfold every 15&nbsp;minutes, until the optimizer
-                            reported <code>Infeasible</code> on every run. They also dropped the
-                            temperature to 15&nbsp;&deg;C at once, so a heated house looked as if it
-                            needed no heat. If that happened to you, the PV auto-scaling leaves the
-                            affected hours out of its factors by itself &mdash; nothing to reset.</p>
+                            forecast is held for as many failed attempts as the counter in the
+                            log line allows; after that the 15&nbsp;&deg;C placeholder is used, and
+                            managed loads with an outdoor sensor of their own switch to that
+                            sensor. A held curve is shifted at midnight, so it keeps describing
+                            the right day; one older than a day is replaced by the default.</p>
+                        <p><strong>Fix:</strong> restore the connection. The forecasts recover with
+                            the first successful fetch, and nothing in EOS Connect needs a reset: a
+                            forecast hour far above what the installed power can produce is left
+                            out of the PV auto-scaling factors.</p>
 
                         <h3 id="tb-pv-key">Forecast.Solar rejects the API key</h3>
                         <p><strong>Symptom:</strong> the PV forecast never updates and the log
