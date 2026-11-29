@@ -7,6 +7,8 @@
 class ChartManager {
     constructor() {
         this.chartInstance = null;
+        // Tooltip titles for the "1 h" view; null shows the axis label.
+        this.tooltipTitles = null;
         console.log('[ChartManager] Initialized');
     }
 
@@ -259,6 +261,47 @@ class ChartManager {
     }
 
     /**
+     * A `buildSlotSeries` result folded into clock hours, for the "1 h" view.
+     *
+     * Every series starts at the response's slot, so the first hour holds only the
+     * quarters left in it. Energies and money add up; price and SOC are averaged, as
+     * in the schedule; a flag is set for the hour if any quarter has it. Hourly
+     * series are returned as they are.
+     *
+     * @param {Object} series - from buildSlotSeries
+     * @returns {Object} the same shape, one entry per hour, with `hourly` set
+     */
+    static foldSeriesToHours(series) {
+        if (Slots.slotsPerHour(series.timeFrameBase) === 1) {
+            return series;
+        }
+        const fold = (values, reduce) =>
+            values ? Slots.foldToHours(values, series.slot, series.timeFrameBase, reduce) : values;
+        const perHour = Slots.slotsPerHour(series.timeFrameBase);
+        return {
+            ...series,
+            hourly: true,
+            starts: fold(series.starts, values => values[0]),
+            load: fold(series.load, Slots.SUM),
+            appliance: fold(series.appliance, Slots.SUM),
+            managed: fold(series.managed, Slots.SUM),
+            pv: fold(series.pv, Slots.SUM),
+            pvChargeFlags: fold(series.pvChargeFlags, Slots.ANY),
+            grid: fold(series.grid, Slots.SUM),
+            acCharge: fold(series.acCharge, Slots.SUM),
+            soc: fold(series.soc, Slots.MEAN),
+            expense: fold(series.expense, Slots.SUM),
+            income: fold(series.income, Slots.SUM),
+            dischargeAllowed: fold(series.dischargeAllowed, Slots.ANY),
+            dynOverride: fold(series.dynOverride, Slots.ANY),
+            price: fold(series.price, Slots.MEAN),
+            // The hour the forecast starts in counts as forecast, as in the schedule.
+            forecastIndex: series.forecastIndex === null ? null
+                : Slots.offsetFrom(series.slot + series.forecastIndex, series.slot, perHour),
+        };
+    }
+
+    /**
      * Write a `buildSlotSeries` result into the chart's datasets, in display units.
      *
      * @param {Object} series - from buildSlotSeries
@@ -268,6 +311,14 @@ class ChartManager {
         const kWh = values => values.map(value => (value / 1000).toFixed(3));
 
         this.chartInstance.data.labels = series.starts.map(Slots.hhmm);
+        // In the "1 h" view the tooltip names the whole hour, "05:00-05:59".
+        this.tooltipTitles = series.hourly
+            ? series.starts.map((start, i) => {
+                const next = series.starts[i + 1]
+                    || new Date(Math.floor(start.getTime() / 3600000 + 1) * 3600000);
+                return `${Slots.hhmm(start)}\u2013${Slots.hhmm(new Date(next.getTime() - 60000))}`;
+            })
+            : null;
 
         datasets[0].data = kWh(series.load);
         datasets[1].data = kWh(series.appliance);
@@ -334,8 +385,11 @@ class ChartManager {
             console.warn('[ChartManager] No chart instance to update');
             return;
         }
+        const series = ChartManager.buildSlotSeries(
+            data_request, data_response, data_controls, priceInfo
+        );
         this.applySeries(
-            ChartManager.buildSlotSeries(data_request, data_response, data_controls, priceInfo)
+            ViewResolution.get("chart") === "hour" ? ChartManager.foldSeriesToHours(series) : series
         );
         this.chartInstance.update('none'); // Update without animation
     }
@@ -399,6 +453,9 @@ class ChartManager {
                         padding: 12,
                         displayColors: true,
                         callbacks: {
+                            title: items => (items.length && this.tooltipTitles
+                                ? this.tooltipTitles[items[0].dataIndex]
+                                : (items.length ? items[0].label : '')),
                             label: function (context) {
                                 // Default label
                                 let label = context.dataset.label || '';

@@ -366,6 +366,77 @@ body {
     position: relative;
 }
 
+/* Badges and switches at the right edge of a panel header, side by side */
+.header_actions {
+    position: absolute;
+    top: 10px;
+    right: 10px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.header_actions>.header_notification {
+    position: static;
+}
+
+/* A header too narrow to lay its actions over the title puts them beside it. */
+.header_with_actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.header_with_actions>.header_title {
+    flex: 1;
+    min-width: 0;
+}
+
+.header_with_actions>.header_actions {
+    position: static;
+    margin-top: 0;
+}
+
+/* "15 min | 1 h" switch in the chart and schedule headers */
+.view-resolution {
+    display: inline-flex;
+    border-radius: 5px;
+    overflow: hidden;
+    font-size: 0.65em;
+}
+
+.view-resolution[hidden] {
+    display: none;
+}
+
+.view-resolution button {
+    background-color: rgb(58, 58, 58);
+    color: lightgray;
+    border: none;
+    padding: 4px 7px;
+    font: inherit;
+    cursor: pointer;
+}
+
+.view-resolution .label-short {
+    display: none;
+}
+
+@media (max-width: 768px) {
+    .view-resolution .label-long {
+        display: none;
+    }
+
+    .view-resolution .label-short {
+        display: inline;
+    }
+}
+
+.view-resolution button.active {
+    background-color: rgb(200, 200, 200);
+    color: rgb(40, 40, 40);
+}
+
 .header_notification {
     background-color: rgb(58, 58, 58);
     color: white;
@@ -527,6 +598,17 @@ th {
     #mobileview_rotate {
         display: block;
     }
+
+    /* One line like the other panels: the switch shrinks to a single badge with the
+       current resolution (a tap switches, view_resolution.js), and the last-run time
+       makes room for it. The countdown on the left stays. */
+    .view-resolution button:not(.active) {
+        display: none;
+    }
+
+    .header_actions #timestamp_last_run {
+        display: none;
+    }
 }
 
 @media (max-height: 600px) and (min-aspect-ratio: 1/1) {
@@ -580,6 +662,10 @@ th {
     font-style: italic;
     text-align: center;
     padding-bottom: 0.5em;
+    /* Stays in view while the 96 quarter-hour rows scroll underneath. */
+    position: sticky;
+    top: 0;
+    background-color: rgb(78, 78, 78);
 }
 
 .table-body .table-cell:first-child {

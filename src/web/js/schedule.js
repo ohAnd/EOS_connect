@@ -20,63 +20,69 @@ class ScheduleManager {
     }
 
     /**
-     * The table's rows: one per clock hour, the next 24 hours.
+     * The table's rows for the next 24 hours: one per clock hour, or one per slot.
      *
-     * Pure: no DOM, no globals. At 15-minute resolution the slots are folded into
-     * clock hours. The `result` arrays start at the response's slot and the control
-     * arrays (`ac_charge`, `discharge_allowed`, `dc_charge`) at midnight, so each is
-     * folded from its own start (#374) and the control arrays are indexed from the
-     * response's hour.
+     * Pure: no DOM, no globals. In the hourly view at 15-minute resolution the slots
+     * are folded into clock hours. The `result` arrays start at the response's slot
+     * and the control arrays (`ac_charge`, `discharge_allowed`, `dc_charge`) at
+     * midnight, so each is folded from its own start (#374) and the control arrays are
+     * indexed from the response's row. With `resolution` "slot" nothing is folded:
+     * 96 quarter-hour rows at 15-minute resolution, the same 24 rows at hourly.
      *
      * @param {Object} data_request - the optimize request
      * @param {Object} data_response - the optimize response
      * @param {Object} data_controls - the controls payload
      * @param {Object|null} priceInfo - price_info.json
+     * @param {string} [resolution="hour"] - "hour" or "slot"
      * @returns {Array<Object>} rows, see the map below
      */
-    static buildRows(data_request, data_response, data_controls, priceInfo = null) {
+    static buildRows(data_request, data_response, data_controls, priceInfo = null, resolution = "hour") {
         const result = data_response["result"];
         const timeFrameBase = data_controls["used_time_frame_base"];
         const serverTime = new Date(data_response["timestamp"]);
         const slot = Slots.payloadSlot(data_response, timeFrameBase, serverTime);
         const perHour = Slots.slotsPerHour(timeFrameBase);
-        const firstHour = Math.floor(slot / perHour);
+        const perRow = resolution === "slot" ? 1 : perHour;
+        const firstRow = Math.floor(slot / perRow);
         const evoptInCharge = ChartManager.horizonStartsNow(data_controls);
 
         const maxChargeW = ChartManager.maxChargePowerW(data_request);
         const acChargeWh = data_response["ac_charge"].map(value => value * maxChargeW);
 
-        const fromSlot = (series, reduce) =>
-            Slots.foldToHours(series, slot, timeFrameBase, reduce);
-        const fromMidnight = (series, reduce) =>
-            Slots.foldToHours(series, 0, timeFrameBase, reduce);
-        // Hourly data is used as it is - the flags are not normalised to 0/1 there.
-        const flags = series => (perHour > 1 ? fromMidnight(series, Slots.ANY) : series);
+        const fold = (series, start, reduce) => (perRow > 1
+            ? Slots.foldToHours(series, start, timeFrameBase, reduce)
+            : series);
+        // Flags become 0/1 at 15-minute resolution; hourly data is used as it is.
+        const flags = series => (perHour > 1
+            ? (perRow > 1 ? fold(series, 0, Slots.ANY) : series.map(value => Slots.ANY([value])))
+            : series);
 
-        const price = fromSlot(result["Electricity_price"], Slots.MEAN);
-        const soc = fromSlot(result["akku_soc_pro_stunde"], Slots.MEAN);
-        const expense = fromSlot(result["Kosten_Euro_pro_Stunde"], Slots.SUM);
-        const income = fromSlot(result["Einnahmen_Euro_pro_Stunde"], Slots.SUM);
-        const acCharge = fromMidnight(acChargeWh, Slots.SUM);
+        const price = fold(result["Electricity_price"], slot, Slots.MEAN);
+        const soc = fold(result["akku_soc_pro_stunde"], slot, Slots.MEAN);
+        const expense = fold(result["Kosten_Euro_pro_Stunde"], slot, Slots.SUM);
+        const income = fold(result["Einnahmen_Euro_pro_Stunde"], slot, Slots.SUM);
+        const acCharge = fold(acChargeWh, 0, Slots.SUM);
         const dischargeAllowed = flags(data_response["discharge_allowed"]);
         const dcCharge = flags(data_response["dc_charge"] || []);
 
         const forecastRow = priceInfo && priceInfo.forecast_start_index !== null
-            ? Slots.offsetFrom(priceInfo.forecast_start_index, slot, perHour)
+            ? Slots.offsetFrom(priceInfo.forecast_start_index, slot, perRow)
             : null;
 
-        return price.slice(0, 24).map((value, index) => {
-            const hour = firstHour + index;
+        return price.slice(0, 24 * perHour / perRow).map((value, index) => {
+            const row = firstRow + index;
             const start = evoptInCharge && index === 0
                 ? serverTime
-                : Slots.slotStartTime(data_response, hour * perHour, timeFrameBase);
+                : Slots.slotStartTime(data_response, row * perRow, timeFrameBase);
             return {
                 label: Slots.hhmm(start),
+                // Whether the row begins a clock hour - the 15-minute table rules those.
+                startsHour: (row * perRow) % perHour === 0,
                 // What a manual override's end time is compared against.
-                at: new Date(serverTime.getTime() + index * 3600 * 1000),
-                mode: acCharge[hour] ? 0 : (dischargeAllowed[hour] === 1 ? 2 : 1),
-                acChargeWh: acCharge[hour],
-                pvCharge: dcCharge.length > hour && dcCharge[hour] > 0,
+                at: new Date(serverTime.getTime() + index * perRow * timeFrameBase * 1000),
+                mode: acCharge[row] ? 0 : (dischargeAllowed[row] === 1 ? 2 : 1),
+                acChargeWh: acCharge[row],
+                pvCharge: dcCharge.length > row && dcCharge[row] > 0,
                 price: value,
                 isForecast: forecastRow !== null && index >= forecastRow,
                 expense: Number(expense[index]),
@@ -91,12 +97,18 @@ class ScheduleManager {
      */
     showSchedule(data_request, data_response, data_controls, priceInfo = null) {
         const states = data_controls["current_states"];
-        this.render(ScheduleManager.buildRows(data_request, data_response, data_controls, priceInfo), {
+        const resolution = data_controls["used_time_frame_base"] === 900
+            ? ViewResolution.get("schedule")
+            : "hour";
+        const rows = ScheduleManager.buildRows(
+            data_request, data_response, data_controls, priceInfo, resolution
+        );
+        this.render(rows, {
             inverterMode: states["inverter_mode_num"],
             overrideActive: states["override_active"],
             overrideEnd: states["override_end_time"],
             pvChargeControl: states["pv_battery_charge_control_enabled"] || false,
-        });
+        }, resolution);
     }
 
     /**
@@ -104,8 +116,9 @@ class ScheduleManager {
      *
      * @param {Array<Object>} rows - from buildRows
      * @param {Object} state - the inverter's live state
+     * @param {string} [resolution="hour"] - what the rows are: "hour" or "slot"
      */
-    render(rows, state) {
+    render(rows, state, resolution = "hour") {
         document.getElementById('schedule_currency_symbol').innerText = localization.currency_symbol;
         document.getElementById('price_minor_unit_label').innerText = `${localization.currency_minor_unit}/kWh`;
         document.querySelector('#discharge_scheduler .table-header .table-cell[title]').setAttribute(
@@ -114,13 +127,20 @@ class ScheduleManager {
         );
 
         const tableBody = document.querySelector("#discharge_scheduler .table-body");
+        // The table is rebuilt every poll; keep the reader where they scrolled to.
+        const scroller = tableBody.closest('.content');
+        const scrollTop = scroller ? scroller.scrollTop : 0;
         tableBody.innerHTML = '';
 
         let socBefore = null;
 
         rows.forEach((entry, index) => {
-            // A gap after every fourth row.
-            if ((index + 1) % 4 === 0) {
+            // Hourly rows: a gap after every fourth. Quarter-hour rows: one before each
+            // clock hour.
+            const gap = resolution === "slot"
+                ? index > 0 && entry.startsHour
+                : (index + 1) % 4 === 0;
+            if (gap) {
                 const ruled = document.createElement('div');
                 ruled.className = 'table-row';
                 ruled.style.borderBottom = "1px solid #707070";
@@ -209,6 +229,10 @@ class ScheduleManager {
 
             tableBody.appendChild(row);
         });
+
+        if (scroller) {
+            scroller.scrollTop = scrollTop;
+        }
     }
 }
 

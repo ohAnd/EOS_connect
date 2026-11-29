@@ -581,6 +581,10 @@ async function init() {
             checkWizardStatus();
         }
 
+        // Kept so a resolution switch can redraw before the next poll.
+        lastDashboardData = [data_request, data_response, data_controls, data_priceInfo];
+        ViewResolution.sync(data_controls["used_time_frame_base"]);
+
         // Update all displays
         showStatistics(data_request, data_response, data_controls);
         showSchedule(data_request, data_response, data_controls, data_priceInfo);
@@ -605,6 +609,24 @@ async function init() {
         }
     }
 }
+
+// The "15 min | 1 h" switches redraw their view at once from the last poll's data.
+let lastDashboardData = null;
+ViewResolution.bind(view => {
+    if (!lastDashboardData) {
+        return;
+    }
+    ViewResolution.sync(lastDashboardData[2]["used_time_frame_base"]);
+    if (view === "chart") {
+        chartManager.updateChart(...lastDashboardData);
+    } else {
+        const scroller = document.querySelector("#discharge_scheduler").closest(".content");
+        if (scroller) {
+            scroller.scrollTop = 0; // a new view starts at the current row
+        }
+        showSchedule(...lastDashboardData);
+    }
+});
 
 // Initialize and start polling
 init();
