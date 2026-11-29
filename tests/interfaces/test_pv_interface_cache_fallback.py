@@ -314,6 +314,35 @@ def test_a_kept_temperature_curve_from_yesterday_is_shifted(monkeypatch):
     assert pv.temp_forecast_array == _two_days(-2, -2)
 
 
+def test_an_akkudoktor_temperature_failure_is_shifted_too(monkeypatch):
+    # akkudoktor answers a failure with the stored cache, not with an empty list
+    pv = PvInterface(
+        {"source": "openmeteo", "temperature_source": "akkudoktor"},
+        [_entry("roof")],
+        HOURLY,
+        {},
+        temperature_forecast_enabled=True,
+        timezone="Europe/Berlin",
+    )
+    pv._local_today = lambda: TODAY
+    monkeypatch.setattr(pv, "get_summarized_pv_forecast", lambda scale=False: [100.0])
+    monkeypatch.setattr(pv, "apply_autoscaling", list)
+    pv.last_successful_temp_forecast = _two_days(5, -2)
+    pv._last_successful_temp_forecast_date = TODAY - timedelta(days=1)
+
+    def failing_api(tgt_value="power", pv_config_entry=None, tgt_duration=48):
+        return pv._handle_interface_error(
+            "connection_error", "down", pv_config_entry, "akkudoktor", target=tgt_value
+        )
+
+    pv._PvInterface__get_pv_forecast_akkudoktor_api = failing_api
+
+    _run_one_loop(pv)
+
+    assert pv.temp_forecast_array == _two_days(-2, -2)
+    assert pv.consecutive_temp_failures == 1
+
+
 def test_past_the_failure_limit_the_placeholder_is_not_reported_as_real(monkeypatch):
     pv = _temperature_pv(monkeypatch, fetch_result=None)
     pv.last_successful_temp_forecast = [1.0] * 48

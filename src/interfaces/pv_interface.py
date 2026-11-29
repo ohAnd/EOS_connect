@@ -2110,9 +2110,17 @@ class PvInterface:
         here needs no special handling - only a provider that is honest about failing.
         """
         if self.temperature_source == AKKUDOKTOR:
-            return self.__get_pv_forecast_akkudoktor_api(
+            # On a failure or a rate-limit hold akkudoktor answers with the cache as it
+            # was stored, not with an empty list. Taken for a fresh fetch it skipped the
+            # midnight shift and the failure limit, so a curve from yesterday was served
+            # as today's. Only a success clears the error slot.
+            self.temp_forecast_request_error["error"] = None
+            result = self.__get_pv_forecast_akkudoktor_api(
                 tgt_value="temperature", pv_config_entry=temp_config
             )
+            if self.temp_forecast_request_error["error"]:
+                return []
+            return result
 
         try:
             hourly = fetch_openmeteo_temperature(
