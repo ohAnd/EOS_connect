@@ -3,7 +3,7 @@
 @media (min-width: 769px) {
     #energyChart {
         width: 100% !important;
-        height: 90% !important;
+        height: 100% !important;
         display: block;
     }
     .content {
@@ -338,16 +338,31 @@ body {
     height: 80%;
 }
 
+/*
+ * The bottom row sits on the same four columns as the tiles above it: Schedule is as
+ * wide as one tile of a four-tile row, Optimization takes the other three. With the
+ * managed-loads tile the top row has five columns and Schedule keeps its width.
+ *
+ * Both boxes are flex columns, so the header and the content share the box's height
+ * instead of the content taking all of it and pushing the page a header taller than
+ * the screen.
+ */
 .left-box {
-    width: 75%;
+    flex: 1;
+    min-width: 0;
     margin: 10px;
     padding: 10px;
     border-radius: 10px;
     background-color: rgb(78, 78, 78);
+    display: flex;
+    flex-direction: column;
 }
 
 .right-box {
-    width: 24%;
+    /* A tile's share of the row (25%) less its 10px margin either side. */
+    box-sizing: border-box;
+    width: calc(25% - 20px);
+    flex: none;
     margin: 10px;
     padding: 10px;
     border-radius: 10px;
@@ -578,6 +593,17 @@ th {
     .right-box {
         width: auto;
         height: auto;
+        flex: none;
+    }
+
+    /*
+     * Stacked, nothing above the chart gives it a height, and Chart.js keeps whatever
+     * the canvas had: 150px on a fresh load, the landscape height after turning the
+     * phone. A height of its own makes both the same and lets the chart follow a turn.
+     */
+    .left-box>.content {
+        flex: none;
+        height: clamp(200px, 62vw, 70vh);
     }
 
     /* .right-box {
