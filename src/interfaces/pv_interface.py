@@ -1129,7 +1129,7 @@ class PvInterface:
             dict: `{"today_wh": float|None, "tomorrow_wh": float|None}`.
         """
         forecast = self.get_current_pv_forecast(scale=scale)
-        slots_per_day = 24 * max(1, 3600 // int(self.time_frame_base or 3600))
+        slots_per_day = self._slots_per_day()
         totals = {}
         for key, day in (("today_wh", 0), ("tomorrow_wh", 1)):
             slots = forecast[day * slots_per_day : (day + 1) * slots_per_day]
