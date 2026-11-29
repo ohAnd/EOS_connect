@@ -2151,6 +2151,10 @@ def change_control_state():
             "battery/dyn_max_charge_power": {
                 "value": battery_interface.get_max_charge_power()
             },
+            "battery/stored_energy_price": {
+                "value": battery_interface.get_price_ct_per_kwh()
+            },
+            "battery/pv_share": {"value": battery_interface.get_pv_share()},
             "battery/soc_min": {"value": battery_interface.get_min_soc()},
             "battery/soc_max": {"value": battery_interface.get_max_soc()},
             "status": {"value": "online"},

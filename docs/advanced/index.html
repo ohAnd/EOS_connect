@@ -649,6 +649,16 @@ curl -X POST "http://localhost:8081/api/backup/import?dry_run=1" \
                                     <td>Charge limit after the SOC curve and temperature protection</td>
                                 </tr>
                                 <tr>
+                                    <td><code>battery/stored_energy_price</code></td>
+                                    <td>ct/kWh</td>
+                                    <td>Price of the energy in the battery, as the optimizer uses it (calculated, sensor or fixed value)</td>
+                                </tr>
+                                <tr>
+                                    <td><code>battery/pv_share</code></td>
+                                    <td>%</td>
+                                    <td>Share of the charged energy that came from PV; only with the dynamic battery price calculation</td>
+                                </tr>
+                                <tr>
                                     <td><code>battery/soc_min</code>, <code>battery/soc_max</code></td>
                                     <td>%</td>
                                     <td>Configured SOC window</td>
@@ -712,11 +722,13 @@ curl -X POST "http://localhost:8081/api/backup/import?dry_run=1" \
                                 </tr>
                                 <tr>
                                     <td><code>eos_connect/battery/soc_min/set</code></td>
-                                    <td>Percent, 0&ndash;100</td>
+                                    <td>Percent. Not below the configured <code>min_soc_percentage</code>.</td>
                                 </tr>
                                 <tr>
                                     <td><code>eos_connect/battery/soc_max/set</code></td>
-                                    <td>Percent, 0&ndash;100</td>
+                                    <td>Percent. Not above the configured <code>max_soc_percentage</code> &mdash;
+                                        set that to the highest value you want to reach (e.g. 100 for a
+                                        calibration charge) and lower it at runtime.</td>
                                 </tr>
                             </tbody>
                         </table>
