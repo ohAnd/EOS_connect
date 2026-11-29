@@ -785,10 +785,13 @@ mosquitto_pub -h broker -t eos_connect/control/overall_state/set -m "-2"</code><
                         it rather than fight it.</p>
                     <p>Setting <code>inverter.type</code> to <code>evcc</code> turns on EVCC's external battery
                         control: EOS Connect drives the battery through
-                        <code>/api/batterymode/hold</code>, <code>/normal</code> and <code>/charge</code>, and
-                        releases it with a <code>DELETE</code> when the override ends. Use this when EVCC
-                        already owns your battery &mdash; it keeps both systems from issuing contradictory
-                        commands.</p>
+                        <code>/api/batterymode/holddischarge</code>, <code>/normal</code> and
+                        <code>/charge</code>, and releases it with a <code>DELETE</code> when the override ends.
+                        Use this when EVCC already owns your battery &mdash; it keeps both systems from issuing
+                        contradictory commands.</p>
+                    <p>EVCC before 0.320.0 calls the &ldquo;avoid discharge&rdquo; mode <code>hold</code>
+                        instead of <code>holddischarge</code>. EOS Connect picks the name from the EVCC version
+                        it reads at startup, and if EVCC rejects it, switches to the other name on its own.</p>
                     <p>EOS Connect reads the loadpoint charging mode to decide whether the car may draw down
                         the battery. It supports both EVCC's legacy mode names (<code>pv</code>,
                         <code>minpv</code>) and the scheme introduced in EVCC 0.316.0
