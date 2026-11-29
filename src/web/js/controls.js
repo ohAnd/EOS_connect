@@ -791,7 +791,7 @@ class ControlsManager {
             // The manager plans in absolute slots since the server's local
             // midnight; the live index comes from the controls payload rather
             // than the browser clock.
-            const currentSlot = ChartManager.payloadSlot(
+            const currentSlot = Slots.payloadSlot(
                 data_controls, slotSeconds, new Date()
             );
 
@@ -1450,13 +1450,13 @@ class ControlsManager {
             return '';
         }
 
-        const slotsPerHour = Math.max(1, Math.round(3600 / slotSeconds));
-        const slotsPerDay = 24 * slotsPerHour;
+        const slotsPerHour = Slots.slotsPerHour(slotSeconds);
+        const slotsPerDay = Slots.slotsPerDay(slotSeconds);
 
         // Slot 0 is the server's local midnight today, by the same convention
         // the optimizer array uses - taken from the controls payload's anchor,
         // with the browser's midnight as the legacy fallback.
-        const slotStart = i => ChartManager.slotStartTime(
+        const slotStart = i => Slots.slotStartTime(
             data_controls, i, slotSeconds
         );
 

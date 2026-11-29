@@ -13,61 +13,7 @@ import pytest
 import tests.web.wizard_driver as wz  # noqa: F401  (keeps the shared skip behaviour)
 
 
-def _fold(page, method, series, timestamp, full):
-    return page.evaluate(
-        """([method, series, timestamp, full]) =>
-            new ScheduleManager()[method](series, timestamp, full)""",
-        [method, series, timestamp, full],
-    )
-
-
-# --- midnight-anchored arrays -----------------------------------------------------------
-
-@pytest.mark.parametrize("minute", ["00", "15", "39", "45"])
-def test_a_midnight_slot_stays_in_its_clock_hour_at_any_minute(page, minute):
-    series = [0] * 192
-    series[20] = 400.0                  # 05:00-05:15
-    hours = _fold(
-        page, "convertQuarterlyToHourlySum", series, f"2026-11-08T17:{minute}:00Z", True
-    )
-    assert len(hours) == 48
-    assert hours[5] == 400.0
-    assert sum(hours) == 400.0
-
-
-def test_the_reported_case_ends_at_five(page):
-    """#374: charging in 04:30 and 04:45, viewed at 17:39 - nothing left at 05:00."""
-    series = [0] * 192
-    series[18] = 440.0
-    series[19] = 440.0
-    hours = _fold(page, "convertQuarterlyToHourlySum", series, "2026-11-08T17:39:00Z", True)
-    assert hours[4] == 880.0
-    assert hours[5] == 0
-
-
-def test_a_midnight_flag_is_averaged_within_its_clock_hour(page):
-    series = [0] * 192
-    series[21] = 1                      # 05:15-05:30
-    hours = _fold(page, "convertQuarterlyToHourly", series, "2026-11-08T17:39:00Z", True)
-    assert hours[4] == 0
-    assert hours[5] == 0.25
-
-
-# --- arrays that start at the current slot ----------------------------------------------
-
-def test_a_result_array_starts_with_what_is_left_of_the_hour(page):
-    """At 17:39 the first hour is 17:30 and 17:45; full hours follow."""
-    hours = _fold(
-        page, "convertQuarterlyToHourlySum", [1, 2, 3, 4, 5, 6], "2026-11-08T17:39:00Z", False
-    )
-    assert hours == [3, 18]
-
-
-def test_a_result_array_on_the_hour_folds_in_fours(page):
-    hours = _fold(
-        page, "convertQuarterlyToHourly", [1, 1, 1, 1, 3, 3, 3, 3], "2026-11-08T17:00:00Z", False
-    )
-    assert hours == [1, 3]
+# The folding itself is covered in test_slots_ui.py; these check that the table uses it.
 
 
 # --- wired into the table ---------------------------------------------------------------
@@ -122,3 +68,62 @@ def test_the_table_shows_the_charge_in_the_hour_the_chart_does(page):
     assert rows["04:00"] == "0.9 kWh"
     assert "kWh" not in rows["05:00"]
     assert "kWh" not in rows["03:00"]
+
+
+# --- the rows, before they are drawn ----------------------------------------------------
+
+def _rows(page, ac_charge, current_slot=70, base=900):
+    slots = 192 if base == 900 else 48
+    remaining = slots - current_slot
+    payload = {
+        "request": {"pv_akku": {"max_charge_power_w": 1000}},
+        "response": {
+            "timestamp": "2026-11-08T17:39:00+00:00",
+            "current_slot": current_slot,
+            "anchor": "2026-11-08T00:00:00+00:00",
+            "ac_charge": ac_charge,
+            "dc_charge": [0] * slots,
+            "discharge_allowed": [1] * slots,
+            "result": {
+                "Electricity_price": [0.0004] * remaining,
+                "akku_soc_pro_stunde": [50.0] * remaining,
+                "Kosten_Euro_pro_Stunde": [0.01] * remaining,
+                "Einnahmen_Euro_pro_Stunde": [0.0] * remaining,
+            },
+        },
+        "controls": {"used_time_frame_base": base, "used_optimization_source": "eos"},
+    }
+    return page.evaluate(
+        """(p) => ScheduleManager.buildRows(p.request, p.response, p.controls)
+            .map(row => ({...row, at: row.at.toISOString()}))""",
+        payload,
+    )
+
+
+def test_the_rows_are_the_next_24_clock_hours(page):
+    rows = _rows(page, [0.0] * 192)
+    assert len(rows) == 24
+    assert [row["label"] for row in rows[:3]] == ["17:00", "18:00", "19:00"]
+
+
+def test_the_first_row_only_counts_what_is_left_of_the_hour(page):
+    rows = _rows(page, [0.0] * 192)
+    assert rows[0]["expense"] == pytest.approx(0.02)   # 17:30 and 17:45
+    assert rows[1]["expense"] == pytest.approx(0.04)
+
+
+def test_a_charge_row_carries_its_energy_and_mode(page):
+    ac_charge = [0.0] * 192
+    ac_charge[96 + 18] = 0.44           # tomorrow 04:30
+    rows = _rows(page, ac_charge)
+    row = next(r for r in rows if r["label"] == "04:00")
+    assert row["acChargeWh"] == pytest.approx(440.0)
+    assert row["mode"] == 0
+    assert all(r["mode"] == 2 for r in rows if r["label"] != "04:00")
+
+
+def test_an_hourly_install_is_not_folded(page):
+    rows = _rows(page, [0.0] * 48, current_slot=17, base=3600)
+    assert len(rows) == 24
+    assert rows[0]["label"] == "17:00"
+    assert rows[0]["expense"] == pytest.approx(0.01)
