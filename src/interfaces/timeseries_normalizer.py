@@ -242,13 +242,14 @@ def _describe_available_keys(entry):
 #: names the popular integrations actually publish (discussion #214): EPEX Spot
 #: HACS and Tibber HACS use start_time/end_time/price_per_kwh, the Tibber core
 #: action start_time/price, Solcast period_start/period_end/pv_estimate,
-#: Open-Meteo time. A generic timestamp/time always means the interval START —
+#: Open-Meteo time, Helios Forecast datetime/watts. A generic
+#: timestamp/time/datetime always means the interval START —
 #: guessing it could mean the end would shift every slot for a "hour ending"
 #: source, silently.
 FIELD_ALIASES = {
-    "start": ("start", "start_time", "period_start", "timestamp", "time"),
+    "start": ("start", "start_time", "period_start", "timestamp", "time", "datetime"),
     "end": ("end", "end_time", "period_end"),
-    "value": ("value", "price_per_kwh", "price", "pv_estimate"),
+    "value": ("value", "price_per_kwh", "price", "pv_estimate", "watts"),
 }
 
 

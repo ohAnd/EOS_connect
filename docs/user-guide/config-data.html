@@ -463,16 +463,17 @@
                     <p>The common integration spellings are read directly — no renaming template needed:</p>
                     <ul>
                         <li><code>start</code>: also <code>start_time</code>, <code>period_start</code>,
-                            <code>timestamp</code>, <code>time</code>. A generic
-                            <code>timestamp</code>/<code>time</code> always means the interval <em>start</em>.</li>
+                            <code>timestamp</code>, <code>time</code>, <code>datetime</code>. A generic
+                            <code>timestamp</code>/<code>time</code>/<code>datetime</code> always means the interval
+                            <em>start</em>.</li>
                         <li><code>end</code>: also <code>end_time</code>, <code>period_end</code>
                             (derived automatically when absent).</li>
                         <li><code>value</code>: also <code>price_per_kwh</code>, <code>price</code>,
-                            <code>pv_estimate</code>.</li>
+                            <code>pv_estimate</code>, <code>watts</code>.</li>
                     </ul>
                     <p>One spelling per payload, picked from its first entry — entries mixing spellings are
-                        rejected like any other malformed entry. Tibber Price Information, EPEX Spot (HACS) and
-                        Solcast sensors therefore work as-is. A template sensor is still the way in for a source
+                        rejected like any other malformed entry. Tibber Price Information, EPEX Spot (HACS),
+                        Solcast and Helios Forecast sensors therefore work as-is. A template sensor is still the way in for a source
                         whose names are not on the list, or whose <em>shape</em> needs rework (like the
                         address-keyed Tibber action response below); adapting to such a provider then means
                         editing the template, not reconfiguring EOS Connect.</p>
@@ -547,6 +548,61 @@ sensor:
                         <code>period_start.isoformat()</code> keeps the offset. If you already use such a template
                         for EVCC, adjust this one line.
                     </div>
+
+                    <h4>PV forecast: Helios Forecast</h4>
+                    <p><a href="https://github.com/ReikanYsora/Helios-Forecast" target="_blank"
+                            rel="noopener">Helios Forecast</a> (HACS) puts its whole curve on
+                        <code>sensor.helios_forecast_power_now</code> as the <code>forecast</code> attribute: one
+                        point every 15 minutes with <code>datetime</code> and <code>watts</code>. Both names are
+                        read directly, so no template is needed. Set the PV source to <code>timeseries</code> and:</p>
+                    <ul>
+                        <li><code>pv_forecast_source.use_ha_central_data_source</code>: <code>true</code></li>
+                        <li><code>pv_forecast_source.ha_sensor_name</code>:
+                            <code>sensor.helios_forecast_power_now</code></li>
+                        <li><code>pv_forecast_source.data_path</code>: <code>attributes.forecast</code></li>
+                        <li><code>pv_forecast_source.value_unit</code>: <code>W</code></li>
+                    </ul>
+                    <p>URL and token then come from the central Home Assistant connection. Without one, set
+                        <code>data_url</code> to
+                        <code>http://homeassistant.local:8123/api/states/sensor.helios_forecast_power_now</code>
+                        and <code>data_token</code> to a long-lived access token instead.</p>
+                    <p>EOS Connect uses the first two days of the curve; the P10/P90 band Helios publishes
+                        alongside is ignored.</p>
+                    <p>Helios learns on its own, inside Home Assistant, from the PV energy counter you gave it
+                        during setup. That changes three things on the EOS Connect side:</p>
+                    <ul>
+                        <li><strong>Turn <a href="config-solar.html#pv-autoscaling">PV auto-scaling</a>
+                            off.</strong> It corrects the forecast against measured yield too, so with Helios the
+                            same site correction would be applied twice.</li>
+                        <li><strong>Tell Helios when EOS Connect holds the inverter back.</strong> Helios leaves
+                            curtailed hours out of its learning, but it only recognises a full battery by itself.
+                            If EOS Connect limits feed-in or PV charging, point Helios' optional curtailment
+                            signal at a sensor that is on while that happens &mdash; otherwise those hours are
+                            learned as a cloudy sky.</li>
+                        <li><strong>One Helios entry for the whole installation.</strong> Several panel lines in
+                            one entry are summed into one <code>power_now</code> sensor, which is what EOS Connect
+                            reads. With one entry per line there is one sensor per line; add them up in a
+                            template sensor first:</li>
+                    </ul>
+                    <pre>template:
+  - trigger:
+  - platform: time_pattern
+    minutes: "/5"
+sensor:
+  - name: eos_pv_forecast
+    state: "ok"
+    attributes:
+      data: &gt;
+        {% set a = state_attr('sensor.YOUR_FIRST_LINE_power_now', 'forecast') or [] %}
+        {% set b = state_attr('sensor.YOUR_SECOND_LINE_power_now', 'forecast') or [] %}
+        [
+        {%- for e in a %}
+          {"start": "{{ e.datetime }}", "value": {{ e.watts + (b[loop.index0].watts if b|length &gt; loop.index0 else 0) }}}
+          {%- if not loop.last %},{% endif %}
+        {%- endfor %}
+        ]</pre>
+                    <p>Then set <code>ha_sensor_name</code> to <code>sensor.eos_pv_forecast</code> and
+                        <code>data_path</code> to <code>attributes.data</code>.</p>
 
                     <h3 id="timeseries-testing">Testing Your Timeseries Configuration</h3>
                     <p>Use <strong>Test connection</strong> in the configuration UI, next to the timeseries
