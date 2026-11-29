@@ -469,12 +469,12 @@ class ChartManager {
                                 else if (label === 'Managed Loads')
                                     return `${label}: ${value} kWh`;
                                 else if (label === 'PV forecast') {
-                                    // Amber bar = PV charging battery (dc_charge=1)
+                                    // Dark amber bar = PV may charge the battery (dc_charge=1)
                                     const isBatteryCharge = context.dataset.backgroundColor instanceof Array
                                         ? context.dataset.backgroundColor[context.dataIndex] !== '#FFA500'
                                         : false;
                                     return isBatteryCharge
-                                        ? `${label}: ${value} kWh \u26a1 charges battery`
+                                        ? `${label}: ${value} kWh \u26a1 may charge battery`
                                         : `${label}: ${value} kWh`;
                                 }
                                 else if (label === 'Grid')
