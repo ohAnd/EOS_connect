@@ -8,6 +8,7 @@ import pytest
 from src.interfaces.price_interface import (
     PriceInterface,
     STROMLIGNING_API_BASE,
+    stromligning_forecast_marker,
     timestamp_key,
 )
 from src.version import __version__
@@ -537,6 +538,49 @@ def test_stromligning_uncovered_tail_is_simple_repetition(monkeypatch, time_fram
         "forecast_type": "simple_repetition",
         "forecast_source": None,
     }
+
+
+_MARKER_ANCHOR = datetime(2026, 11, 22, 23, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize(
+    "forecast_hour,gap_start,expected",
+    [
+        # Forecast from hour 24, tail covered: the forecast is what is hatched.
+        (24, None, (24, "smart_forecast", "stromligning.dk")),
+        # A filled tail after the forecast start does not move the marker.
+        (24, 36, (24, "smart_forecast", "stromligning.dk")),
+        # No forecast entries, a filled tail from 24: repetition from there.
+        (None, 24, (24, "simple_repetition", None)),
+        # Neither: all real.
+        (None, None, (None, "all_real", None)),
+        # Forecast beyond the window: as if there were none.
+        (60, None, (None, "all_real", None)),
+        # Forecast started before slot 0: hatched from the first slot.
+        (-2, None, (0, "smart_forecast", "stromligning.dk")),
+    ],
+)
+def test_stromligning_forecast_marker(forecast_hour, gap_start, expected):
+    """The shared decision both Strømligning sources report to the chart."""
+    forecast_from = (
+        None
+        if forecast_hour is None
+        else _MARKER_ANCHOR + timedelta(hours=forecast_hour)
+    )
+
+    assert (
+        stromligning_forecast_marker(forecast_from, _MARKER_ANCHOR, 48, 3600, gap_start)
+        == expected
+    )
+
+
+def test_stromligning_forecast_marker_counts_quarter_slots():
+    """At 900 s the same hour lands four times as far into the array."""
+    forecast_from = _MARKER_ANCHOR + timedelta(hours=24)
+
+    assert stromligning_forecast_marker(
+        forecast_from, _MARKER_ANCHOR, 192, 900, None
+    ) == (96, "smart_forecast", "stromligning.dk")
 
 
 def test_akkudoktor_hourly(monkeypatch):

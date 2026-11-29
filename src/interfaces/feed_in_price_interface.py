@@ -49,7 +49,11 @@ try:  # running from src/ — src/ is on sys.path
 except ImportError:  # imported as src.interfaces (tests)
     from .http_fetch import bearer_request_kwargs
 from .forecast_metadata import ForecastMetadataMixin
-from .price_interface import STROMLIGNING_HEADERS, fill_price_gaps
+from .price_interface import (
+    STROMLIGNING_HEADERS,
+    fill_price_gaps,
+    stromligning_forecast_marker,
+)
 from .timeseries_normalizer import (
     PRICE_UNIT_TO_EUR_PER_WH,
     TEMPLATE_DOCS_URL,
@@ -1139,8 +1143,10 @@ class FeedInPriceInterface(ForecastMetadataMixin):
             )
             return []
 
-        self._set_stromligning_forecast_metadata(
-            forecast_from, start_time, slot_count, gap_start
+        self._set_forecast_metadata(
+            *stromligning_forecast_marker(
+                forecast_from, start_time, slot_count, self.time_frame_base, gap_start
+            )
         )
         return [round(value, 9) for value in values]
 
