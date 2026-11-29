@@ -693,6 +693,75 @@ curl -X POST "http://localhost:8081/api/backup/import?dry_run=1" \
                     <p>The <code>inverter/special/</code> topics only carry values when the configured inverter
                         supports extended monitoring; on other hardware they stay empty.</p>
 
+                    <h3 id="mqtt-forecast">The plan as time series</h3>
+                    <p>With <code>mqtt.publish_forecast_series</code> enabled (off by default), each new plan is
+                        also published as time series, one retained topic per series under
+                        <code>eos_connect/forecast/</code>. A topic holds the whole series in one JSON message, in
+                        the shape EVCC uses for its MQTT forecasts: <code>[[start, end, value], &hellip;]</code>,
+                        with <code>start</code> and <code>end</code> in unix seconds. The series begin with the
+                        current slot and run to the end of the planning horizon, one entry per slot (15 minutes or
+                        one hour). A message goes out only when a run produces a new plan.</p>
+                    <div class="scroll-x">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th>Topic</th>
+                                    <th>Unit</th>
+                                    <th>Meaning</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <tr>
+                                    <td><code>forecast/soc</code></td>
+                                    <td>%</td>
+                                    <td>Planned battery state of charge</td>
+                                </tr>
+                                <tr>
+                                    <td><code>forecast/grid_import</code>, <code>forecast/grid_export</code></td>
+                                    <td>Wh per slot</td>
+                                    <td>Planned grid import and feed-in</td>
+                                </tr>
+                                <tr>
+                                    <td><code>forecast/load</code>, <code>forecast/pv</code></td>
+                                    <td>Wh per slot</td>
+                                    <td>Load and PV forecast the plan was made from</td>
+                                </tr>
+                                <tr>
+                                    <td><code>forecast/charge_from_grid</code></td>
+                                    <td>0 / 1</td>
+                                    <td>Battery charges from the grid in that slot</td>
+                                </tr>
+                                <tr>
+                                    <td><code>forecast/discharge_allowed</code></td>
+                                    <td>0 / 1</td>
+                                    <td>Battery may discharge, including the PV&gt;load override when it is on</td>
+                                </tr>
+                                <tr>
+                                    <td><code>forecast/cost</code>, <code>forecast/revenue</code></td>
+                                    <td>price currency per slot</td>
+                                    <td>Planned grid cost and feed-in revenue</td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+                    <p>With auto-discovery, each topic becomes a sensor whose state is the current slot's value
+                        and whose <code>forecast</code> attribute is the whole series. An ApexCharts card reads it
+                        directly:</p>
+                    <pre><code>type: custom:apexcharts-card
+graph_span: 48h
+span:
+  start: hour
+series:
+  - entity: sensor.eos_connect_forecast_soc
+    data_generator: |
+      return entity.attributes.forecast.map(e =&gt; [e[0] * 1000, e[2]]);</code></pre>
+                    <p>The largest series stays below 8&nbsp;KB, well within what Home Assistant's recorder
+                        stores. To keep the series out of the database anyway, exclude them:</p>
+                    <pre><code>recorder:
+  exclude:
+    entity_globs:
+      - sensor.eos_connect_forecast_*</code></pre>
+
                     <h3 id="mqtt-commands">Command topics</h3>
                     <p>Five topics accept commands. Each is the state topic with <code>/set</code> appended.</p>
 

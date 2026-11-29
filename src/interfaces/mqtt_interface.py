@@ -915,6 +915,7 @@ class MqttInterface:
             command_template=value.get("command_template")
             and value["command_template"],
             options=value.get("options") and value["options"],
+            json_attributes_template=value.get("json_attributes_template"),
         )
 
     def __publish_mqtt_discovery_message(
@@ -935,6 +936,7 @@ class MqttInterface:
         options: Optional[str] = None,
         value_template: Optional[str] = None,
         command_template: Optional[str] = None,
+        json_attributes_template: Optional[str] = None,
     ) -> None:
         """
         Publish Home Assistant MQTT Auto Discovery message
@@ -953,6 +955,10 @@ class MqttInterface:
             payload["state_topic"] = state_topic
             if value_template:
                 payload["value_template"] = value_template
+            if json_attributes_template:
+                # Attributes from the state topic itself: one message carries both.
+                payload["json_attributes_topic"] = state_topic
+                payload["json_attributes_template"] = json_attributes_template
             if command_topic:
                 payload["command_topic"] = command_topic
             if command_template:

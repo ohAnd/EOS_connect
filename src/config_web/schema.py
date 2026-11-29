@@ -2451,6 +2451,21 @@ _ALL_FIELDS: list[FieldDef] = [
         },
         display_group="Home Assistant",
     ),
+    FieldDef(
+        key="mqtt.publish_forecast_series",
+        field_type="bool",
+        default=False,
+        section="mqtt",
+        level="expert",
+        description=(
+            "Publish the plan as time series (SOC, grid, load, PV, control, cost)"
+            " - one retained JSON message per series under eos_connect/forecast/"
+        ),
+        labels=["restart_required"],
+        help_url="config-system.html#mqtt",
+        depends_on={"mqtt.enabled": [True, "enabled"]},
+        display_group="Home Assistant",
+    ),
     # ===== SYSTEM (top-level settings) =====
     FieldDef(
         key="refresh_time",

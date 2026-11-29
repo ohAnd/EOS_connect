@@ -60,6 +60,7 @@ from interfaces.state_source import (
 from interfaces.evcc_entities import connection_for, connections_from_section
 from loads import api as loads_api
 from loads import mqtt_topics as managed_load_topics
+from interfaces import mqtt_forecast_topics
 from loads.manager import ManagedLoadManager, ManagedLoadSources
 from config_web import ConfigWebModule
 
@@ -852,6 +853,15 @@ if load_manager.enabled_ids():
     )
 else:
     BOOT.skip("load_sensors", "no managed loads configured")
+
+# The plan as time series (#106): opt-in, a few kilobytes per series and run.
+PUBLISH_FORECAST_SERIES = bool(
+    config_manager.config["mqtt"].get("publish_forecast_series", False)
+)
+if PUBLISH_FORECAST_SERIES:
+    mqtt_interface.register_topics(
+        mqtt_forecast_topics.build_topics(price_interface.get_price_currency())
+    )
 
 
 # Callback functions for event handling
@@ -1810,6 +1820,15 @@ class OptimizationScheduler:
             setting_control_data(ac_charge_demand, dc_charge_demand, discharge_allowed)
             # Store the override array for API response
             self._last_dyn_override_array = dyn_override_array
+            if PUBLISH_FORECAST_SERIES:
+                mqtt_interface.update_publish_topics(
+                    mqtt_forecast_topics.build_values(
+                        optimized_response,
+                        json_optimize_input,
+                        time_frame_base,
+                        dyn_override_array,
+                    )
+                )
             # get recent evcc states
             base_control.set_current_evcc_charging_state(
                 evcc_interface.get_charging_state()
