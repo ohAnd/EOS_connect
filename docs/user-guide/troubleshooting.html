@@ -349,6 +349,20 @@ KeyError: 0</code></pre>
                         <p><strong>Fix:</strong> update EOS Connect. After such a run the next one follows
                             at the usual interval.</p>
 
+                        <h3 id="tb-charge-gap-full-hour">Grid charging stops for a few minutes on the full hour</h3>
+                        <p><strong>Symptom:</strong> with the Akkudoktor EOS server in hourly mode, grid
+                            charging pauses right after the full hour and resumes a few minutes later,
+                            although the plan still charges in the new hour:</p>
+                        <pre><code>[CHARGE_DEMAND] Optimizer response extraction: ac_charge[step=3] = 1.000 (100.0%) (time=2026-11-23 03:00, next_step=4 with value=0.000)
+[BASE-CTRL] AC charge demand (Wh/slot) changed to 0.00</code></pre>
+                        <p><strong>Cause:</strong> the run timed to end on the full hour was still planned
+                            from the hour that was ending. EOS assumes a whole hour of charging is left in
+                            it and books the remaining charge there, so the plan for the new hour says
+                            nothing. Most noticeable with the charging curve enabled, which charges more
+                            slowly than EOS plans with.</p>
+                        <p><strong>Fix:</strong> update EOS Connect. A run that ends on the full hour is now
+                            planned from the new hour.</p>
+
                         <h3 id="tb-mqtt-stops">MQTT stops right after a start</h3>
                         <p><strong>Symptom:</strong> with managed loads configured, some starts leave
                             MQTT dead: the EOS Connect entities in Home Assistant stop updating, and

@@ -746,3 +746,85 @@ def test_no_full_slot_without_run(scheduler, base, update_interval, avg_runtime)
             f"interval {update_interval}s: next run {next_run:%H:%M:%S} "
             f"({idle:.0f}s idle)"
         )
+
+
+class TestRunEndingBeforeItsPlannedSlot:
+    """A run planned from the next hour that ends a few seconds before it."""
+
+    BERLIN = pytz.timezone("Europe/Berlin")
+
+    @pytest.fixture(name="interface")
+    def fixture_interface(self):
+        """Interface whose current entry covers 03:00-04:00 with ac_charge 0.8."""
+        with patch("src.interfaces.optimization_interface.EOSBackend"):
+            interface = OptimizationInterface(
+                {"source": "eos_server", "server": "localhost", "port": 1234},
+                3600,
+                self.BERLIN,
+            )
+        slot_start = self.BERLIN.localize(datetime(2026, 11, 23, 3, 0, 0))
+        interface.last_control_data[0].update(
+            {
+                "ac_charge_demand": 0.8,
+                "dc_charge_demand": 0.0,
+                "discharge_allowed": False,
+                "slot": 3,
+                "hour": 3,
+                "valid_from": slot_start,
+                "valid_until": slot_start + timedelta(hours=1),
+            }
+        )
+        return interface
+
+    @staticmethod
+    def _response():
+        """Planned from 04:00: EOS zeroes everything before start_hour."""
+        ac_charge = [0.0] * 48
+        ac_charge[4] = 0.5
+        return {
+            "ac_charge": ac_charge,
+            "dc_charge": [0.0] * 48,
+            "discharge_allowed": [0] * 48,
+            "start_solution": [0, 0],
+            "plan_start": "2026-11-23T04:00:00+01:00",
+        }
+
+    def _examine_at(self, interface, *clock):
+        fixed_now = self.BERLIN.localize(datetime(2026, 11, 23, *clock))
+
+        class _MockDatetime(datetime):
+            """Datetime subclass that returns a fixed 'now'."""
+
+            @classmethod
+            def now(cls, tz=None):
+                """Return the fixed time, optionally converted to *tz*."""
+                return fixed_now.astimezone(tz) if tz is not None else fixed_now
+
+        with patch("src.interfaces.optimization_interface.datetime", _MockDatetime):
+            return interface.examine_response_to_control_data(self._response())
+
+    def test_running_slot_keeps_the_previous_decision(self, interface):
+        """Ended at 03:59:58: 03:00 keeps 0.8, 04:00 takes the new plan."""
+        ac, _, discharge, _, _ = self._examine_at(interface, 3, 59, 58)
+        current, upcoming = interface.get_last_control_data()
+
+        assert ac == 0.8 and discharge is False
+        assert current["ac_charge_demand"] == 0.8 and current["slot"] == 3
+        assert upcoming["ac_charge_demand"] == 0.5 and upcoming["slot"] == 4
+        assert upcoming["valid_from"] == current["valid_until"]
+
+    def test_run_ending_after_the_boundary_takes_its_plan(self, interface):
+        """Ended at 04:00:01: the plan covers the running slot."""
+        ac, _, _, _, _ = self._examine_at(interface, 4, 0, 1)
+
+        assert ac == 0.5
+        assert interface.get_last_control_data()[0]["slot"] == 4
+
+    def test_nothing_to_keep_without_a_current_entry(self, interface):
+        """At startup there is no previous decision to keep."""
+        interface.last_control_data[0].update({"valid_from": None, "valid_until": None})
+
+        ac, _, _, _, _ = self._examine_at(interface, 3, 59, 58)
+
+        assert ac == 0.0
+        assert interface.get_last_control_data()[0]["slot"] == 3

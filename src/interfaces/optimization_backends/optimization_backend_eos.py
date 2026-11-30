@@ -33,6 +33,12 @@ except ImportError:  # imported as src.interfaces... (tests)
 
 logger = logging.getLogger("__main__")
 
+#: How close to the next hour a run may be expected to end and still be planned
+#: from that hour. The scheduler times its quarter-aligned run to end exactly on
+#: the boundary and runtimes scatter by a few seconds around their average, so
+#: "expected to end at 03:59:58" has to count as "ends at 04:00".
+PLAN_AHEAD_MARGIN_SECONDS = 30
+
 # Charge rates EOS_connect pushes into an EOS server that has none of its own,
 # as a factor of the maximum charging power.
 DEFAULT_EV_CHARGE_RATES = sorted([0.0, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0])
@@ -353,6 +359,36 @@ class EOSBackend:
                 eos_request["temperature_forecast"]
             )
 
+    def _plan_start(self, now):
+        """
+        The hour the plan of a run started at *now* should begin with.
+
+        EOS plans from ``start_hour`` as if the whole hour were still ahead, and
+        the plan is put to use when the run ends. A run started at 03:59 with a
+        58 s runtime ends at 04:00, yet planned from 03:00 it books whatever
+        charge is left into the hour that just ended: its plan for 04:00 says
+        "nothing to do", charging stops on the boundary and only resumes with
+        the next run. So the plan starts with the hour the run is expected to
+        end in.
+
+        Never across midnight: ``start_hour`` is 0-23 and indexes arrays
+        anchored on today's midnight, so the hour after 23:00 cannot be
+        expressed.
+
+        Args:
+            now (datetime): The time the run starts, timezone-aware.
+
+        Returns:
+            datetime: The full hour the plan starts with.
+        """
+        current_hour = now.replace(minute=0, second=0, microsecond=0)
+        next_hour = (current_hour + timedelta(hours=1)).astimezone(self.time_zone)
+        avg_runtime = sum(self.last_optimization_runtimes) / 5
+        expected_end = now + timedelta(seconds=avg_runtime + PLAN_AHEAD_MARGIN_SECONDS)
+        if expected_end >= next_hour and next_hour.date() == now.date():
+            return next_hour
+        return current_hour
+
     def optimize(self, eos_request, timeout=180):
         """
         Send the optimize request to the EOS server.
@@ -388,11 +424,9 @@ class EOSBackend:
         # wrong would shift the whole plan on every day of the year rather than
         # two. Left as the server's documented contract. Revisit only with a
         # real EOS instance to test against.
+        plan_start = self._plan_start(datetime.now(self.time_zone))
         request_url = (
-            self.base_url
-            + "/optimize"
-            + "?start_hour="
-            + str(datetime.now(self.time_zone).hour)
+            self.base_url + "/optimize" + "?start_hour=" + str(plan_start.hour)
         )
         logger.info(
             "[OPT-EOS] OPTIMIZE request optimization with: %s - and with timeout: %s",
@@ -426,7 +460,12 @@ class EOSBackend:
                 self.last_optimization_runtime_number + 1
             ) % 5
             avg_runtime = sum(self.last_optimization_runtimes) / 5
-            return response.json(), avg_runtime
+            # The hour the plan starts with, so the caller can tell a run that
+            # ended a few seconds before the hour it was planned from.
+            return {
+                **response.json(),
+                "plan_start": plan_start.isoformat(),
+            }, avg_runtime
         except requests.exceptions.Timeout:
             logger.error(
                 "[OPT-EOS] OPTIMIZE Request timed out after %s seconds | "

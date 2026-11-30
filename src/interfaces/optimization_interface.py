@@ -264,6 +264,40 @@ class OptimizationInterface:
         """
         Examines the optimized response data for control parameters.
 
+        Returns the tuple of _extract_control_data. A run timed to end on a slot
+        boundary is planned from the slot after it (EOSBackend._plan_start).
+        Should it end a few seconds early, its plan has nothing for the slot
+        still running - EOS zeroes everything before start_hour - so that slot
+        keeps what the previous run decided.
+        """
+        previous = dict(self.last_control_data[0])
+        result = self._extract_control_data(optimized_response_in)
+        current = self.last_control_data[0]
+        plan_start = optimized_response_in.get("plan_start")
+        if (
+            plan_start is None
+            or current["valid_until"] != datetime.fromisoformat(plan_start)
+            or current["valid_from"] != previous["valid_from"]
+        ):
+            return result
+        previous.pop("dyn_override_allowed_array", None)
+        current.update(previous)
+        logger.info(
+            "[CHARGE_DEMAND] Run ended before the slot it was planned from (%s):"
+            " current slot keeps its values",
+            plan_start,
+        )
+        return (
+            previous["ac_charge_demand"],
+            previous["dc_charge_demand"],
+            bool(previous["discharge_allowed"]),
+            *result[3:],
+        )
+
+    def _extract_control_data(self, optimized_response_in):
+        """
+        Examines the optimized response data for control parameters.
+
         Returns tuple: (ac_charge, dc_charge, discharge_allowed, response_error, dyn_override_array)
             - ac_charge (float): AC charge demand as relative value
             - dc_charge (float): DC charge demand as relative value
