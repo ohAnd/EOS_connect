@@ -608,19 +608,21 @@ class EOSGeneticPath:  # pylint: disable=too-many-instance-attributes
     # Entry point
     # ------------------------------------------------------------------
 
-    def optimize(self, eos_request, timeout=180):
+    def optimize(self, eos_request, timeout=180, *, now=None):
         """
         Run one optimization through ``/v1/optimize``.
 
         Args:
             eos_request (dict): The request EOS Connect builds for either path.
             timeout (int): Seconds to wait for the optimization.
+            now (datetime): The instant the run was asked for. Every slot of the
+                run - the horizon, the padding, ``plan_slot`` - is counted from it.
 
         Returns:
             tuple: ``(response, elapsed_seconds)`` with the response in the same
             shape the old endpoint produced, or ``({"error": ...}, None)``.
         """
-        now = datetime.now(self.time_zone)
+        now = now or datetime.now(self.time_zone)
         first_slot = self._current_slot(now)
         total_slots = horizon_slots(self.time_frame_base)
 
@@ -679,4 +681,10 @@ class EOSGeneticPath:  # pylint: disable=too-many-instance-attributes
             int(minutes),
             seconds,
         )
-        return self._normalize(response.json(), first_slot, total_slots), elapsed
+        # Plus the grid these arrays are laid on - see
+        # OptimizationInterface.rebase_response.
+        return {
+            **self._normalize(response.json(), first_slot, total_slots),
+            "plan_anchor": local_midnight(self.time_zone, now).isoformat(),
+            "plan_slot": first_slot,
+        }, elapsed

@@ -635,7 +635,7 @@ class ManagedLoadManager:
                 self.registry.drop(item.id)
         return records
 
-    def adopt_schedules(self, schedules, cost=None):
+    def adopt_schedules(self, schedules, cost=None, anchor=None):
         """
         Take the optimizer's placements and settle each gate on them.
 
@@ -650,6 +650,11 @@ class ManagedLoadManager:
         *cost* is what the household pays extra for them, measured by the optimizer
         against a run without them. It is the figure the price limit promises, so it is
         what gets reported rather than the tariff of the hours they happen to occupy.
+
+        *anchor* is the local midnight the schedules count from - the response's. Each
+        load reads its schedule against the anchor of the cycle that offered it, which
+        past midnight is the day before; the schedule is moved onto that anchor first,
+        or a run answered after midnight is read a whole day early.
         """
         if not isinstance(schedules, dict):
             return 0
@@ -685,6 +690,7 @@ class ManagedLoadManager:
             if ctx is None:
                 continue
             ctx = self._at_now(ctx, now)
+            schedule = self._onto_anchor(schedule, anchor, ctx.anchor)
             release = item.adopt_schedule(schedule, ctx, cost=cost)
             if release is not None:
                 self._publish_release(item, release)
@@ -703,6 +709,21 @@ class ManagedLoadManager:
             )
             self.refresh(entry_id)
         return adopted
+
+    def _onto_anchor(self, schedule, anchor, ctx_anchor):
+        """*schedule*, counted from *anchor*, re-indexed to count from *ctx_anchor*."""
+        if anchor is None or not isinstance(schedule, list):
+            return schedule
+        if (anchor.tzinfo is None) != (ctx_anchor.tzinfo is None):
+            # A manager without a time zone counts in naive local time; nothing to
+            # compare against, and it never crosses into the response's zone anyway.
+            return schedule
+        offset = int((anchor - ctx_anchor).total_seconds()) // self.time_frame_base
+        if offset > 0:
+            return [0.0] * offset + list(schedule)
+        if offset < 0:
+            return list(schedule)[-offset:]
+        return schedule
 
     def _at_now(self, ctx, now):
         """

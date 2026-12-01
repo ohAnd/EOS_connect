@@ -331,6 +331,25 @@ battery_interface = factory.create_battery_interface(
                         previous run's values for that slot &mdash; in the control data and in the response
                         arrays the chart and MQTT read. The hour after 23:00 cannot be expressed as a
                         <code>start_hour</code>, so the run ending at midnight is planned from 23:00.</p>
+                    <p>A run is asked for at one instant and answered at another, and the scheduler times it to
+                        finish on a slot boundary &mdash; so the two regularly lie in different slots, and once a
+                        night on different days. The run loop therefore fixes one instant, <code>run_now</code>,
+                        builds the request for it and hands it to the backend, which counts every slot of the run
+                        from it and reports the grid it used: <code>plan_anchor</code> (that local midnight) and
+                        <code>plan_slot</code> (where <code>result[0]</code> sits on it). EVopt and
+                        <code>local_evopt</code> hold it for the whole solve (<code>EVOptBackend._now</code>), so
+                        the answer is put back on the midnight grid with the slot the request was rotated by.</p>
+                    <p><code>OptimizationInterface.rebase_response</code> then puts the answer on the grid of the
+                        moment it is applied, before anything reads it. After midnight every midnight-anchored
+                        array moves back by the length of the day that ended &mdash; the control arrays, the
+                        managed-load schedules, <code>washingstart</code> and the request's <code>ems</code>
+                        series. <code>result</code> loses the slots that ended while the run was out, or is padded
+                        at the front for a run that finishes just before the slot it was planned from. It stamps
+                        <code>anchor</code> and <code>current_slot</code>, and from there on a response means the
+                        same thing to every reader: control arrays counted from today's midnight,
+                        <code>result</code> starting at the current slot. The managed-load manager reads a schedule
+                        against the anchor of the cycle that offered it, so <code>adopt_schedules</code> is given
+                        the response's anchor and moves the schedule onto its own.</p>
                     <p>The battery's charging curve reaches only <code>local_evopt</code>. The request carries
                         the fixed <code>max_charge_power_w</code> for every backend, because EOS and EVopt take one
                         limit for the whole horizon and also use it to cap discharging. The MILP cannot evaluate
