@@ -490,6 +490,90 @@ battery_interface = factory.create_battery_interface(
                 </div>
 
                 <div class="content-section">
+                    <h2 id="web-ui"><i class="fas fa-window-maximize" aria-hidden="true"></i> Web UI</h2>
+                    <p>The dashboard is plain JavaScript under <code>src/web/js/</code> with two stylesheets,
+                        <code>style.css</code> and <code>config.css</code>. Panels are built as template
+                        strings; layout belongs in a class in a stylesheet, colour that depends on the data
+                        may stay inline next to it.</p>
+
+                    <h3 id="ui-overlays-and-dialogs">Overlays and dialogs</h3>
+                    <p>There are two layers, and each has one job. Both live in <code>src/web/js/ui.js</code>.</p>
+                    <div class="scroll-x">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th></th>
+                                    <th>Full-screen overlay</th>
+                                    <th>Dialog</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <tr>
+                                    <td>Call</td>
+                                    <td><code>showFullScreenOverlay(header, html)</code></td>
+                                    <td><code>showDialog({title, body, actions})</code>,
+                                        <code>await confirmDialog({title, message})</code></td>
+                                </tr>
+                                <tr>
+                                    <td>For</td>
+                                    <td>Material: settings, logs, lists, detail views, the wizard</td>
+                                    <td>A question or a short notice with at most three actions</td>
+                                </tr>
+                                <tr>
+                                    <td>Desktop</td>
+                                    <td>Card filling the window minus a 60px margin</td>
+                                    <td>Centred card, 480px wide at most, as tall as its content</td>
+                                </tr>
+                                <tr>
+                                    <td>Phone, portrait</td>
+                                    <td>Card filling the screen minus 8px</td>
+                                    <td>Bottom sheet across the full width, actions stacked, primary on top</td>
+                                </tr>
+                                <tr>
+                                    <td>Stacking</td>
+                                    <td>One at a time; opening another replaces the content</td>
+                                    <td>On top of the overlay; closing it leaves the overlay as it was</td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+                    <p>The rules that follow from that:</p>
+                    <ul>
+                        <li><strong>A confirmation is a dialog.</strong> Rendering one into the full-screen
+                            overlay puts three lines in the corner of an empty screen and, opened from
+                            inside Settings, throws Settings away on Cancel.</li>
+                        <li><strong>No <code>window.confirm</code> or <code>alert</code>.</strong> They cannot
+                            be styled, block the polling loop and look different in every browser. Use
+                            <code>confirmDialog</code> for a question and <code>showDialog</code> with a
+                            single <em>OK</em> for a notice.</li>
+                        <li><strong>Actions are listed primary-last.</strong> On a desktop that puts the
+                            primary action on the right; on a phone the stylesheet reverses the stack so it
+                            lands on top. Use <code>variant: 'danger'</code> for anything that cannot be
+                            undone.</li>
+                        <li><strong>Return <code>false</code> from an action's <code>onClick</code></strong>
+                            to keep the dialog open while a request runs, and close it with
+                            <code>closeDialog()</code> afterwards.</li>
+                        <li><strong><code>title</code> and <code>message</code> are text.</strong>
+                            <code>body</code> is HTML, so escape anything user- or server-provided that goes
+                            into it.</li>
+                        <li><strong>Escape closes the top layer only.</strong> The dialog stops the key
+                            before the overlay underneath sees it.</li>
+                    </ul>
+
+                    <h3 id="ui-responsive">Phones and turning the device</h3>
+                    <p>Size and arrange things with media queries in the stylesheet, not with
+                        <code>isMobile()</code> in the template. <code>isMobile()</code> is read once, when
+                        the HTML is built, so a panel opened in portrait keeps its phone layout after the
+                        device is turned; a media query is re-evaluated. The breakpoint is
+                        <code>max-width: 768px</code>; add <code>orientation: portrait</code> where a
+                        layout only works on a tall screen, as the dialog's bottom sheet does.</p>
+                    <p>Each panel has a Playwright test under <code>tests/web/</code> that opens it at
+                        phone and desktop sizes and checks that nothing overflows horizontally
+                        &mdash; <code>test_dialog_ui.py</code> and <code>test_pv_autoscaling_ui.py</code>
+                        are the patterns to copy.</p>
+                </div>
+
+                <div class="content-section">
                     <h2 id="dev-setup"><i class="fas fa-wrench" aria-hidden="true"></i> Development setup</h2>
                     <p>Python 3.13 &mdash; that is what the Dockerfile builds on and what CI runs.</p>
                     <div class="scroll-x">

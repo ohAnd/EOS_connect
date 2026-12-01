@@ -59,11 +59,11 @@ def test_the_restart_banner_carries_the_button(page):
 
 @pytest.mark.browser
 def test_the_button_asks_before_restarting(page):
-    """No window.confirm anywhere in this project; it uses the shared overlay."""
+    """No window.confirm anywhere in this project; it uses the shared dialog."""
     _open_config(page)
     page.evaluate("() => configurationManager.restartNow('test')")
     page.wait_for_selector("#cfg-restart-confirm", state="visible")
-    assert "Cancel" in page.inner_text("#full_screen_content")
+    assert "Cancel" in page.inner_text("#dialog_overlay")
 
 
 @pytest.mark.browser
@@ -75,7 +75,7 @@ def test_the_pending_settings_are_named_in_the_confirmation(page):
         "        configurationManager.restartNow('test'); }"
     )
     page.wait_for_selector("#cfg-restart-confirm", state="visible")
-    content = page.inner_text("#full_screen_content")
+    content = page.inner_text("#dialog_overlay")
     assert "mqtt.broker" in content
     assert "eos.source" in content
 
@@ -85,10 +85,11 @@ def test_cancelling_restarts_nothing(page, restart_manager):
     _open_config(page)
     page.evaluate("() => configurationManager.restartNow('test')")
     page.wait_for_selector("#cfg-restart-confirm", state="visible")
-    page.click("#full_screen_content button:has-text('Cancel')")
-    # closeFullScreenOverlay hides the host; it does not empty it.
-    page.wait_for_selector("#cfg-restart-confirm", state="hidden")
+    page.click("#dialog_overlay button:has-text('Cancel')")
+    page.wait_for_selector("#dialog_overlay", state="detached")
     assert restart_manager.requested is False
+    # The dialog sat on top of Settings; cancelling must hand them back untouched.
+    assert page.is_visible(".config-field")
 
 
 @pytest.mark.browser
@@ -147,6 +148,9 @@ def test_a_restart_already_running_is_reported_not_repeated(page, restart_manage
 
     assert response.value.status == 409
     assert restart_manager.details["reason"] == "something else"
+    # Nothing is restarting on our behalf, so Settings stay where they were.
+    page.wait_for_selector("#dialog_overlay", state="detached")
+    assert page.is_visible(".config-field")
 
 
 @pytest.mark.browser
