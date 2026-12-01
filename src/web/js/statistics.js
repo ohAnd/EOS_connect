@@ -102,7 +102,12 @@ class StatisticsManager {
             const pa = data.pv_autoscaling || {};
             const enabled = pa.enabled || false;
             const sf = pa.scale_factors || pa.computed_scale_factors || {};
-            const lastReading = pa.last_reading_timestamp || pa.last_reading;
+            // `last_reading_timestamp` is the START of the hour the newest stored delta
+            // covers: the meter read at 11:00 is filed as 10:00-11:00. The reading itself
+            // was taken at the end of that hour, which is what "last reading" has to show -
+            // showing the start reads like a clock one hour behind.
+            const lastPeriodStart = Date.parse(pa.last_reading_timestamp || pa.last_reading || '');
+            const lastReadingAt = isNaN(lastPeriodStart) ? null : new Date(lastPeriodStart + 3600 * 1000);
             const aggregated = pa.aggregated_history || data.aggregated || {};
             const days = aggregated.days || [];
             const todays_partial = pa.todays_partial_data || {};
@@ -394,7 +399,12 @@ class StatisticsManager {
                     .sort((a, b) => new Date(b.date) - new Date(a.date));
 
                 sortedDays.forEach(day => {
-                    const dateObj = new Date(day.date);
+                    // A bare "YYYY-MM-DD" parses as UTC midnight, which west of UTC is
+                    // the evening before. Build it as a local calendar day instead.
+                    const dateParts = String(day.date).split('-').map(Number);
+                    const dateObj = dateParts.length === 3
+                        ? new Date(dateParts[0], dateParts[1] - 1, dateParts[2])
+                        : new Date(NaN);
                     const dateStr = isNaN(dateObj.getTime())
                         ? String(day.date)
                         : dateObj.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
@@ -517,7 +527,10 @@ class StatisticsManager {
                             <div>${statusIcon} ${statusText}</div>
                         </div>
                         <div style="font-size: 0.9em; color: #aaa;">
-                            ${lastReading ? 'Last updated: ' + new Date(lastReading).toLocaleString() : 'No data available'}
+                            ${lastReadingAt
+                                ? `Last reading: ${lastReadingAt.toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' })}
+                                   <span style="color: #777;">· meter read every full hour, factors recalculated right after</span>`
+                                : 'No data available'}
                         </div>
                     </div>
 

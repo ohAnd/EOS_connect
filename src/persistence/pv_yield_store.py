@@ -3,7 +3,7 @@ PvYieldStore - hourly PV yield history for the PV autoscaler.
 
 Stores one row per recorded hour (measured counter delta plus the forecast that had
 been predicted for that hour) in the shared SQLite database, and serves the rolling
-window the autoscaler derives its scale factors from.
+window of whole local days the autoscaler derives its scale factors from.
 """
 import logging
 import math
@@ -67,13 +67,18 @@ ORIGIN_MEASURED = None
 ORIGIN_IMPORTED = "imported"   # restored at its original timestamp
 ORIGIN_SEEDED = "seeded"       # restored with its timestamp shifted into the window
 
-# Timestamps are written as UTC ISO-8601 ("2026-08-22T08:00:00+00:00"), which does not
-# compare lexicographically against SQLite's datetime() output ("2026-08-22 08:00:00"):
-# the 'T' sorts above the space, so a plain `timestamp < datetime('now', ?)` never
-# matches rows on the boundary date. Compare the leading "YYYY-MM-DDTHH:MM:SS" of both
-# sides instead, which is well-ordered and offset-free.
-_TS_PREFIX = "substr(timestamp, 1, 19)"
-_CUTOFF = "strftime('%Y-%m-%dT%H:%M:%S', 'now', ?)"
+
+
+def retention_start(today_local: date_cls, retention_days: int) -> date_cls:
+    """
+    Oldest local calendar day the retention window keeps.
+
+    The window is ``retention_days`` complete days before today, plus today itself.
+    Counting whole local days rather than hours means the oldest day leaves the window
+    in one piece at midnight; an hour-based window would trim it one hour at a time
+    while today fills up, leaving a half day both in the overview and in the factors.
+    """
+    return today_local - timedelta(days=max(int(retention_days), 0))
 
 
 # Rows arrive from a user-supplied backup file, so every field is treated as untrusted.
@@ -560,7 +565,7 @@ class PvYieldStore:
 
         zone = _zone(tz_name)
         today_local = datetime.now(zone).date()
-        cutoff = datetime.now(timezone.utc) - timedelta(days=retention_days)
+        oldest_kept = retention_start(today_local, retention_days).isoformat()
 
         local_dates = sorted(row["local_date"] for row in prepared)
         newest = local_dates[-1]
@@ -572,9 +577,7 @@ class PvYieldStore:
             "valid": len(prepared),
             "skipped": skipped,
             "invalid": invalid,
-            "outside_retention": sum(
-                1 for row in prepared if _parse_timestamp(row["timestamp"]) < cutoff
-            ),
+            "outside_retention": sum(1 for row in prepared if row["local_date"] < oldest_kept),
             "newest_local_date": newest,
             "oldest_local_date": local_dates[0],
             "age_days": age_days,
@@ -586,11 +589,11 @@ class PvYieldStore:
             "collisions": 0,
         }
         if mode == "seed":
-            plan.update(self._plan_seed(plan, today_local, cutoff, zone))
+            plan.update(self._plan_seed(plan, today_local, oldest_kept, zone))
         return plan
 
     def _plan_seed(
-        self, plan: Dict[str, Any], today_local: date_cls, cutoff: datetime, zone
+        self, plan: Dict[str, Any], today_local: date_cls, oldest_kept: str, zone
     ) -> Dict[str, Any]:
         """
         Shift a plan's rows forward so the newest one lands on yesterday.
@@ -624,7 +627,7 @@ class PvYieldStore:
         collisions = 0
         for row in plan["rows"]:
             moved = _shift_row(row, shift_days, zone)
-            if _parse_timestamp(moved["timestamp"]) < cutoff:
+            if moved["local_date"] < oldest_kept:
                 dropped_old += 1
                 continue
             # Also catches two source rows collapsing onto one local hour, which the
@@ -723,13 +726,16 @@ class PvYieldStore:
         )
         return self._as_dict(rows[0]) if rows else None
 
-    def get_history_last_n_days(self, days: int = 7) -> List[dict]:
-        """Return every recorded hour within the last `days` days, oldest first."""
+    def get_history_since(self, oldest_local_date: str) -> List[dict]:
+        """Return every recorded hour from local day `oldest_local_date` on, oldest first.
+
+        See ``retention_start`` for how the autoscaler derives that day.
+        """
         rows = self._store.query(
             f"SELECT {_COLUMNS} FROM pv_yield_history "
-            f"WHERE {_TS_PREFIX} >= {_CUTOFF} "
+            "WHERE local_date >= ? "
             "ORDER BY timestamp ASC",
-            (f"-{days} days",),
+            (oldest_local_date,),
         )
         return [self._as_dict(row) for row in rows]
 
@@ -744,10 +750,10 @@ class PvYieldStore:
         )
         return [self._as_dict(row) for row in rows]
 
-    def purge_old_records(self, days: int = 7) -> int:
-        """Delete records older than `days` days and return how many were removed."""
+    def purge_before(self, oldest_local_date: str) -> int:
+        """Delete every hour of local days before `oldest_local_date`; return the count."""
         cur = self._store.execute(
-            f"DELETE FROM pv_yield_history WHERE {_TS_PREFIX} < {_CUTOFF}",
-            (f"-{days} days",),
+            "DELETE FROM pv_yield_history WHERE local_date < ?",
+            (oldest_local_date,),
         )
         return cur.rowcount if hasattr(cur, "rowcount") else 0

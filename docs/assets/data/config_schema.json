@@ -2584,7 +2584,7 @@
       "default": 7,
       "section": "pv_autoscaling",
       "level": "standard",
-      "description": "How many days of measured PV yield to retain for scaling (1-14 days)",
+      "description": "How many complete past days of measured PV yield to keep for scaling, in addition to today (1-14 days)",
       "labels": [],
       "help_url": "config-solar.html#pv-autoscaling",
       "validation": {
