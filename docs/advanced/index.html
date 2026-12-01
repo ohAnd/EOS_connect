@@ -90,7 +90,10 @@
                                 <tr>
                                     <td><code>GET /json/optimize_response.json</code></td>
                                     <td>The optimizer's answer to it &mdash; the schedule everything else is
-                                        derived from.</td>
+                                        derived from. The control arrays count from the local midnight in
+                                        <code>anchor</code>, the <code>result</code> series start at
+                                        <code>current_slot</code>; <code>plan_anchor</code> and
+                                        <code>plan_slot</code> name the grid the run was planned on.</td>
                                 </tr>
                                 <tr>
                                     <td><code>GET /json/test/&lt;filename&gt;</code></td>

@@ -1311,3 +1311,6 @@ class TestPlanStart:
 
         assert mock_post.call_args.args[0].endswith("/optimize?start_hour=4")
         assert result["plan_start"] == "2026-11-23T04:00:00+01:00"
+        # The grid the arrays are laid on: the request's midnight, result from 04:00.
+        assert result["plan_anchor"] == "2026-11-23T00:00:00+01:00"
+        assert result["plan_slot"] == 4

@@ -961,10 +961,20 @@ def test_the_plan_strip_is_labelled_with_the_time_of_day(page):
     ticks = page.evaluate(
         """() => [...document.querySelectorAll('#full_screen_content span')]
             .map(e => e.textContent.trim())
-            .filter(t => /^(00|06|12|18)$/.test(t))"""
+            .filter(t => /^[0-2][0-9]$/.test(t))"""
     )
-    # Every six hours across a two-day horizon.
-    assert ticks[:4] == ["00", "06", "12", "18"]
+    # Every six hours across a two-day horizon, starting at the plan's midnight as
+    # the browser's clock reads it: this harness runs the server in Berlin and the
+    # browser in UTC, so that midnight is labelled 23.
+    first = page.evaluate(
+        """async () => {
+            const data = await (await fetch('api/managed_loads/')).json();
+            return String(new Date(data.loads[0].plan_anchor).getHours()).padStart(2, '0');
+        }"""
+    )
+    hours = [int(t) for t in ticks]
+    assert ticks[0] == first
+    assert all((b - a) % 24 == 6 for a, b in zip(hours, hours[1:4]))
     assert len(ticks) >= 8
 
 
@@ -1400,3 +1410,53 @@ def test_a_load_with_a_real_demand_still_says_needed(page):
 
     assert "Energy needed" in shown
     assert "Energy forecast" not in shown
+
+
+def test_a_plan_from_before_midnight_is_drawn_on_its_own_day(page):
+    """
+    Planned on the 5th, looked at on the 6th at 00:xx before the next cycle.
+
+    The plan's slot 24 is today's 00:00. Counted from today's midnight instead, the
+    "now" marker sat on the 5th's 00:00 and every bar was a day late.
+    """
+    _open_overlay(page)
+    now_bar = page.evaluate(
+        """() => {
+            data_controls = Object.assign({}, data_controls || {}, {
+                anchor: '2026-09-06T00:00:00+02:00', current_slot: 0});
+            const plan = new Array(48).fill(0);
+            plan[24] = 500;
+            const load = {id: 'pool', type: 'pool_heatpump', enabled: true,
+                reason: 'below target', energy_needed_wh: 500, planned_wh: 500,
+                plan: plan, plan_anchor: '2026-09-05T00:00:00+02:00',
+                plan_reasons: [], model: {}, release: null, detail: {}};
+            document.getElementById('full_screen_content').innerHTML =
+                controlsManager._managedLoadCard(load, 3600, 0);
+            const bars = [...document.querySelectorAll(
+                '#full_screen_content div[data-slot-bar]')];
+            return bars.findIndex(e => e.getAttribute('title').includes('happening now'));
+        }"""
+    )
+    assert now_bar == 24
+
+
+def test_a_plan_without_an_anchor_still_counts_from_today(page):
+    """An older server sends no plan_anchor; nothing changes for it."""
+    _open_overlay(page)
+    now_bar = page.evaluate(
+        """() => {
+            data_controls = Object.assign({}, data_controls || {}, {
+                anchor: '2026-09-06T00:00:00+02:00', current_slot: 3});
+            const plan = new Array(48).fill(0);
+            plan[3] = 500;
+            const load = {id: 'pool', type: 'pool_heatpump', enabled: true,
+                reason: 'below target', energy_needed_wh: 500, planned_wh: 500,
+                plan: plan, plan_reasons: [], model: {}, release: null, detail: {}};
+            document.getElementById('full_screen_content').innerHTML =
+                controlsManager._managedLoadCard(load, 3600, 3);
+            const bars = [...document.querySelectorAll(
+                '#full_screen_content div[data-slot-bar]')];
+            return bars.findIndex(e => e.getAttribute('title').includes('happening now'));
+        }"""
+    )
+    assert now_bar == 3

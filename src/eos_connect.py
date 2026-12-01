@@ -1116,12 +1116,14 @@ last_managed_forecast = {}
 
 
 # summarize all date
-def create_optimize_request():
+def create_optimize_request(run_now=None):
     """
     Creates an optimization request payload for energy management systems.
 
     Args:
-        api_version (str): The API version to use for the request. Defaults to "new".
+        run_now (datetime): The instant the run is asked for. The backend counts
+            the run's slots from the same instant, so the in-progress slot
+            discounted here is the one it plans first.
 
     Returns:
         dict: A dictionary containing the payload for the optimization request.
@@ -1178,7 +1180,7 @@ def create_optimize_request():
             "source", "eos_server"
         )
         if eos_source_for_scale in ("evopt", "local_evopt"):
-            now = datetime.now(time_zone)
+            now = run_now or datetime.now(time_zone)
             # Absolute seconds since true local midnight: the arrays indexed
             # below are midnight-anchored, and the wall clock sits one slot off
             # against them for ~21 hours after each DST transition. The modulo
@@ -1355,13 +1357,16 @@ def appliance_start_datetime():
     """The absolute instant washingstart names, or None when there is none.
 
     washingstart is a slot index into the 48-hour midnight-anchored arrays, so
-    it reaches 47 - anything from 24 up is TOMORROW.
+    it reaches 47 - anything from 24 up is TOMORROW. It counts from the midnight
+    of the response it came with, not from today's: between midnight and the
+    next run that is yesterday, and counting from today put the start a day late.
     """
     slot = eos_interface.get_home_appliance_start_hour()
     if not isinstance(slot, int) or isinstance(slot, bool) or slot < 0:
         return None
+    anchor = eos_interface.get_plan_anchor() or local_midnight(time_zone)
     # astimezone() re-normalizes the pytz offset across a DST transition.
-    return (local_midnight(time_zone) + timedelta(hours=slot)).astimezone(time_zone)
+    return (anchor + timedelta(hours=slot)).astimezone(time_zone)
 
 
 def appliance_start_clock_hour():
@@ -1711,8 +1716,11 @@ class OptimizationScheduler:
         if getattr(eos_interface, "schedules_managed_loads", False):
             managed_records = load_manager.schedulable()
 
-        # create optimize request
-        json_optimize_input = create_optimize_request()
+        # One instant for the whole run: the request is built for it and the backend
+        # counts its slots from it. The answer comes back later - often in the next
+        # slot, once a night on the next day - and rebase_response moves it there.
+        run_now = datetime.now(time_zone)
+        json_optimize_input = create_optimize_request(run_now)
         self.__set_state_request()
 
         with open(
@@ -1732,10 +1740,11 @@ class OptimizationScheduler:
                 managed_loads=managed_records,
                 managed_load_budget_w=load_manager.max_power_w,
                 charge_power_limit=charge_curve,
+                run_now=run_now,
             )
         else:
             optimized_response, avg_runtime = eos_interface.optimize(
-                json_optimize_input, charge_power_limit=charge_curve
+                json_optimize_input, charge_power_limit=charge_curve, run_now=run_now
             )
         # Store the runtime for use in sleep calculation (defensive against None)
         try:
@@ -1760,6 +1769,11 @@ class OptimizationScheduler:
         # the gap between two schedules the load manager has to tolerate.
         load_manager.scheduler_runtime = self._last_avg_runtime
 
+        # Put the response on the grid of now before anything reads it: it was
+        # planned for run_now, which is often a slot - or a day - behind. This also
+        # stamps `anchor` and `current_slot`, which the UI and MQTT align with.
+        response_now = datetime.now(time_zone)
+        eos_interface.rebase_response(optimized_response, response_now)
         # Read the control data before anything is serialized: when a run ends just
         # before the slot it was planned from, this writes the kept values back into
         # the response, so the stored JSON, the chart and MQTT show what is applied.
@@ -1771,20 +1785,12 @@ class OptimizationScheduler:
             dyn_override_array,
         ) = eos_interface.examine_response_to_control_data(optimized_response)
 
-        json_optimize_input["timestamp"] = datetime.now(time_zone).isoformat()
+        # When the request was built for, not when the answer arrived.
+        json_optimize_input["timestamp"] = run_now.isoformat()
         self.last_request_response["request"] = json.dumps(
             json_optimize_input, indent=4
         )
-        response_now = datetime.now(time_zone)
-        response_anchor = local_midnight(time_zone, response_now)
         optimized_response["timestamp"] = response_now.isoformat()
-        # The absolute slot this response was produced in, plus the grid anchor
-        # it counts from - the UI aligns the midnight-anchored arrays with
-        # these instead of re-deriving a slot from a browser clock.
-        optimized_response["current_slot"] = (
-            int((response_now - response_anchor).total_seconds()) // time_frame_base
-        )
-        optimized_response["anchor"] = response_anchor.isoformat()
         # The managed loads that are part of `gesamtlast` rather than something the
         # solver placed. Attached here, after the request went out, because it is ours
         # alone: an EOS server validates what it is posted and would reject the key.
@@ -1817,6 +1823,7 @@ class OptimizationScheduler:
             load_manager.adopt_schedules(
                 optimized_response.get("managed_loads") or {},
                 cost=optimized_response.get("managed_loads_cost"),
+                anchor=eos_interface.get_plan_anchor(),
             )
 
         if error is not True:

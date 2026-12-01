@@ -110,6 +110,9 @@ class ManagedLoad:
         self.max_price_eur_per_wh = self._price_cap(resolved, "max_price_ct_kwh")
 
         self.last_plan = []
+        # The local midnight last_plan counts from: the anchor of the cycle it was
+        # planned in, which past midnight is the day before until the next cycle.
+        self.last_plan_anchor = None
         self.last_slot_capacity_wh = 0.0
         # The permanent draw the meter showed while the appliance was idle, in watts.
         # The standby forecast keeps the last measured figure while the appliance runs,
@@ -390,6 +393,7 @@ class ManagedLoad:
         deferred = defer_gate and _offerable(demand)
         if not (deferred and self.last_schedule_at is not None):
             self.last_plan = plan
+            self.last_plan_anchor = ctx.anchor
         self.last_release = release
 
         if not any(plan):
@@ -446,6 +450,7 @@ class ManagedLoad:
         if len(plan) < ctx.slot_count:
             plan += [0.0] * (ctx.slot_count - len(plan))
         self.last_plan = plan[: ctx.slot_count]
+        self.last_plan_anchor = ctx.anchor
         self.last_schedule_at = ctx.now
         # What the household actually pays extra, where the optimizer measured it. The
         # tariff of the occupied hours is the fallback, and only a rough guide: it
@@ -756,6 +761,12 @@ class ManagedLoad:
             "energy_needed_wh": round(demand.total_wh, 1) if demand else 0.0,
             "planned_wh": round(sum(self.last_plan), 1) if self.last_plan else 0.0,
             "plan": [round(value, 1) for value in self.last_plan],
+            # What slot 0 of `plan` (and of the slot reasons and series) is. Not today's
+            # midnight between midnight and the next cycle, so the card must not assume it.
+            "plan_anchor": (
+                self.last_plan_anchor.isoformat()
+                if self.last_plan_anchor is not None else None
+            ),
             # Who placed this plan: the optimizer while its answers keep arriving, the
             # fallback once its silence has outlasted the staleness age. Read "who is
             # the planner", not a quality judgement.

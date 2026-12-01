@@ -224,6 +224,19 @@ def test_status_reports_the_plan_and_the_release(make_manager, installation):
     assert status["contribution_total_wh"] > 0
 
 
+def test_status_names_the_midnight_the_plan_counts_from(make_manager, installation):
+    """
+    Between midnight and the next cycle the plan still counts from yesterday; the
+    card has to be told, or it draws every bar a day off.
+    """
+    manager = make_manager([POOL])
+    _run(manager, installation, water_c=24.0)
+
+    load = manager.status()["loads"][0]
+    assert load["plan_anchor"] == manager.instance("pool").last_plan_anchor.isoformat()
+    assert load["plan_anchor"].endswith(("T00:00:00", "+00:00", "+01:00", "+02:00"))
+
+
 # --- immediate effect --------------------------------------------------------------------
 
 def test_a_push_takes_effect_without_waiting_for_the_next_cycle(make_manager):

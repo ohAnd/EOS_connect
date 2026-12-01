@@ -31,6 +31,11 @@ except ImportError:  # imported as src.interfaces... (tests)
         supports_genetic_optimize,
     )
 
+try:  # running from src/ as a script - src/ is on sys.path
+    from timeseries_grid import local_midnight
+except ImportError:  # imported as src.interfaces... (tests)
+    from ...timeseries_grid import local_midnight
+
 logger = logging.getLogger("__main__")
 
 #: How close to the next hour a run may be expected to end and still be planned
@@ -267,7 +272,7 @@ class EOSBackend:
                 + "rates for electric vehicles"
             )
 
-    def _get_expected_hourly_slots(self):
+    def _get_expected_hourly_slots(self, now=None):
         """
         Returns the expected number of hourly slots for the 2-day window
         (today midnight to day-after-tomorrow midnight) that the EOS server
@@ -279,7 +284,7 @@ class EOSBackend:
         tz = self.time_zone
         if isinstance(tz, str):
             tz = pytz.timezone(tz)
-        today = datetime.now(tz).date()
+        today = (now.astimezone(tz) if now is not None else datetime.now(tz)).date()
         today_midnight = tz.localize(
             datetime(today.year, today.month, today.day, 0, 0, 0)
         )
@@ -389,14 +394,32 @@ class EOSBackend:
             return next_hour
         return current_hour
 
-    def optimize(self, eos_request, timeout=180):
+    def _plan_grid(self, now, plan_start):
+        """
+        The grid the response's arrays are laid on - see
+        OptimizationInterface.rebase_response. EOS answers with the control arrays
+        anchored on the request's midnight and the result series starting at
+        start_hour.
+        """
+        plan_anchor = local_midnight(self.time_zone, now)
+        return {
+            "plan_anchor": plan_anchor.isoformat(),
+            "plan_slot": int((plan_start - plan_anchor).total_seconds())
+            // self.time_frame_base,
+        }
+
+    def optimize(self, eos_request, timeout=180, *, now=None):
         """
         Send the optimize request to the EOS server.
         Returns (response_json, avg_runtime)
+
+        *now* is the instant the run was asked for; the plan's hour and the grid
+        reported with the response are taken from it.
         """
+        now = now or datetime.now(self.time_zone)
         eos_request = self._drop_unsupported_inverter_keys(eos_request)
         if self._genetic_path is not None:
-            return self._genetic_path.optimize(eos_request, timeout)
+            return self._genetic_path.optimize(eos_request, timeout, now=now)
         # Adjust all arrays for DST before sending to EOS server.
         # Sources always produce 48 (hourly) or 192 (15-min) slots.
         # For old EOS (< 0.1.0), the server computed a DST-aware expected
@@ -404,8 +427,7 @@ class EOSBackend:
         # mismatched arrays.  _adjust_arrays_for_dst handles this trimming.
         # For EOS >= 0.1.0, horizon_hours is fixed at 48 and the server
         # handles DST internally, so _adjust_arrays_for_dst is a no-op.
-        expected_hourly = self._get_expected_hourly_slots()
-        self._adjust_arrays_for_dst(eos_request, expected_hourly)
+        self._adjust_arrays_for_dst(eos_request, self._get_expected_hourly_slots(now))
 
         headers = {"accept": "application/json", "Content-Type": "application/json"}
         # start_hour is the EOS server's wire contract and means the wall-clock
@@ -424,7 +446,7 @@ class EOSBackend:
         # wrong would shift the whole plan on every day of the year rather than
         # two. Left as the server's documented contract. Revisit only with a
         # real EOS instance to test against.
-        plan_start = self._plan_start(datetime.now(self.time_zone))
+        plan_start = self._plan_start(now)
         request_url = (
             self.base_url + "/optimize" + "?start_hour=" + str(plan_start.hour)
         )
@@ -465,6 +487,7 @@ class EOSBackend:
             return {
                 **response.json(),
                 "plan_start": plan_start.isoformat(),
+                **self._plan_grid(now, plan_start),
             }, avg_runtime
         except requests.exceptions.Timeout:
             logger.error(
