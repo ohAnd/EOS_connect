@@ -1166,6 +1166,136 @@ input[type="number"] {
 }
 
 /* ===================================
+   Dialog (showDialog / confirmDialog in ui.js)
+
+   A short question or notice, sized to its content - not the full-screen card above,
+   which left a three-line confirmation in the corner of an empty screen. Its own layer
+   above #full_screen_overlay (1000) and below #loading-modal (10001), so it can be
+   opened from inside an overlay and cancelled back into it.
+
+   Desktop: centred card, 480px at most. Phone in portrait: bottom sheet across the
+   full width, actions stacked with the primary one on top - where the thumb is.
+   =================================== */
+
+.dialog-overlay {
+    position: fixed;
+    inset: 0;
+    background-color: rgba(0, 0, 0, 0.6);
+    z-index: 1100;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    box-sizing: border-box;
+}
+
+.dialog-card {
+    background-color: rgb(78, 78, 78);
+    border-radius: 10px;
+    box-shadow: 0 0 20px rgba(0, 0, 0, 0.5);
+    width: min(480px, 100%);
+    max-height: 100%;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+
+.dialog-header {
+    padding: 15px 20px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+    background-color: rgb(58, 58, 58);
+    color: lightgray;
+    font-weight: bold;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+}
+
+.dialog-close {
+    background: none;
+    border: none;
+    color: lightgray;
+    font-size: 1.5em;
+    cursor: pointer;
+    padding: 0;
+    width: 30px;
+    height: 30px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 50%;
+    transition: background-color 0.2s;
+    flex-shrink: 0;
+}
+
+.dialog-close:hover {
+    background-color: rgba(255, 255, 255, 0.1);
+}
+
+.dialog-body {
+    padding: 20px;
+    overflow: auto;
+    color: #ccc;
+    font-size: 0.9em;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+}
+
+.dialog-body p {
+    margin: 0 0 12px 0;
+}
+
+.dialog-body p:last-child {
+    margin-bottom: 0;
+}
+
+.dialog-actions {
+    display: flex;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 0 20px 20px 20px;
+}
+
+.dialog-actions .config-btn {
+    justify-content: center;
+}
+
+@media (max-width: 768px) and (orientation: portrait) {
+    .dialog-overlay {
+        align-items: flex-end;
+        padding: 8px;
+    }
+
+    .dialog-card {
+        width: 100%;
+        border-radius: 12px;
+    }
+
+    .dialog-header {
+        padding: 12px 15px;
+    }
+
+    .dialog-body {
+        padding: 15px;
+    }
+
+    /* Stacked full-width, primary first: the action list is declared primary-last
+       for the desktop row, so reverse it here. */
+    .dialog-actions {
+        flex-direction: column-reverse;
+        padding: 0 15px 15px 15px;
+    }
+
+    .dialog-actions .config-btn {
+        width: 100%;
+        padding: 12px 18px;
+        font-size: 1em;
+    }
+}
+
+/* ===================================
    PV Autoscaling overlay
 
    Built as a template string in statistics.js, so only the layout properties live here —

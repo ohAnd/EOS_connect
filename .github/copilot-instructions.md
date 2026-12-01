@@ -508,6 +508,8 @@ These rules emerged from comprehensive manual testing (154 test cases) and must 
 - **Error overlay interaction**: The startup error overlay (`#overlay`) blocks the full page. Any overlay (wizard, config) that needs to appear on top must hide `#overlay` first.
 - **Restart guidance**: When config changes require restart, show clear visual hints (amber banner) on both the wizard completion screen and the dashboard error overlay.
 - **z-index management**: Wizard and full-screen overlays must have higher z-index than the startup overlay
+- **Overlay vs. dialog** (full guideline: `docs/developer/index.html#ui-overlays-and-dialogs`): `showFullScreenOverlay()` is for material (settings, logs, lists, detail views). A question or short notice is `showDialog()` / `confirmDialog()` from `ui.js` — a separate layer on top that leaves the overlay underneath intact. Never `window.confirm()` or `alert()`.
+- **Responsive layout in CSS**: Use classes and media queries (`max-width: 768px`, plus `orientation: portrait` where needed), not `isMobile()` inline styles — those are read once and break when the device is turned. Every panel gets a Playwright test at phone and desktop size in `tests/web/`.
 
 #### Hot Reload Design
 

@@ -2361,40 +2361,43 @@ class ConfigurationManager {
     /**
      * Ask, then restart EOS Connect.
      *
-     * Confirmation goes through the overlay the rest of the UI uses; there is
-     * no window.confirm anywhere in this project.
+     * A dialog on top of whatever is open, never window.confirm and never the
+     * full-screen overlay: asked from inside Settings, Cancel has to leave
+     * Settings where they were.
      * @param {string} reason Recorded in the log, so it is clear what triggered it
      */
     restartNow(reason = "requested from the web interface") {
-        // Held on the manager rather than interpolated into the button's
-        // onclick: the reason is free text, and any quote in it would close the
-        // attribute early and take the rest of the markup with it.
+        // Held on the manager rather than interpolated into markup: the reason is
+        // free text.
         this._pendingRestartReason = reason;
 
         const pending = this.restartFields.length
-            ? `<p style="color:#ccc;font-size:0.9em;margin:0 0 14px 0;">
-                 Waiting to be applied: <strong>${this.restartFields.join(", ")}</strong>
-               </p>`
+            ? `<p>Waiting to be applied: <strong>${this.restartFields
+                .map(f => this._escapeHtml(String(f))).join(", ")}</strong></p>`
             : "";
 
-        showFullScreenOverlay("Restart EOS Connect", `
-            <div style="padding:8px 4px;max-width:520px;">
+        showDialog({
+            title: "Restart EOS Connect",
+            body: `
                 ${pending}
-                <p style="color:#ccc;font-size:0.9em;margin:0 0 14px 0;">
-                    EOS Connect restarts in place and comes back on this address.
+                <p>EOS Connect restarts in place and comes back on this address.
                     Optimization and inverter control pause for a few seconds;
-                    your settings and history are not touched.
-                </p>
-                <div style="display:flex;gap:10px;justify-content:flex-end;">
-                    <button class="config-btn config-btn-secondary"
-                            onclick="closeFullScreenOverlay()">Cancel</button>
-                    <button class="config-btn config-btn-primary"
-                            id="cfg-restart-confirm"
-                            onclick="configurationManager._doRestart()">
-                        <i class="fas fa-rotate"></i> Restart now
-                    </button>
-                </div>
-            </div>`);
+                    your settings and history are not touched.</p>`,
+            actions: [
+                { label: "Cancel", variant: "secondary" },
+                {
+                    label: "Restart now",
+                    icon: "fas fa-rotate",
+                    variant: "primary",
+                    id: "cfg-restart-confirm",
+                    onClick: () => {
+                        this._doRestart();
+                        // _doRestart closes the dialog itself once the request is out.
+                        return false;
+                    },
+                },
+            ],
+        });
     }
 
     /**
@@ -2419,7 +2422,7 @@ class ConfigurationManager {
 
             if (res.status === 409) {
                 this._showToast("A restart is already under way.", "warning");
-                closeFullScreenOverlay();
+                closeDialog();
                 return;
             }
             if (!res.ok) {
@@ -2434,6 +2437,7 @@ class ConfigurationManager {
             console.warn("[EOS Connect] Restart request did not complete cleanly:", err);
         }
 
+        closeDialog();
         closeFullScreenOverlay();
         this._showRestartProgress();
     }
