@@ -1760,6 +1760,17 @@ class OptimizationScheduler:
         # the gap between two schedules the load manager has to tolerate.
         load_manager.scheduler_runtime = self._last_avg_runtime
 
+        # Read the control data before anything is serialized: when a run ends just
+        # before the slot it was planned from, this writes the kept values back into
+        # the response, so the stored JSON, the chart and MQTT show what is applied.
+        (
+            ac_charge_demand,
+            dc_charge_demand,
+            discharge_allowed,
+            error,
+            dyn_override_array,
+        ) = eos_interface.examine_response_to_control_data(optimized_response)
+
         json_optimize_input["timestamp"] = datetime.now(time_zone).isoformat()
         self.last_request_response["request"] = json.dumps(
             json_optimize_input, indent=4
@@ -1796,14 +1807,6 @@ class OptimizationScheduler:
             base_path + "/json/optimize_response.json", "w", encoding="utf-8"
         ) as file:
             json.dump(optimized_response, file, indent=4)
-        # +++++++++
-        (
-            ac_charge_demand,
-            dc_charge_demand,
-            discharge_allowed,
-            error,
-            dyn_override_array,
-        ) = eos_interface.examine_response_to_control_data(optimized_response)
         # Settle each load's gate on what the optimizer decided, before anything else
         # acts on the response. A load the optimizer did not answer for keeps the plan
         # the managed-load module worked out on its own - which is why this runs

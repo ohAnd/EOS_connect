@@ -264,6 +264,62 @@ class OptimizationInterface:
         """
         Examines the optimized response data for control parameters.
 
+        Returns the tuple of _extract_control_data. A run timed to end on a slot
+        boundary is planned from the slot after it (EOSBackend._plan_start).
+        Should it end a few seconds early, its plan has nothing for the slot
+        still running - EOS zeroes everything before start_hour - so that slot
+        keeps what the previous run decided.
+
+        The kept values are also written back into the response's arrays, which
+        the chart, the MQTT plan series and optimize_response.json are built
+        from: otherwise they show "nothing to do" for a slot that is still
+        being charged.
+        """
+        previous = dict(self.last_control_data[0])
+        result = self._extract_control_data(optimized_response_in)
+        current = self.last_control_data[0]
+        plan_start = optimized_response_in.get("plan_start")
+        if (
+            plan_start is None
+            or current["valid_until"] != datetime.fromisoformat(plan_start)
+            or current["valid_from"] != previous["valid_from"]
+        ):
+            return result
+        previous.pop("dyn_override_allowed_array", None)
+        current.update(previous)
+        slot = previous["slot"]
+        for key, value in (
+            ("ac_charge", previous["ac_charge_demand"]),
+            ("dc_charge", previous["dc_charge_demand"]),
+            ("discharge_allowed", int(bool(previous["discharge_allowed"]))),
+        ):
+            series = optimized_response_in.get(key)
+            if isinstance(series, list) and 0 <= slot < len(series):
+                series[slot] = value
+        upcoming = self.last_control_data[1]
+        logger.info(
+            "[CHARGE_DEMAND] Run ended before the slot it was planned from (%s):"
+            " %s keeps ac=%.3f dc=%.3f discharge=%s from the previous run;"
+            " %s from this plan ac=%.3f",
+            plan_start,
+            previous["valid_from"].strftime("%H:%M"),
+            previous["ac_charge_demand"],
+            previous["dc_charge_demand"],
+            bool(previous["discharge_allowed"]),
+            upcoming["valid_from"].strftime("%H:%M"),
+            upcoming["ac_charge_demand"],
+        )
+        return (
+            previous["ac_charge_demand"],
+            previous["dc_charge_demand"],
+            bool(previous["discharge_allowed"]),
+            *result[3:],
+        )
+
+    def _extract_control_data(self, optimized_response_in):
+        """
+        Examines the optimized response data for control parameters.
+
         Returns tuple: (ac_charge, dc_charge, discharge_allowed, response_error, dyn_override_array)
             - ac_charge (float): AC charge demand as relative value
             - dc_charge (float): DC charge demand as relative value

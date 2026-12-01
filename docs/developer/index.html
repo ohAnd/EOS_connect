@@ -315,6 +315,22 @@ battery_interface = factory.create_battery_interface(
                         <code>EOSGeneticPath._normalize</code> scales it by <code>time_frame_base / 3600</code>. The
                         chart and the control loop (<code>BaseControl.set_current_ac_charge_demand</code>) both read
                         the energy.</p>
+                    <p>A run never starts on a slot boundary, so every backend has to be told that only part
+                        of the running slot is left. EVopt and <code>local_evopt</code> get it as the first
+                        entry of <code>dt</code>, the seconds to the next boundary. EOS on
+                        <code>/v1/optimize</code> plans the remainder itself and reports it as
+                        <code>first_slot_fraction</code>; builds without that field plan the first slot as a
+                        whole one. The deprecated <code>/optimize</code> takes a whole hour,
+                        <code>start_hour</code>, and treats it as fully ahead. So
+                        <code>EOSBackend._plan_start</code> sends the hour the run is expected to end in
+                        (start + average runtime + <code>PLAN_AHEAD_MARGIN_SECONDS</code>) rather than the
+                        hour it starts in: the run the scheduler times to end on the full hour is planned
+                        from the new hour. Should it end a few seconds early, the response's
+                        <code>plan_start</code> lies after the running slot, and
+                        <code>OptimizationInterface.examine_response_to_control_data</code> keeps the
+                        previous run's values for that slot &mdash; in the control data and in the response
+                        arrays the chart and MQTT read. The hour after 23:00 cannot be expressed as a
+                        <code>start_hour</code>, so the run ending at midnight is planned from 23:00.</p>
                     <p>The battery's charging curve reaches only <code>local_evopt</code>. The request carries
                         the fixed <code>max_charge_power_w</code> for every backend, because EOS and EVopt take one
                         limit for the whole horizon and also use it to cap discharging. The MILP cannot evaluate
