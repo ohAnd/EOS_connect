@@ -376,10 +376,10 @@ class _Store:
     def get_latest_record(self):
         return self.rows[-1] if self.rows else None
 
-    def purge_old_records(self, retention_days):
+    def purge_before(self, _oldest_local_date):
         """Keep everything."""
 
-    def get_history_last_n_days(self, _n):
+    def get_history_since(self, _oldest_local_date):
         return list(self.rows)
 
 

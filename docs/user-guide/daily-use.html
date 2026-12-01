@@ -94,9 +94,13 @@
                     <div data-level="expert">
                         <h3 id="autoscaling">Forecast auto-scaling</h3>
                         <p>Solar forecasts are generic; your roof is not. Auto-scaling compares forecast
-                            against measured yield over a rolling window and applies a correction factor,
-                            so the plan stops being systematically optimistic about a shaded array. See
+                            against measured yield over the last <code>retention_days</code> complete days
+                            and applies a correction factor, so the plan stops being systematically
+                            optimistic about a shaded array. See
                             <a href="config-solar.html#pv-autoscaling">the PV auto-scaling settings</a>.</p>
+                        <p>The meter is read once an hour, just after the full hour, and the factors are
+                            recalculated right after. Today's hours are collected but only count from
+                            tomorrow on; the oldest day leaves the window as a whole at midnight.</p>
                         <p>To see what it has learned &mdash; the scale factor per timeframe, how much
                             history it is working from, and the forecast before and after correction
                             &mdash; pick <em>Menu &rsaquo; PV Auto-Scaling</em>. The two figures in the

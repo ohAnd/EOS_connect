@@ -26,6 +26,7 @@ from typing import Any, Dict, List, Optional
 import requests
 import pytz
 
+from ..persistence.pv_yield_store import retention_start
 from .state_source import fetch_remote_state
 
 logger = logging.getLogger("__main__")
@@ -561,7 +562,7 @@ class PvAutoscaler:
                     # (when delta occurred)
                     local_offset_minutes=local_offset_minutes,  # UTC offset for DST
                 )
-                self._pv_yield_store.purge_old_records(self.retention_days)
+                self._purge_expired()
             except (TypeError, ValueError, KeyError):
                 logger.exception("[PV-AUTO] Error writing pv_yield_history record after reset")
             self._previous_counter_ts = utc_period_start.isoformat()
@@ -680,7 +681,7 @@ class PvAutoscaler:
                         # UTC offset for DST tracking
                     )
 
-            self._pv_yield_store.purge_old_records(self.retention_days)
+            self._purge_expired()
             # Recompute cached scale factors after successful inserts
             try:
                 self.compute_timeframe_scaling_factors()
@@ -749,6 +750,18 @@ class PvAutoscaler:
     def _today_local_iso(self) -> str:
         """Today's date in the configured timezone, as an ISO date string."""
         return self._local_now().date().isoformat()
+
+    def _oldest_kept_iso(self) -> str:
+        """First local day of the retention window: whole days before today, plus today."""
+        return retention_start(self._local_now().date(), self.retention_days).isoformat()
+
+    def _retained_history(self) -> List[dict]:
+        """Every stored hour inside the retention window, oldest first."""
+        return self._pv_yield_store.get_history_since(self._oldest_kept_iso())
+
+    def _purge_expired(self) -> None:
+        """Drop the local days that have left the retention window."""
+        self._pv_yield_store.purge_before(self._oldest_kept_iso())
 
     @staticmethod
     def _normalize_row(row) -> Optional[Dict[str, Any]]:
@@ -899,7 +912,7 @@ class PvAutoscaler:
 
     def compute_timeframe_scaling_factors(self) -> Dict[int, float]:
         """Compute a scale factor per timeframe from the retained history."""
-        rows = self._pv_yield_store.get_history_last_n_days(self.retention_days)
+        rows = self._retained_history()
         if not rows:
             return self._scale_factors.copy()
 
@@ -963,7 +976,7 @@ class PvAutoscaler:
 
     def get_todays_partial_data(self) -> Dict[str, Any]:
         """Extract today's partial data (not used in scaling, informational only)."""
-        rows = self._pv_yield_store.get_history_last_n_days(self.retention_days)
+        rows = self._retained_history()
         if not rows:
             return {}
 
@@ -994,7 +1007,7 @@ class PvAutoscaler:
 
         Excludes today, matching the window the scale factors are actually derived from.
         """
-        rows = self._pv_yield_store.get_history_last_n_days(self.retention_days)
+        rows = self._retained_history()
         if not rows:
             return {"days": [], "summary_by_timeframe": {}}
 
@@ -1063,7 +1076,7 @@ class PvAutoscaler:
         """Summarize the autoscaler's runtime state for the status endpoint and UI."""
         restored_hours = 0
         try:
-            rows = self._pv_yield_store.get_history_last_n_days(self.retention_days)
+            rows = self._retained_history()
             total_hours = len(rows) if rows else 0
             # Hours that came from a backup rather than this system's own meter. The UI
             # says so, so nobody reads a seeded scale factor as a local measurement.

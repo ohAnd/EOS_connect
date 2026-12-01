@@ -1,10 +1,10 @@
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import pytest
 
 from src.persistence import PvYieldStore
-from src.persistence.pv_yield_store import _shift_row
+from src.persistence.pv_yield_store import _shift_row, retention_start
 from src.config_web.store import ConfigStore
 from src.interfaces.pv_autoscaler import PvAutoscaler
 
@@ -228,7 +228,7 @@ def test_ensure_schema_is_idempotent(pv_store):
     _record(pv_store, datetime(2026, 8, 20, 10, 0, tzinfo=timezone.utc))
     pv_store.ensure_schema()
     pv_store.ensure_schema()
-    assert len(pv_store.get_history_last_n_days(3650)) == 1
+    assert len(pv_store.get_all_history()) == 1
 
 
 def test_same_hour_is_updated_not_duplicated(pv_store):
@@ -237,7 +237,7 @@ def test_same_hour_is_updated_not_duplicated(pv_store):
     _record(pv_store, when, real_delta_kwh=2.0, forecast_kwh=None)
     _record(pv_store, when, real_delta_kwh=2.0, forecast_kwh=3.0)
 
-    rows = pv_store.get_history_last_n_days(3650)
+    rows = pv_store.get_all_history()
     assert len(rows) == 1
     assert rows[0]["forecast_kwh"] == pytest.approx(3.0)
 
@@ -265,37 +265,53 @@ def test_repeated_local_hour_with_different_offsets_is_kept(pv_store):
     _record(pv_store, second, date="2026-10-25", hour=2, local_date="2026-10-25",
             local_hour=2, local_offset_minutes=60, real_delta_kwh=7.0)
 
-    rows = pv_store.get_history_last_n_days(3650)
+    rows = pv_store.get_all_history()
     assert len(rows) == 2
     assert sorted(r["real_delta_kwh"] for r in rows) == pytest.approx([5.0, 7.0])
     assert {r["local_offset_minutes"] for r in rows} == {60, 120}
 
 
-def test_retention_window_compares_timestamps_correctly(pv_store):
+def test_retention_window_keeps_whole_local_days(pv_store):
     """
-    Retention must respect the day boundary it advertises.
+    The window is counted in local calendar days, never in hours.
 
-    Timestamps are stored as ISO-8601 with a 'T' separator; comparing them directly
-    against SQLite's space-separated datetime() output sorts every boundary-date row
-    as newer than the cutoff, so nothing on that day is ever purged.
+    An hour-based cutoff trimmed the oldest day one hour at a time while today filled
+    up, so the overview showed a half-empty day and its timeframes entered the scale
+    factors with a few hours missing. Every hour of a kept day must be returned, and a
+    day that has left the window must go as a whole.
     """
-    now = datetime.now(timezone.utc)
-    _record(pv_store, now - timedelta(hours=1), real_delta_kwh=1.0)
-    _record(pv_store, now - timedelta(days=2), real_delta_kwh=2.0)
-    # Just past the cutoff, so it falls on the cutoff's own calendar date. This is the
-    # case a naive string comparison gets wrong: 'T' sorts above the space in SQLite's
-    # datetime() output, making the row look newer than the cutoff.
-    _record(pv_store, now - timedelta(days=3, hours=1), real_delta_kwh=3.0)
-    _record(pv_store, now - timedelta(days=10), real_delta_kwh=4.0)
+    for hour in (0, 9, 23):
+        _record(pv_store, datetime(2026, 11, 24, hour, tzinfo=timezone.utc), real_delta_kwh=1.0)
+        _record(pv_store, datetime(2026, 11, 23, hour, tzinfo=timezone.utc), real_delta_kwh=2.0)
+    _record(pv_store, datetime(2026, 12, 1, 10, tzinfo=timezone.utc), real_delta_kwh=3.0)
 
-    assert sorted(
-        r["real_delta_kwh"] for r in pv_store.get_history_last_n_days(3)
-    ) == pytest.approx([1.0, 2.0])
+    oldest = retention_start(date(2026, 12, 1), 7).isoformat()
+    assert oldest == "2026-11-24"
 
-    removed = pv_store.purge_old_records(3)
-    assert removed == 2
-    remaining = pv_store.get_history_last_n_days(3650)
-    assert sorted(r["real_delta_kwh"] for r in remaining) == pytest.approx([1.0, 2.0])
+    kept = pv_store.get_history_since(oldest)
+    assert sorted(r["real_delta_kwh"] for r in kept) == pytest.approx([1.0] * 3 + [3.0])
+
+    assert pv_store.purge_before(oldest) == 3
+    assert {r["local_date"] for r in pv_store.get_all_history()} == {"2026-11-24", "2026-12-01"}
+
+
+def test_retention_window_follows_the_local_date_not_utc(pv_store):
+    """
+    Local 00:30 in Berlin is 23:30 UTC the evening before. The row belongs to its local
+    day, so it stays exactly as long as the rest of that day.
+    """
+    berlin = ZoneInfo("Europe/Berlin")
+    _record(pv_store, datetime(2026, 11, 24, 0, 30, tzinfo=berlin))
+
+    assert len(pv_store.get_history_since("2026-11-24")) == 1
+    assert pv_store.purge_before("2026-11-24") == 0
+    assert pv_store.purge_before("2026-11-25") == 1
+
+
+def test_retention_start_counts_complete_days_before_today():
+    """retention_days complete days, plus today."""
+    assert retention_start(date(2026, 12, 1), 1) == date(2026, 11, 30)
+    assert retention_start(date(2026, 3, 1), 7) == date(2026, 2, 22)
 
 
 def test_duplicate_timestamps_are_repaired_on_migration(tmp_path):
@@ -315,11 +331,11 @@ def test_duplicate_timestamps_are_repaired_on_migration(tmp_path):
                 ("2026-08-20T10:00:00+00:00", "2026-08-20", 10, delta, "now",
                  "2026-08-20", 10),
             )
-        assert len(pv_store.get_history_last_n_days(3650)) == 2
+        assert len(pv_store.get_all_history()) == 2
 
         pv_store.ensure_schema()
 
-        rows = pv_store.get_history_last_n_days(3650)
+        rows = pv_store.get_all_history()
         assert len(rows) == 1
         assert rows[0]["real_delta_kwh"] == pytest.approx(9.0)
     finally:
@@ -359,7 +375,8 @@ def test_get_all_history_ignores_retention_window(pv_store):
     _record(pv_store, old)
     _record(pv_store, _yesterday())
 
-    assert len(pv_store.get_history_last_n_days(7)) == 1
+    oldest = retention_start(datetime.now(timezone.utc).date(), 7).isoformat()
+    assert len(pv_store.get_history_since(oldest)) == 1
     assert len(pv_store.get_all_history()) == 2
 
 
@@ -854,3 +871,39 @@ class TestDstForecastRepair:
         forecasts = self._forecasts(pv_store)
         assert forecasts["2027-10-31T00:00:00Z"] == 0.7
         assert forecasts["2027-10-31T01:00:00Z"] == 0.8
+
+
+def test_autoscaler_shows_the_oldest_day_complete_until_midnight(pv_store, monkeypatch):
+    """
+    Late morning, seven days back: the oldest day still has all 24 hours.
+
+    The case seen on a live install at 11:44 Berlin time: the oldest day in the overview
+    had shrunk to 12 hours, because an hour-based window had already trimmed the
+    morning while today filled up.
+    """
+    berlin = ZoneInfo("Europe/Berlin")
+    start = datetime(2026, 11, 23, tzinfo=berlin)
+    for day in range(8):
+        for hour in range(24):
+            _record(pv_store, (start + timedelta(days=day)).replace(hour=hour))
+    for hour in range(11):
+        _record(pv_store, datetime(2026, 12, 1, hour, tzinfo=berlin))
+
+    autoscaler = PvAutoscaler(
+        {"enabled": False, "retention_days": 7},
+        pv_store,
+        timezone="Europe/Berlin",
+        auto_start=False,
+    )
+    monkeypatch.setattr(
+        autoscaler, "_local_now", lambda: datetime(2026, 12, 1, 11, 44, tzinfo=berlin)
+    )
+
+    days = autoscaler.get_aggregated_history()["days"]
+    assert [d["date"] for d in days][-1] == "2026-11-24"
+    assert len(days) == 7
+    assert {d["hours_collected"] for d in days} == {24}
+    assert autoscaler.get_todays_partial_data()["hours_collected"] == 11
+
+    autoscaler._purge_expired()  # pylint: disable=protected-access
+    assert min(r["local_date"] for r in pv_store.get_all_history()) == "2026-11-24"
