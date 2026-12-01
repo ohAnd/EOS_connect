@@ -3,7 +3,10 @@ Unit tests for the SQLite Config Store.
 """
 
 import os
+import sqlite3
 import tempfile
+import threading
+
 import pytest
 from src.config_web.store import ConfigStore
 
@@ -164,3 +167,71 @@ class TestConfigStore:
         store.register_change_callback(bad_callback)
         store.set("safe_key", "value")
         assert store.get("safe_key") == "value"
+
+
+class TestClosingWhileInUse:
+    """
+    The web server answers on threads of its own, and stopping it does not wait for
+    the requests already running. Closing the connection under a query that was still
+    executing freed what SQLite was reading - a segmentation fault, seen in CI as a
+    crashed test worker on an unrelated browser test.
+    """
+
+    def test_close_waits_for_a_running_query(self, store):
+        """A query holding the lock finishes before the connection goes."""
+        store._lock.acquire()  # pylint: disable=protected-access,consider-using-with
+        closer = threading.Thread(target=store.close)
+        closer.start()
+        closer.join(timeout=0.2)
+        try:
+            assert closer.is_alive(), "close() must wait for the query"
+            assert store._conn is not None  # pylint: disable=protected-access
+        finally:
+            store._lock.release()  # pylint: disable=protected-access
+        closer.join(timeout=2)
+        assert store._conn is None  # pylint: disable=protected-access
+
+    def test_a_late_query_fails_cleanly(self, store):
+        """A request arriving after the close gets an error, not an AttributeError."""
+        store.close()
+        with pytest.raises(sqlite3.ProgrammingError):
+            store.get("any.key")
+        with pytest.raises(sqlite3.ProgrammingError):
+            store.set("any.key", 1)
+
+    def test_closing_twice_is_harmless(self, store):
+        """The fixture closes again after a test that already did."""
+        store.close()
+        store.close()
+
+    def test_reads_racing_a_close_never_crash_the_process(self, tmp_path):
+        """
+        The CI shape: readers on their own threads while the store is closed.
+
+        Before the lock this could take the interpreter down; now every reader
+        either got its value or a ProgrammingError.
+        """
+        s = ConfigStore(os.path.join(str(tmp_path), "race.db"))
+        s.open()
+        s.set("k", "v")
+        outcomes = []
+        start = threading.Event()
+
+        def reader():
+            start.wait()
+            for _ in range(200):
+                try:
+                    outcomes.append(s.get("k"))
+                except sqlite3.ProgrammingError:
+                    outcomes.append("closed")
+
+        readers = [threading.Thread(target=reader) for _ in range(4)]
+        for t in readers:
+            t.start()
+        start.set()
+        s.close()
+        for t in readers:
+            t.join(timeout=5)
+
+        assert set(outcomes) <= {"v", "closed"}
+        assert len(outcomes) == 4 * 200
