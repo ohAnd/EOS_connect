@@ -26,7 +26,10 @@ from typing import Any, Dict, List, Optional
 import requests
 import pytz
 
-from ..persistence.pv_yield_store import retention_start
+try:  # running from src/ — src/ is on sys.path
+    from persistence.pv_yield_store import retention_start
+except ImportError:  # imported as src.interfaces (tests)
+    from ..persistence.pv_yield_store import retention_start
 from .state_source import fetch_remote_state
 
 logger = logging.getLogger("__main__")
