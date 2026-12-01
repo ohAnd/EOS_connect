@@ -361,6 +361,10 @@ class PvInterface:
 
         self.pv_forcast_array = []
         self.pv_forcast_array_raw = []
+        # The local day slot 0 of the published arrays belongs to; None until the
+        # update loop has published them. See _as_of_today.
+        self._pv_forecast_day = None
+        self._temp_forecast_day = None
         self.pv_forcast_request_error = {
             "error": None,
             "timestamp": None,
@@ -1001,11 +1005,13 @@ class PvInterface:
             # failure on one of the two calls desynchronise the raw/scaled pair.
             try:
                 pv_forcast_array_raw = self.get_summarized_pv_forecast(scale=False)
+                pv_day = self._local_today()
                 pv_forcast_array = self.apply_autoscaling(pv_forcast_array_raw)
             except Exception:  # pylint: disable=broad-exception-caught
                 logger.exception("[PV-IF] Unexpected error fetching PV forecast")
                 pv_forcast_array_raw = self.pv_forcast_array_raw
                 pv_forcast_array = self.pv_forcast_array
+                pv_day = self._pv_forecast_day
             if not self.pv_forcast_request_error["error"]:
                 logger.debug("[PV-IF] PV forecast updated successfully")
                 self.pv_forcast_array = pv_forcast_array
@@ -1041,6 +1047,7 @@ class PvInterface:
                     self.pv_forcast_array_raw = self.__get_default_pv_forcast(
                         DEFAULT_PV_NOMINAL_POWER_W
                     )
+            self._pv_forecast_day = pv_day
             # Temperature forecast with minimal configuration (only needs lat/lon)
             # Works for all PV sources: Victron, Solcast, Akkudoktor, etc.
             # Not gated on configuration_valid: the temperature forecast has its own,
@@ -1077,6 +1084,8 @@ class PvInterface:
                     "[PV-IF] Temperature forecast disabled - using default (15°C)"
                 )
                 self.temp_forecast_array = self.__get_default_temperature_forecast()
+            # Every branch above leaves the temperature curve on today's grid.
+            self._temp_forecast_day = self._local_today()
             logger.info("[PV-IF] PV and Temperature updated")
             # Wait in one-second chunks so a stop is acted on at once: Event.wait()
             # returns the moment the event is set, where the time.sleep() this used
@@ -1106,9 +1115,23 @@ class PvInterface:
         # logger.debug(
         #     "[PV-IF] Returning current PV forecast: %s", self.pv_forcast_array
         # )
-        if scale:
-            return list(self.pv_forcast_array)
-        return list(self.pv_forcast_array_raw)
+        values = self.pv_forcast_array if scale else self.pv_forcast_array_raw
+        return self._as_of_today(values, self._pv_forecast_day)
+
+    def _as_of_today(self, values, day):
+        """
+        A published array, read from today's midnight.
+
+        The update loop publishes on its own interval - 15 minutes, or hours on
+        Solcast - not at midnight. In between, slot 0 is yesterday's 00:00: the
+        sun and temperatures of the day that ended are read as today's, and
+        today's as tomorrow's. Read after midnight the array is carried onto
+        today the way a cached curve is after a failed fetch
+        (``_reanchor_cached_series``), until the loop publishes a fresh one.
+        """
+        if day is None or day == self._local_today():
+            return list(values)
+        return self._reanchor_cached_series(values, day) or list(values)
 
     def get_forecast_day_totals(self, scale=True):
         """
@@ -1251,7 +1274,7 @@ class PvInterface:
         # logger.debug(
         #     "[PV-IF] Returning current temp forecast: %s", self.temp_forecast_array
         # )
-        return self.temp_forecast_array
+        return self._as_of_today(self.temp_forecast_array, self._temp_forecast_day)
 
     def __create_forecast_request(self, pv_config_entry):
         """

@@ -44,6 +44,7 @@ try:  # running from src/ — src/ is on sys.path
     from timeseries_grid import (
         KIND_INTENSIVE,
         TimeseriesGridError,
+        carry_to_anchor,
         clamp_report,
         horizon_slots,
         local_midnight,
@@ -53,6 +54,7 @@ except ImportError:  # imported as src.interfaces (tests)
     from ..timeseries_grid import (
         KIND_INTENSIVE,
         TimeseriesGridError,
+        carry_to_anchor,
         clamp_report,
         horizon_slots,
         local_midnight,
@@ -66,7 +68,7 @@ try:  # running from src/ — src/ is on sys.path
     from version import __version__
 except ImportError:  # imported as src.interfaces (tests)
     from ..version import __version__
-from .forecast_metadata import ForecastMetadataMixin
+from .forecast_metadata import ForecastMetadataMixin, carried_metadata
 from .timeseries_normalizer import (
     TEMPLATE_DOCS_URL,
     TimeseriesFormatError,
@@ -414,6 +416,7 @@ class PriceInterface(ForecastMetadataMixin):
 
         # Add retry mechanism attributes
         self.last_successful_prices = []
+        self._last_successful_anchor = None
         self.consecutive_failures = 0
         self.max_failures = 24  # Max consecutive failures before using default prices
 
@@ -623,11 +626,14 @@ class PriceInterface(ForecastMetadataMixin):
             # asymmetry is a trap for the next caller.
             start_time = local_midnight(self.time_zone)
         self.current_prices = self.__retrieve_prices(tgt_duration, start_time)
+        # The midnight slot 0 belongs to travels with the snapshot, so a reader after
+        # midnight can tell it is looking at yesterday's grid - see _published_view.
         self._published = (
             list(self.current_prices),
             self.forecast_start_index,
             self.forecast_type,
             self.forecast_source,
+            start_time,
         )
         logger.debug(
             "[PRICE-IF] Prices updated for %d hours starting from %s",
@@ -643,8 +649,30 @@ class PriceInterface(ForecastMetadataMixin):
             list: A list of current prices (EUR/Wh) for the configured time frame.
         """
         if self._published is not None:
-            return self._published[0]
+            return self._published_view()[0]
         return self.current_prices
+
+    def _published_view(self):
+        """
+        The published snapshot, read from today's midnight.
+
+        The snapshot is refreshed every 15 minutes, not at midnight: between the
+        two, slot 0 is yesterday's 00:00. Carried onto today's grid, the day that
+        ended drops out and the last known day stands in for tomorrow, marked as
+        repetition - until the next refresh brings the real prices.
+
+        Returns:
+            tuple: (prices, forecast_start_index, forecast_type, forecast_source)
+        """
+        prices, start_index, forecast_type, forecast_source, anchor = self._published
+        carried, invented_from = carry_to_anchor(
+            prices, anchor, local_midnight(self.time_zone), self.time_frame_base
+        )
+        if invented_from is None:
+            return prices, start_index, forecast_type, forecast_source
+        return (carried,) + carried_metadata(
+            start_index, forecast_type, forecast_source, len(carried), invented_from
+        )
 
     def get_price_currency(self):
         """
@@ -676,7 +704,7 @@ class PriceInterface(ForecastMetadataMixin):
         a web-thread reader must never see new metadata next to old prices.
         """
         if self._published is not None:
-            _, start_index, forecast_type, forecast_source = self._published
+            _, start_index, forecast_type, forecast_source = self._published_view()
             return {
                 "forecast_start_index": start_index,
                 "forecast_type": forecast_type,
@@ -695,7 +723,7 @@ class PriceInterface(ForecastMetadataMixin):
         """
         super().clear_forecast_metadata()
         if self._published is not None:
-            self._published = (self._published[0], None, None, None)
+            self._published = (self._published[0], None, None, None, self._published[4])
 
     def drop_fallback_cache(self):
         """
@@ -710,6 +738,7 @@ class PriceInterface(ForecastMetadataMixin):
         the old endpoint say nothing about the new one.
         """
         self.last_successful_prices = []
+        self._last_successful_anchor = None
         self.consecutive_failures = 0
 
     def __retrieve_prices(self, tgt_duration, start_time=None):
@@ -774,12 +803,26 @@ class PriceInterface(ForecastMetadataMixin):
                     self.consecutive_failures,
                     self.max_failures,
                 )
-                prices = self.last_successful_prices[:tgt_duration]
+                # The kept prices are on the grid of the day they were fetched;
+                # after midnight that is yesterday's, and this fallback can last
+                # for hours.
+                kept, invented_from = carry_to_anchor(
+                    self.last_successful_prices,
+                    self._last_successful_anchor,
+                    start_time,
+                    self.time_frame_base,
+                )
+                if invented_from is not None:
+                    self._set_forecast_metadata(*carried_metadata(
+                        self.forecast_start_index, self.forecast_type,
+                        self.forecast_source, len(kept), invented_from,
+                    ))
+                prices = kept[:tgt_duration]
 
                 # Extend if needed
                 if len(prices) < tgt_duration:
                     remaining_slots = tgt_duration - len(prices)
-                    prices.extend(self.last_successful_prices[:remaining_slots])
+                    prices.extend(kept[:remaining_slots])
             else:
                 if len(self.last_successful_prices) == 0:
                     logger.error(
@@ -798,6 +841,7 @@ class PriceInterface(ForecastMetadataMixin):
             # Success - reset failure counter and store successful prices
             self.consecutive_failures = 0
             self.last_successful_prices = prices.copy()
+            self._last_successful_anchor = start_time
             logger.debug("[PRICE-IF] Prices retrieved successfully. Stored as backup.")
 
         return prices

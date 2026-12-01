@@ -37,9 +37,9 @@ import requests
 import pytz
 
 try:  # running from src/ — src/ is on sys.path
-    from timeseries_grid import horizon_slots, local_midnight
+    from timeseries_grid import carry_to_anchor, horizon_slots, local_midnight
 except ImportError:  # imported as src.interfaces (tests)
-    from ..timeseries_grid import horizon_slots, local_midnight
+    from ..timeseries_grid import carry_to_anchor, horizon_slots, local_midnight
 try:  # running from src/ — src/ is on sys.path
     from timeseries_grid import KIND_INTENSIVE, TimeseriesGridError, place_on_grid
 except ImportError:  # imported as src.interfaces (tests)
@@ -48,7 +48,7 @@ try:  # running from src/ — src/ is on sys.path
     from interfaces.http_fetch import bearer_request_kwargs
 except ImportError:  # imported as src.interfaces (tests)
     from .http_fetch import bearer_request_kwargs
-from .forecast_metadata import ForecastMetadataMixin
+from .forecast_metadata import ForecastMetadataMixin, carried_metadata
 from .price_interface import (
     STROMLIGNING_HEADERS,
     STROMLIGNING_RESOLUTION_MINUTES,
@@ -207,6 +207,8 @@ class FeedInPriceInterface(ForecastMetadataMixin):
             # Already a pytz timezone object
             self.time_zone = timezone
         self.current_feedin_prices = []
+        # The local midnight slot 0 of current_feedin_prices belongs to.
+        self._current_anchor = None
         # (grid, feed-in) currency pair last warned about, so a mismatch is
         # logged once per configuration and not on every optimization cycle.
         self._warned_currency_pair = None
@@ -216,6 +218,7 @@ class FeedInPriceInterface(ForecastMetadataMixin):
 
         # Retry mechanism
         self.last_successful_prices = []
+        self._last_successful_anchor = None
         self.consecutive_failures = 0
         self.max_failures = 24  # Max consecutive failures before using default
 
@@ -373,7 +376,20 @@ class FeedInPriceInterface(ForecastMetadataMixin):
                     self.consecutive_failures,
                     self.max_failures,
                 )
-                prices = self.last_successful_prices[:tgt_duration]
+                # On the grid of the day they were fetched - yesterday's, after
+                # midnight - for as long as the fallback lasts, which is hours.
+                kept, invented_from = carry_to_anchor(
+                    self.last_successful_prices,
+                    self._last_successful_anchor,
+                    start_time,
+                    self.time_frame_base,
+                )
+                if invented_from is not None:
+                    self._set_forecast_metadata(*carried_metadata(
+                        self.forecast_start_index, self.forecast_type,
+                        self.forecast_source, len(kept), invented_from,
+                    ))
+                prices = kept[:tgt_duration]
             else:
                 logger.error(
                     "[FEEDIN-IF] Failed to retrieve prices after %d attempts. "
@@ -391,8 +407,10 @@ class FeedInPriceInterface(ForecastMetadataMixin):
         else:
             self.consecutive_failures = 0
             self.last_successful_prices = prices.copy()
+            self._last_successful_anchor = start_time
 
         self.current_feedin_prices = prices
+        self._current_anchor = start_time
         logger.debug(
             "[FEEDIN-IF] Prices updated for %d slots starting from %s",
             tgt_duration,
@@ -407,7 +425,35 @@ class FeedInPriceInterface(ForecastMetadataMixin):
             list: Feed-in prices per Wh in the source's currency — EUR/Wh,
             or DKK/Wh for stromligning (see get_price_currency)
         """
-        return self.current_feedin_prices
+        return self._carried()[0]
+
+    def get_forecast_metadata(self):
+        """The triple for the array get_current_feedin_prices serves - see _carried."""
+        return dict(zip(
+            ("forecast_start_index", "forecast_type", "forecast_source"),
+            self._carried()[1:],
+        ))
+
+    def _carried(self):
+        """
+        The current prices and their forecast triple, read from today's midnight.
+
+        They are refreshed every 15 minutes, not at midnight: in between, slot 0 is
+        yesterday's 00:00. Carried onto today's grid, the day that ended drops out
+        and the last known day stands in for tomorrow, marked as repetition.
+
+        Returns:
+            tuple: (prices, forecast_start_index, forecast_type, forecast_source)
+        """
+        prices = self.current_feedin_prices
+        triple = (self.forecast_start_index, self.forecast_type, self.forecast_source)
+        carried, invented_from = carry_to_anchor(
+            prices, self._current_anchor, local_midnight(self.time_zone),
+            self.time_frame_base,
+        )
+        if invented_from is None:
+            return (prices,) + triple
+        return (carried,) + carried_metadata(*triple, len(carried), invented_from)
 
     def get_price_currency(self):
         """
