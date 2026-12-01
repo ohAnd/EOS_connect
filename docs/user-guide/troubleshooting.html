@@ -349,19 +349,28 @@ KeyError: 0</code></pre>
                         <p><strong>Fix:</strong> update EOS Connect. After such a run the next one follows
                             at the usual interval.</p>
 
-                        <h3 id="tb-charge-gap-full-hour">Grid charging stops for a few minutes on the full hour</h3>
-                        <p><strong>Symptom:</strong> with the Akkudoktor EOS server in hourly mode, grid
-                            charging pauses right after the full hour and resumes a few minutes later,
-                            although the plan still charges in the new hour:</p>
-                        <pre><code>[CHARGE_DEMAND] Optimizer response extraction: ac_charge[step=3] = 1.000 (100.0%) (time=2026-11-23 03:00, next_step=4 with value=0.000)
-[BASE-CTRL] AC charge demand (Wh/slot) changed to 0.00</code></pre>
-                        <p><strong>Cause:</strong> the run timed to end on the full hour was still planned
-                            from the hour that was ending. EOS assumes a whole hour of charging is left in
-                            it and books the remaining charge there, so the plan for the new hour says
-                            nothing. Most noticeable with the charging curve enabled, which charges more
-                            slowly than EOS plans with.</p>
-                        <p><strong>Fix:</strong> update EOS Connect. A run that ends on the full hour is now
-                            planned from the new hour.</p>
+                        <h3 id="tb-charge-gap-full-hour">Grid charging blinks on the full hour</h3>
+                        <p><strong>Symptom:</strong> with the Akkudoktor EOS server on its older
+                            <code>/optimize</code> endpoint (hourly slots), the AC charge demand drops right
+                            on the full hour and comes back a second or two later:</p>
+                        <pre><code>04:00:00 [BASE-CTRL] AC charge demand (Wh/slot) changed to 0.00
+04:00:01 [CHARGE_DEMAND] Optimizer response extraction: ac_charge[step=4] = 0.500 (50.0%) ...
+04:00:01 [Main] Inverter mode set to MODE CHARGE FROM GRID with 1500 W (_____|||||_____)</code></pre>
+                        <p><strong>Cause:</strong> this endpoint plans whole hours only, and assumes the hour
+                            it starts with is still fully ahead. EOS Connect therefore plans the run that is
+                            timed to end on the full hour from the new hour. That run usually finishes a
+                            moment after the hour; until it arrives, what the previous run planned for the
+                            new hour applies, and that run was still booking the remaining charge into the
+                            hour that was ending. A run that finishes a few seconds early leaves the running
+                            hour as the previous run decided, and logs
+                            <code>Run ended before the slot it was planned from</code>.</p>
+                        <p>The run that ends at midnight is the exception: <code>start_hour</code> cannot name
+                            the first hour of the next day, so it is planned from 23:00, and a charge running
+                            past midnight can pause until the next run.</p>
+                        <p><strong>What to do:</strong> nothing &mdash; the inverter follows the new plan
+                            within seconds. The <code>/v1/optimize</code> endpoint of current EOS builds,
+                            EVopt and the built-in optimizer plan only the part of the running slot that is
+                            left, and do not show this.</p>
 
                         <h3 id="tb-mqtt-stops">MQTT stops right after a start</h3>
                         <p><strong>Symptom:</strong> with managed loads configured, some starts leave

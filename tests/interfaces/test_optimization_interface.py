@@ -33,6 +33,8 @@ from unittest.mock import patch
 import time
 from datetime import datetime, timedelta
 import pytz
+import logging
+
 import pytest
 from src.interfaces.optimization_interface import OptimizationInterface
 
@@ -789,8 +791,9 @@ class TestRunEndingBeforeItsPlannedSlot:
             "plan_start": "2026-11-23T04:00:00+01:00",
         }
 
-    def _examine_at(self, interface, *clock):
+    def _examine_at(self, interface, *clock, response=None):
         fixed_now = self.BERLIN.localize(datetime(2026, 11, 23, *clock))
+        response = self._response() if response is None else response
 
         class _MockDatetime(datetime):
             """Datetime subclass that returns a fixed 'now'."""
@@ -801,7 +804,7 @@ class TestRunEndingBeforeItsPlannedSlot:
                 return fixed_now.astimezone(tz) if tz is not None else fixed_now
 
         with patch("src.interfaces.optimization_interface.datetime", _MockDatetime):
-            return interface.examine_response_to_control_data(self._response())
+            return interface.examine_response_to_control_data(response)
 
     def test_running_slot_keeps_the_previous_decision(self, interface):
         """Ended at 03:59:58: 03:00 keeps 0.8, 04:00 takes the new plan."""
@@ -828,3 +831,36 @@ class TestRunEndingBeforeItsPlannedSlot:
 
         assert ac == 0.0
         assert interface.get_last_control_data()[0]["slot"] == 3
+
+    def test_kept_values_reach_the_response_arrays(self, interface):
+        """
+        The chart, the MQTT plan series and optimize_response.json are built from
+        the response. Left as EOS sent it, they show "nothing to do" for 03:00
+        while the control loop keeps charging.
+        """
+        response = self._response()
+        self._examine_at(interface, 3, 59, 58, response=response)
+
+        assert response["ac_charge"][3] == 0.8
+        assert response["dc_charge"][3] == 0.0
+        assert response["discharge_allowed"][3] == 0
+        # The new plan's own slots are untouched.
+        assert response["ac_charge"][4] == 0.5
+
+    def test_response_is_untouched_when_nothing_is_kept(self, interface):
+        """A run ending after the boundary is applied exactly as EOS sent it."""
+        response = self._response()
+        self._examine_at(interface, 4, 0, 1, response=response)
+
+        assert response["ac_charge"] == self._response()["ac_charge"]
+
+    def test_the_log_names_what_is_kept_and_what_is_new(self, interface, caplog):
+        """The extraction logs 0.000 for 03:00 first; this line has to correct it."""
+        with caplog.at_level(logging.INFO, logger="__main__"):
+            self._examine_at(interface, 3, 59, 58)
+
+        line = next(
+            r.getMessage() for r in caplog.records if "Run ended before" in r.getMessage()
+        )
+        assert "03:00 keeps ac=0.800" in line
+        assert "04:00 from this plan ac=0.500" in line
