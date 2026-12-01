@@ -2134,6 +2134,20 @@ _ALL_FIELDS: list[FieldDef] = [
         display_group="Hardware",
     ),
     FieldDef(
+        key="inverter.victron_write_lock",
+        field_type="bool",
+        default=False,
+        section="inverter",
+        level="standard",
+        description=(
+            "Block all Victron Modbus register writes, including VE.Bus setpoints, "
+            "ESS mode and shutdown restoration. Monitoring stays available."
+        ),
+        labels=["restart_required"],
+        depends_on={"inverter.type": ["victron"]},
+        display_group="Hardware",
+    ),
+    FieldDef(
         key="inverter.victron_avoid_discharge_method",
         field_type="select",
         default="external_control",
@@ -2142,13 +2156,66 @@ _ALL_FIELDS: list[FieldDef] = [
         description=(
             "How Victron holds the battery in 'avoid discharge': external_control "
             "writes a 0 W AC setpoint (suits AC-coupled PV); min_soc keeps ESS "
-            "running and raises its minimum SoC to the current SoC (use when most "
-            "PV is DC-coupled via MPPT)"
+            "running and raises its minimum SoC; pv_priority adjusts setpoints "
+            "only when the GX is already in External Control, using live "
+            "household load and DC PV power measured by the GX"
         ),
         labels=["restart_required"],
         help_url="config-battery.html#victron-avoid-discharge",
-        validation={"choices": ["external_control", "min_soc"]},
+        validation={"choices": ["external_control", "min_soc", "pv_priority"]},
         depends_on={"inverter.type": ["victron"]},
+        display_group="Hardware",
+    ),
+    FieldDef(
+        key="inverter.victron_pv_priority_dry_run",
+        field_type="bool",
+        default=False,
+        section="inverter",
+        level="standard",
+        description=(
+            "Run Victron PV priority continuously for testing with live DC PV "
+            "from GX register 850. Log live load, measured PV, "
+            "and calculated phase setpoints. Disable all Victron "
+            "register writes while this option is enabled."
+        ),
+        labels=["restart_required"],
+        depends_on={
+            "inverter.type": ["victron"],
+            "inverter.victron_avoid_discharge_method": ["pv_priority"],
+        },
+        display_group="Hardware",
+    ),
+    FieldDef(
+        key="inverter.victron_house_load_min_w",
+        field_type="int",
+        default=0,
+        section="inverter",
+        level="standard",
+        description="Minimum plausible live household load in watts for Victron PV priority.",
+        labels=["restart_required"],
+        validation={"min": 0},
+        depends_on={
+            "inverter.type": ["victron"],
+            "inverter.victron_avoid_discharge_method": ["pv_priority"],
+        },
+        display_group="Hardware",
+    ),
+    FieldDef(
+        key="inverter.victron_house_load_max_w",
+        field_type="int",
+        default=30000,
+        section="inverter",
+        level="standard",
+        description=(
+            "Maximum plausible live household load in watts for Victron PV priority. "
+            "Must be greater than the minimum. Out-of-range samples are discarded."
+        ),
+        labels=["restart_required"],
+        validation={"min": 1},
+        depends_on={
+            "inverter.type": ["victron"],
+            "inverter.victron_avoid_discharge_method": ["pv_priority"],
+        },
         display_group="Hardware",
     ),
     FieldDef(

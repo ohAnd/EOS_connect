@@ -269,6 +269,29 @@ def test_set_min_soc_and_max_soc(default_config):
     assert bi.max_soc_set == 90  # Should be set to configured max
 
 
+def test_inverter_min_soc_changes_effective_minimum_and_usable_energy(
+    default_config, caplog
+):
+    battery = BatteryInterface(default_config)
+    battery.current_soc = 75
+    with caplog.at_level("INFO"):
+        battery.set_inverter_min_soc(75)
+        battery.set_inverter_min_soc(75)
+    assert caplog.text.count("EOS Connect minimum SoC updated from 10% to 75%") == 1
+    assert battery.get_min_soc() == 75
+    assert battery.get_current_usable_capacity() == 0
+
+    battery.set_inverter_min_soc(70)
+    assert battery.get_min_soc() == 70
+    assert battery.get_current_usable_capacity() == round(
+        default_config["capacity_wh"]
+        * default_config.get("discharge_efficiency", 1.0)
+        * 0.05,
+        2,
+    )
+    assert battery.min_soc_set == 10
+
+
 def test_get_max_charge_power_dyn(default_config):
     """
     Test dynamic calculation of max charge power.
