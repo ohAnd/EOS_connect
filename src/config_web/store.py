@@ -50,16 +50,33 @@ class ConfigStore:
         logger.info("[ConfigStore] Opened database: %s", self._db_path)
 
     def close(self):
-        """Flush and close the database connection."""
-        if self._conn:
-            self._conn.close()
-            self._conn = None
-            logger.info("[ConfigStore] Closed database")
+        """
+        Flush and close the database connection.
+
+        Under the same lock every query holds. The web server answers requests on
+        threads of their own, and stopping it does not wait for the ones already
+        running: closing the connection underneath a query that was still
+        executing freed the memory SQLite was reading from, and the process died
+        with a segmentation fault instead of an error. Now close waits for the
+        query, and anything arriving later gets ``sqlite3.ProgrammingError``.
+        """
+        with self._lock:
+            if self._conn:
+                self._conn.close()
+                self._conn = None
+                logger.info("[ConfigStore] Closed database")
+
+    @property
+    def _db(self) -> sqlite3.Connection:
+        """The open connection; raises once the store has been closed."""
+        if self._conn is None:
+            raise sqlite3.ProgrammingError("Cannot operate on a closed ConfigStore")
+        return self._conn
 
     def _init_tables(self):
         """Create tables if they don't exist and run any migrations."""
         with self._lock:
-            cur = self._conn.cursor()
+            cur = self._db.cursor()
             cur.execute(
                 """CREATE TABLE IF NOT EXISTS schema_version (
                        version INTEGER NOT NULL
@@ -79,7 +96,7 @@ class ConfigStore:
                     "INSERT INTO schema_version (version) VALUES (?)",
                     (_SCHEMA_VERSION,),
                 )
-            self._conn.commit()
+            self._db.commit()
 
     # ------------------------------------------------------------------
     # CRUD
@@ -92,7 +109,7 @@ class ConfigStore:
         Returns the deserialized value, or *default* if the key doesn't exist.
         """
         with self._lock:
-            row = self._conn.execute(
+            row = self._db.execute(
                 "SELECT value FROM settings WHERE key = ?", (key,)
             ).fetchone()
         if row is None:
@@ -108,14 +125,14 @@ class ConfigStore:
         json_value = json.dumps(value)
 
         with self._lock:
-            self._conn.execute(
+            self._db.execute(
                 """INSERT INTO settings (key, value, updated_at)
                    VALUES (?, ?, ?)
                    ON CONFLICT(key) DO UPDATE SET value = excluded.value,
                                                   updated_at = excluded.updated_at""",
                 (key, json_value, now),
             )
-            self._conn.commit()
+            self._db.commit()
 
         if old_value != value:
             self._fire_callbacks(key, old_value, value)
@@ -123,20 +140,20 @@ class ConfigStore:
     def delete(self, key: str) -> bool:
         """Delete a key. Returns True if something was deleted."""
         with self._lock:
-            cur = self._conn.execute("DELETE FROM settings WHERE key = ?", (key,))
-            self._conn.commit()
+            cur = self._db.execute("DELETE FROM settings WHERE key = ?", (key,))
+            self._db.commit()
             return cur.rowcount > 0
 
     def get_all(self) -> dict[str, Any]:
         """Return all stored settings as {key: value}."""
         with self._lock:
-            rows = self._conn.execute("SELECT key, value FROM settings").fetchall()
+            rows = self._db.execute("SELECT key, value FROM settings").fetchall()
         return {k: json.loads(v) for k, v in rows}
 
     def has_key(self, key: str) -> bool:
         """Check if a key exists in the store."""
         with self._lock:
-            row = self._conn.execute(
+            row = self._db.execute(
                 "SELECT 1 FROM settings WHERE key = ?", (key,)
             ).fetchone()
         return row is not None
@@ -144,7 +161,7 @@ class ConfigStore:
     def is_empty(self) -> bool:
         """Check if the settings table has no entries."""
         with self._lock:
-            row = self._conn.execute("SELECT COUNT(*) FROM settings").fetchone()
+            row = self._db.execute("SELECT COUNT(*) FROM settings").fetchone()
         return row[0] == 0
 
     # ------------------------------------------------------------------
@@ -160,7 +177,7 @@ class ConfigStore:
         with self._lock:
             for key, value in data.items():
                 json_value = json.dumps(value)
-                self._conn.execute(
+                self._db.execute(
                     """INSERT INTO settings (key, value, updated_at)
                        VALUES (?, ?, ?)
                        ON CONFLICT(key) DO UPDATE SET value = excluded.value,
@@ -168,7 +185,7 @@ class ConfigStore:
                     (key, json_value, now),
                 )
                 count += 1
-            self._conn.commit()
+            self._db.commit()
         logger.info("[ConfigStore] Imported %d settings", count)
         return count
 
@@ -191,7 +208,7 @@ class ConfigStore:
         with self._lock:
             for key, value in items.items():
                 json_value = json.dumps(value)
-                self._conn.execute(
+                self._db.execute(
                     """INSERT INTO settings (key, value, updated_at)
                        VALUES (?, ?, ?)
                        ON CONFLICT(key) DO UPDATE SET value = excluded.value,
@@ -199,7 +216,7 @@ class ConfigStore:
                     (key, json_value, now),
                 )
                 count += 1
-            self._conn.commit()
+            self._db.commit()
         return count
 
     def export_dict(self) -> dict[str, Any]:
@@ -219,9 +236,9 @@ class ConfigStore:
         Calls are guarded by the store lock to preserve thread-safety.
         """
         with self._lock:
-            cur = self._conn.cursor()
+            cur = self._db.cursor()
             cur.execute(sql, params)
-            self._conn.commit()
+            self._db.commit()
             return cur
 
     def query(self, sql: str, params: tuple = ()) -> list[tuple]:  # pragma: no cover - thin wrapper
@@ -229,7 +246,7 @@ class ConfigStore:
         Execute a SELECT statement and return fetched rows.
         """
         with self._lock:
-            cur = self._conn.cursor()
+            cur = self._db.cursor()
             cur.execute(sql, params)
             rows = cur.fetchall()
         return rows
