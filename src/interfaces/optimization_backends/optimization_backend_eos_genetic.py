@@ -177,6 +177,47 @@ def supports_device_profiles(base_url, timeout=10):
     return isinstance(schemas, dict) and _DEVICE_PROFILE_SCHEMA in schemas
 
 
+#: The inverter setting that caps grid (AC) charging separately from the battery.
+AC_CHARGE_LIMIT_KEY = "max_ac_charge_power_w"
+
+
+def supports_ac_charge_limit(base_url, timeout=10):
+    """
+    Whether this EOS server knows an inverter AC charge limit.
+
+    EOS caps the planned grid charge with ``max_ac_charge_power_w`` since a
+    0.2.0 dev build of 2026-02-27 - after the 0.2.0 release, so a version
+    comparison cannot tell. 0.2.0 itself rejects the unknown key with HTTP 422
+    (its request models forbid extra fields), which is why it is asked and not
+    sent blindly: any schema carrying the property means the server reads it.
+
+    Returns:
+        bool: True when some schema of the server has the property. An
+        unreachable server returns False - the key is then left out, which is
+        what every server before it expects.
+    """
+    try:
+        schemas = (
+            _fetch_openapi(base_url, timeout).get("components", {}).get("schemas", {})
+        )
+    except (requests.exceptions.RequestException, ValueError, AttributeError) as err:
+        logger.warning(
+            "[OPT-EOS] Could not ask the EOS server at %s for its inverter schema "
+            "(%s: %s) - planning grid charge without the inverter limit",
+            base_url,
+            type(err).__name__,
+            err,
+        )
+        return False
+    if not isinstance(schemas, dict):
+        return False
+    return any(
+        isinstance(schema, dict)
+        and AC_CHARGE_LIMIT_KEY in (schema.get("properties") or {})
+        for schema in schemas.values()
+    )
+
+
 def _to_profile_settings(group, settings):
     """
     Rewrite flat device settings into the shape of a server with profiles.
@@ -567,19 +608,21 @@ class EOSGeneticPath:  # pylint: disable=too-many-instance-attributes
     # Entry point
     # ------------------------------------------------------------------
 
-    def optimize(self, eos_request, timeout=180):
+    def optimize(self, eos_request, timeout=180, *, now=None):
         """
         Run one optimization through ``/v1/optimize``.
 
         Args:
             eos_request (dict): The request EOS Connect builds for either path.
             timeout (int): Seconds to wait for the optimization.
+            now (datetime): The instant the run was asked for. Every slot of the
+                run - the horizon, the padding, ``plan_slot`` - is counted from it.
 
         Returns:
             tuple: ``(response, elapsed_seconds)`` with the response in the same
             shape the old endpoint produced, or ``({"error": ...}, None)``.
         """
-        now = datetime.now(self.time_zone)
+        now = now or datetime.now(self.time_zone)
         first_slot = self._current_slot(now)
         total_slots = horizon_slots(self.time_frame_base)
 
@@ -638,4 +681,10 @@ class EOSGeneticPath:  # pylint: disable=too-many-instance-attributes
             int(minutes),
             seconds,
         )
-        return self._normalize(response.json(), first_slot, total_slots), elapsed
+        # Plus the grid these arrays are laid on - see
+        # OptimizationInterface.rebase_response.
+        return {
+            **self._normalize(response.json(), first_slot, total_slots),
+            "plan_anchor": local_midnight(self.time_zone, now).isoformat(),
+            "plan_slot": first_slot,
+        }, elapsed

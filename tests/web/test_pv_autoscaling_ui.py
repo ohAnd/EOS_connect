@@ -175,6 +175,46 @@ def test_nothing_overflows_horizontally(page, viewport):
     )
 
 
+def test_last_reading_shows_when_the_meter_was_read(page):
+    """
+    The status carries the start of the newest stored hour; the meter was read at its
+    end. Showing the start put the panel one hour behind the wall clock, which looked
+    like a UTC time. 08:00Z is the 08:00-09:00 bucket, read at 09:00 (browser is UTC).
+    """
+    _open_overlay(page, DESKTOP)
+
+    text = page.inner_text("#full_screen_content")
+    line = next(l for l in text.splitlines() if "Last reading" in l)
+    assert "9:00" in line
+    assert "8:00" not in line
+    assert "every full hour" in text
+
+
+def test_history_dates_stay_on_their_day_west_of_utc(browser, server):
+    """
+    A bare "2026-08-31" parsed as UTC midnight is Aug 30 in New York.
+
+    Its own context, because the shared ``page`` fixture pins the browser to UTC - the
+    one zone where the bug cannot show.
+    """
+    context = browser.new_context(timezone_id="America/New_York")
+    try:
+        page = context.new_page()
+        page.route("**://cdnjs.cloudflare.com/**", lambda route: route.abort())
+        page.route("**://cdn.jsdelivr.net/**", lambda route: route.abort())
+        page.route("**://fonts.cdnfonts.com/**", lambda route: route.abort())
+        page.set_default_timeout(8000)
+        page.goto(server.url, wait_until="domcontentloaded")
+        page.add_style_tag(content="#overlay { display: none !important; }")
+        _open_overlay(page, DESKTOP)
+
+        first_day = page.inner_text(".pv-scale-history > div:first-child .pv-scale-kv span")
+        assert "31" in first_day
+        assert "30" not in first_day
+    finally:
+        context.close()
+
+
 def test_the_overlay_is_the_only_scroller_on_a_phone(page):
     """Three stacked scroll areas gave a touch three places to land, and two clipped."""
     _open_overlay(page, PHONE)

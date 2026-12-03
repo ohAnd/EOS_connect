@@ -28,33 +28,25 @@ class StatisticsManager {
         let feed_in_data = data_response["result"]["Netzeinspeisung_Wh_pro_Stunde"];
         // The result arrays start at the response's slot; "rest of today" is
         // counted from the backend's absolute slot, not a browser clock.
-        const responseSlot = ChartManager.payloadSlot(
+        const responseSlot = Slots.payloadSlot(
             data_response,
             time_frame_base,
             new Date(data_response["timestamp"])
         );
 
-        if (time_frame_base === 3600) {
-            // Hourly: first value is current hour, then next hours up to 23:00
-            yield_today = data_request["ems"]["pv_prognose_wh"].slice(0, 24).reduce((acc, value) => acc + value, 0) / 1000;
-            yield_tomorrow = data_request["ems"]["pv_prognose_wh"].slice(24, 48).reduce((acc, value) => acc + value, 0) / 1000;
+        if (time_frame_base === 900 || time_frame_base === 3600) {
+            // pv_prognose_wh is two days from midnight; the result arrays start at
+            // the response's slot, so "rest of today" is what is left of day one.
+            const slotsPerDay = Slots.slotsPerDay(time_frame_base);
+            const pv = data_request["ems"]["pv_prognose_wh"];
+            const sum = values => values.reduce((acc, value) => acc + value, 0);
+            yield_today = sum(pv.slice(0, slotsPerDay)) / 1000;
+            yield_tomorrow = sum(pv.slice(slotsPerDay, 2 * slotsPerDay)) / 1000;
 
-            // expense_data[0] = current hour, expense_data[1] = next hour, etc.
-            const remainingToday = Math.max(0, 24 - responseSlot);
-            expense_today = expense_data.slice(0, remainingToday).reduce((acc, value) => acc + value, 0).toFixed(2);
-            income_today = income_data.slice(0, remainingToday).reduce((acc, value) => acc + value, 0).toFixed(2);
-            feed_in_today = feed_in_data.slice(0, remainingToday).reduce((acc, value) => acc + value, 0) / 1000;
-        } else if (time_frame_base === 900) {
-            // 15-min: first value is current quarter, then next quarters up to 23:45
-            yield_today = data_request["ems"]["pv_prognose_wh"].slice(0, 96).reduce((acc, value) => acc + value, 0) / 1000;
-            yield_tomorrow = data_request["ems"]["pv_prognose_wh"].slice(96, 192).reduce((acc, value) => acc + value, 0) / 1000;
-
-            // expense_data[0] = current quarter, expense_data[1] = next quarter, etc.
-            const remainingToday = Math.max(0, 96 - responseSlot);
-            expense_today = expense_data.slice(0, remainingToday).reduce((acc, value) => acc + value, 0).toFixed(2);
-            income_today = income_data.slice(0, remainingToday).reduce((acc, value) => acc + value, 0).toFixed(2);
-            feed_in_today = feed_in_data.slice(0, remainingToday).reduce((acc, value) => acc + value, 0) / 1000;
-
+            const remainingToday = Math.max(0, slotsPerDay - responseSlot);
+            expense_today = sum(expense_data.slice(0, remainingToday)).toFixed(2);
+            income_today = sum(income_data.slice(0, remainingToday)).toFixed(2);
+            feed_in_today = sum(feed_in_data.slice(0, remainingToday)) / 1000;
         } else {
             // Fallback: use all as today
             yield_today = data_request["ems"]["pv_prognose_wh"].reduce((acc, value) => acc + value, 0) / 1000;
@@ -110,7 +102,12 @@ class StatisticsManager {
             const pa = data.pv_autoscaling || {};
             const enabled = pa.enabled || false;
             const sf = pa.scale_factors || pa.computed_scale_factors || {};
-            const lastReading = pa.last_reading_timestamp || pa.last_reading;
+            // `last_reading_timestamp` is the START of the hour the newest stored delta
+            // covers: the meter read at 11:00 is filed as 10:00-11:00. The reading itself
+            // was taken at the end of that hour, which is what "last reading" has to show -
+            // showing the start reads like a clock one hour behind.
+            const lastPeriodStart = Date.parse(pa.last_reading_timestamp || pa.last_reading || '');
+            const lastReadingAt = isNaN(lastPeriodStart) ? null : new Date(lastPeriodStart + 3600 * 1000);
             const aggregated = pa.aggregated_history || data.aggregated || {};
             const days = aggregated.days || [];
             const todays_partial = pa.todays_partial_data || {};
@@ -152,8 +149,8 @@ class StatisticsManager {
             // array length: an hourly install publishes a 48-value two-day horizon, which
             // read as "48 slots per day" would double every "today" total and push
             // "tomorrow" past the end of the array.
-            const slotsPerHour = Math.max(1, Math.round(3600 / (Number(pa.used_time_frame_base) || 3600)));
-            const slotsPerDay = 24 * slotsPerHour;
+            const slotsPerHour = Slots.slotsPerHour(pa.used_time_frame_base);
+            const slotsPerDay = Slots.slotsPerDay(pa.used_time_frame_base);
 
             /** Sum one timeframe of one day from a Wh-per-slot array, returning kWh. */
             const sumTimeframe = (arr, dayIndex, timeframeId) => {
@@ -402,7 +399,12 @@ class StatisticsManager {
                     .sort((a, b) => new Date(b.date) - new Date(a.date));
 
                 sortedDays.forEach(day => {
-                    const dateObj = new Date(day.date);
+                    // A bare "YYYY-MM-DD" parses as UTC midnight, which west of UTC is
+                    // the evening before. Build it as a local calendar day instead.
+                    const dateParts = String(day.date).split('-').map(Number);
+                    const dateObj = dateParts.length === 3
+                        ? new Date(dateParts[0], dateParts[1] - 1, dateParts[2])
+                        : new Date(NaN);
                     const dateStr = isNaN(dateObj.getTime())
                         ? String(day.date)
                         : dateObj.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
@@ -525,7 +527,10 @@ class StatisticsManager {
                             <div>${statusIcon} ${statusText}</div>
                         </div>
                         <div style="font-size: 0.9em; color: #aaa;">
-                            ${lastReading ? 'Last updated: ' + new Date(lastReading).toLocaleString() : 'No data available'}
+                            ${lastReadingAt
+                                ? `Last reading: ${lastReadingAt.toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' })}
+                                   <span style="color: #777;">· meter read every full hour, factors recalculated right after</span>`
+                                : 'No data available'}
                         </div>
                     </div>
 

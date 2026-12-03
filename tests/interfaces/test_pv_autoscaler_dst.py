@@ -54,10 +54,10 @@ class InMemoryPvYieldStore:
                 return
         self.rows.append(new)
 
-    def purge_old_records(self, days: int = 7):
+    def purge_before(self, _oldest_local_date):
         return 0
 
-    def get_history_last_n_days(self, n: int = 7):
+    def get_history_since(self, _oldest_local_date):
         return list(self.rows)
 
 

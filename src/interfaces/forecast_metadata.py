@@ -13,6 +13,23 @@ import logging
 logger = logging.getLogger("__main__")
 
 
+def carried_metadata(start_index, forecast_type, source, length, invented_from):
+    """
+    The triple for a served array that was carried onto a later midnight.
+
+    *length* is the array's length and *invented_from* the index from which it
+    now repeats rather than knows (see ``timeseries_grid.carry_to_anchor``).
+    Whatever already counted as invention moves back with the array; a series
+    that was all real gains a repeated tail and says so.
+    """
+    if invented_from is None:
+        return start_index, forecast_type, source
+    if start_index is None or forecast_type in (None, "all_real"):
+        return invented_from, "simple_repetition", source
+    offset = length - invented_from
+    return max(0, min(start_index - offset, invented_from)), forecast_type, source
+
+
 class ForecastMetadataMixin:
     """
     The forecast_start_index / forecast_type / forecast_source triple.

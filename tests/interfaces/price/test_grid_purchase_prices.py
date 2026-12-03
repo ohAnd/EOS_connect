@@ -8,8 +8,10 @@ import pytest
 from src.interfaces.price_interface import (
     PriceInterface,
     STROMLIGNING_API_BASE,
+    stromligning_forecast_marker,
     timestamp_key,
 )
+from src.version import __version__
 
 # Accessing protected members is fine in white-box tests.
 # pylint: disable=protected-access
@@ -249,6 +251,58 @@ def test_stromligning_quarter_hour_aggregation(monkeypatch):
     )
 
 
+def test_refresh_price_currency_follows_a_live_source_switch(monkeypatch):
+    """The currency is re-derived from src, not kept from startup."""
+    monkeypatch.setattr(
+        PriceInterface,
+        "_PriceInterface__start_update_service",
+        lambda self: None,
+    )
+    price_interface = PriceInterface(
+        {"source": "stromligning", "token": "radius_c"},
+        time_frame_base=3600,
+        timezone=timezone.utc,
+    )
+    assert price_interface.get_price_currency() == "DKK"
+
+    price_interface.src = "smartenergy_at"
+    assert price_interface.refresh_price_currency() == "EUR"
+    assert price_interface.get_price_currency() == "EUR"
+
+    price_interface.src = "stromligning"
+    price_interface.refresh_price_currency()
+    assert price_interface.get_price_currency() == "DKK"
+
+
+def test_stromligning_request_names_eos_connect(monkeypatch):
+    """The request carries a User-Agent naming EOS Connect and its version."""
+    seen = {}
+
+    def fake_get(url, headers=None, timeout=None):
+        # pylint: disable=unused-argument
+        seen["headers"] = headers
+        return DummyResponse(_build_sample_response())
+
+    monkeypatch.setattr("src.interfaces.price_interface.requests.get", fake_get)
+    monkeypatch.setattr(
+        PriceInterface,
+        "_PriceInterface__start_update_service",
+        lambda self: None,
+    )
+
+    price_interface = PriceInterface(
+        {"source": "stromligning", "token": "radius_c/velkommen_gron_el"},
+        time_frame_base=3600,
+        timezone=timezone.utc,
+    )
+    price_interface.update_prices(
+        4, start_time=datetime(2025, 10, 20, 22, tzinfo=timezone.utc)
+    )
+
+    assert seen["headers"]["User-Agent"] == f"EOS_connect/{__version__}"
+    assert seen["headers"]["accept"] == "application/json"
+
+
 @pytest.mark.parametrize(
     "token,expected_query",
     [
@@ -316,6 +370,217 @@ def test_stromligning_token_parsing_invalid(monkeypatch, token):
 
     assert price_interface.src == "default"
     assert price_interface._stromligning_url is None
+
+
+@pytest.mark.parametrize("time_frame_base,slots", [(900, 12), (3600, 3)])
+def test_stromligning_hourly_forecast_entries_cover_their_hour(
+    monkeypatch, caplog, time_frame_base, slots
+):
+    """
+    With forecast=true the API continues the 15m published prices with hourly
+    forecast entries marked resolution "1h". Each must cover its whole hour,
+    not just its first quarter, and must not be reported as missing coverage.
+    """
+    payload = [
+        {
+            "date": f"2025-10-20T22:{minute:02d}:00.000Z",
+            "price": 2.0,
+            "resolution": "15m",
+        }
+        for minute in (0, 15, 30, 45)
+    ] + [
+        {
+            "date": "2025-10-20T23:00:00.000Z",
+            "price": 1.5,
+            "resolution": "1h",
+            "forecast": True,
+        },
+        {
+            "date": "2025-10-21T00:00:00.000Z",
+            "price": 1.0,
+            "resolution": "1h",
+            "forecast": True,
+        },
+    ]
+
+    def fake_get(url, headers=None, timeout=None):
+        # pylint: disable=unused-argument
+        return DummyResponse(payload)
+
+    monkeypatch.setattr("src.interfaces.price_interface.requests.get", fake_get)
+    monkeypatch.setattr(
+        PriceInterface,
+        "_PriceInterface__start_update_service",
+        lambda self: None,
+    )
+
+    price_interface = PriceInterface(
+        {"source": "stromligning", "token": "radius_c/velkommen_gron_el"},
+        time_frame_base=time_frame_base,
+        timezone=timezone.utc,
+    )
+    with caplog.at_level("WARNING"):
+        price_interface.update_prices(
+            slots, start_time=datetime(2025, 10, 20, 22, tzinfo=timezone.utc)
+        )
+
+    per_hour = 3600 // time_frame_base
+    expected = [p / 1000 for p in (2.0, 1.5, 1.0) for _ in range(per_hour)]
+    assert price_interface.get_current_prices() == pytest.approx(expected, rel=1e-9)
+    assert "Incomplete STROMLIGNING price coverage" not in caplog.text
+
+
+def _stromligning_iface_with_payload(monkeypatch, payload, time_frame_base):
+    def fake_get(url, headers=None, timeout=None):
+        # pylint: disable=unused-argument
+        return DummyResponse(payload)
+
+    monkeypatch.setattr("src.interfaces.price_interface.requests.get", fake_get)
+    monkeypatch.setattr(
+        PriceInterface,
+        "_PriceInterface__start_update_service",
+        lambda self: None,
+    )
+    return PriceInterface(
+        {"source": "stromligning", "token": "radius_c/velkommen_gron_el"},
+        time_frame_base=time_frame_base,
+        timezone=timezone.utc,
+    )
+
+
+def _stromligning_published_hour(hour, price):
+    return [
+        {
+            "date": f"2025-10-20T{hour:02d}:{minute:02d}:00.000Z",
+            "price": price,
+            "resolution": "15m",
+        }
+        for minute in (0, 15, 30, 45)
+    ]
+
+
+@pytest.mark.parametrize("time_frame_base", [900, 3600])
+def test_stromligning_forecast_entries_are_marked_as_forecast(
+    monkeypatch, time_frame_base
+):
+    """
+    Entries flagged forecast: true are Strømligning's own forecast, not
+    published prices: the served metadata must say where they start, so the
+    chart hatches them the same way as the feed-in side does.
+    """
+    payload = _stromligning_published_hour(22, 2.0) + [
+        {
+            "date": "2025-10-20T23:00:00.000Z",
+            "price": 1.5,
+            "resolution": "1h",
+            "forecast": True,
+        },
+        {
+            "date": "2025-10-21T00:00:00.000Z",
+            "price": 1.0,
+            "resolution": "1h",
+            "forecast": True,
+        },
+    ]
+    price_interface = _stromligning_iface_with_payload(
+        monkeypatch, payload, time_frame_base
+    )
+    per_hour = 3600 // time_frame_base
+    price_interface.update_prices(
+        3 * per_hour, start_time=datetime(2025, 10, 20, 22, tzinfo=timezone.utc)
+    )
+
+    assert price_interface.get_forecast_metadata() == {
+        "forecast_start_index": per_hour,
+        "forecast_type": "smart_forecast",
+        "forecast_source": "stromligning.dk",
+    }
+
+
+@pytest.mark.parametrize("time_frame_base", [900, 3600])
+def test_stromligning_published_prices_only_are_all_real(monkeypatch, time_frame_base):
+    """Without forecast entries and with full coverage nothing is hatched."""
+    payload = _stromligning_published_hour(22, 2.0) + _stromligning_published_hour(
+        23, 1.5
+    )
+    price_interface = _stromligning_iface_with_payload(
+        monkeypatch, payload, time_frame_base
+    )
+    per_hour = 3600 // time_frame_base
+    price_interface.update_prices(
+        2 * per_hour, start_time=datetime(2025, 10, 20, 22, tzinfo=timezone.utc)
+    )
+
+    assert price_interface.get_forecast_metadata() == {
+        "forecast_start_index": None,
+        "forecast_type": "all_real",
+        "forecast_source": None,
+    }
+
+
+@pytest.mark.parametrize("time_frame_base", [900, 3600])
+def test_stromligning_uncovered_tail_is_simple_repetition(monkeypatch, time_frame_base):
+    """
+    A tail the API did not cover is filled with the last price; it is
+    reported as simple repetition from its first slot, as other sources do.
+    """
+    payload = _stromligning_published_hour(22, 2.0)
+    price_interface = _stromligning_iface_with_payload(
+        monkeypatch, payload, time_frame_base
+    )
+    per_hour = 3600 // time_frame_base
+    price_interface.update_prices(
+        3 * per_hour, start_time=datetime(2025, 10, 20, 22, tzinfo=timezone.utc)
+    )
+
+    assert price_interface.get_forecast_metadata() == {
+        "forecast_start_index": per_hour,
+        "forecast_type": "simple_repetition",
+        "forecast_source": None,
+    }
+
+
+_MARKER_ANCHOR = datetime(2026, 11, 22, 23, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize(
+    "forecast_hour,gap_start,expected",
+    [
+        # Forecast from hour 24, tail covered: the forecast is what is hatched.
+        (24, None, (24, "smart_forecast", "stromligning.dk")),
+        # A filled tail after the forecast start does not move the marker.
+        (24, 36, (24, "smart_forecast", "stromligning.dk")),
+        # No forecast entries, a filled tail from 24: repetition from there.
+        (None, 24, (24, "simple_repetition", None)),
+        # Neither: all real.
+        (None, None, (None, "all_real", None)),
+        # Forecast beyond the window: as if there were none.
+        (60, None, (None, "all_real", None)),
+        # Forecast started before slot 0: hatched from the first slot.
+        (-2, None, (0, "smart_forecast", "stromligning.dk")),
+    ],
+)
+def test_stromligning_forecast_marker(forecast_hour, gap_start, expected):
+    """The shared decision both Strømligning sources report to the chart."""
+    forecast_from = (
+        None
+        if forecast_hour is None
+        else _MARKER_ANCHOR + timedelta(hours=forecast_hour)
+    )
+
+    assert (
+        stromligning_forecast_marker(forecast_from, _MARKER_ANCHOR, 48, 3600, gap_start)
+        == expected
+    )
+
+
+def test_stromligning_forecast_marker_counts_quarter_slots():
+    """At 900 s the same hour lands four times as far into the array."""
+    forecast_from = _MARKER_ANCHOR + timedelta(hours=24)
+
+    assert stromligning_forecast_marker(
+        forecast_from, _MARKER_ANCHOR, 192, 900, None
+    ) == (96, "smart_forecast", "stromligning.dk")
 
 
 def test_akkudoktor_hourly(monkeypatch):

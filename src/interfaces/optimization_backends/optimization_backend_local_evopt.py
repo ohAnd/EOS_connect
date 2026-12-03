@@ -14,12 +14,8 @@ import json
 import logging
 import os
 import time
-from datetime import datetime, timedelta
+from datetime import timedelta
 
-try:
-    from timeseries_grid import local_midnight
-except ImportError:  # imported as src.interfaces (tests)
-    from ...timeseries_grid import local_midnight
 from .optimization_backend_evopt import (
     DEFAULT_TERMINAL_SOC_VALUE,
     EVOptBackend,
@@ -107,6 +103,9 @@ class LocalEVOptBackend(EVOptBackend):
                                   one of TERMINAL_SOC_VALUES.
         max_grid_import_w:        Hard grid import power ceiling in Watts (None = unlimited).
         max_grid_export_w:        Hard grid export power ceiling in Watts (None = unlimited).
+        max_grid_charge_w:        Power in Watts the batteries can draw from the grid -
+                                  inverter.max_grid_charge_rate (None or 0 = no limit
+                                  beyond the battery's own).
     """
 
     def __init__(
@@ -121,6 +120,7 @@ class LocalEVOptBackend(EVOptBackend):
         terminal_soc_value=DEFAULT_TERMINAL_SOC_VALUE,
         max_grid_import_w=None,
         max_grid_export_w=None,
+        max_grid_charge_w=None,
         plan_stability_weight=plan_stability.DEFAULT_WEIGHT,
         plan_stability_scope=plan_stability.SCOPE_MANAGED_LOADS,
     ):
@@ -144,6 +144,9 @@ class LocalEVOptBackend(EVOptBackend):
         self.emergency_reserve_pct = max(0, min(80, int(emergency_reserve_pct or 0)))
         self.max_grid_import_w = max_grid_import_w
         self.max_grid_export_w = max_grid_export_w
+        self.max_grid_charge_w = (
+            max_grid_charge_w if (max_grid_charge_w or 0) > 0 else None
+        )
         # Plan stability: hot-reloadable like the strategies above. The memory lives
         # here because this object outlives every run, the optimizer does not.
         self.plan_stability_weight = plan_stability_weight
@@ -193,8 +196,31 @@ class LocalEVOptBackend(EVOptBackend):
             limit = cap if limit is None else min(limit, cap)
         return limit
 
+    # pylint: disable-next=too-many-arguments
     def optimize(self, eos_request, timeout=180, managed_loads=None,
-                 managed_load_budget_w=0.0, charge_power_limit=None):
+                 managed_load_budget_w=0.0, charge_power_limit=None, *, now=None):
+        """
+        Run the MILP optimizer in-process, on one clock for the whole run.
+
+        A solve takes seconds to minutes, and the scheduler times it to finish on a
+        slot boundary. *now* - the instant the run was asked for - is held until the
+        answer is back on the midnight grid, so the request and the response count
+        from the same slot; see ``EVOptBackend._now``.
+        """
+        self._run_now = None
+        self._run_now = now or self._now()
+        try:
+            return self._optimize_local(
+                eos_request, timeout, managed_loads, managed_load_budget_w,
+                charge_power_limit,
+            )
+        finally:
+            self._run_now = None
+
+    def _optimize_local(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+        self, eos_request, timeout, managed_loads, managed_load_budget_w,
+        charge_power_limit,
+    ):
         """
         Run the MILP optimizer in-process.
 
@@ -336,10 +362,16 @@ class LocalEVOptBackend(EVOptBackend):
     # ------------------------------------------------------------------
 
     def _plan_start(self):
-        """Wall-clock start of solver slot 0: the current slot, as the request does."""
+        """Wall-clock start of solver slot 0: the current slot, as the request does.
+
+        Anchor and slot come from one reading of the run's clock. Read separately,
+        a run starting at 23:59:59 could pair today's last slot with tomorrow's
+        midnight and place the plan a day ahead.
+        """
         params = self._calculate_time_parameters()
-        anchor = local_midnight(self.time_zone, datetime.now(self.time_zone))
-        return anchor + timedelta(seconds=params["current_slot"] * self.time_frame_base)
+        return (
+            params["anchor"] + timedelta(seconds=params["current_slot"] * self.time_frame_base)
+        ).astimezone(self.time_zone)
 
     def _attach_previous_plan(self, optimizer, plan_start):
         """Hand the optimizer the last plan, lined up with this one - see plan_stability."""
@@ -507,6 +539,7 @@ class LocalEVOptBackend(EVOptBackend):
             p_max_imp=self.max_grid_import_w,  # None = no limit (no binary vars added)
             p_max_exp=self.max_grid_export_w,  # None = no limit (no binary vars added)
             prc_p_exc_imp=_prc_raw if _prc_raw else None,
+            p_max_grid_charge=getattr(self, "max_grid_charge_w", None),
         )
 
         batteries = []
@@ -833,7 +866,7 @@ class LocalEVOptBackend(EVOptBackend):
             return evopt_request
 
         # Calculate what hour the last forecast slot represents
-        now = datetime.now(self.time_zone)
+        now = self._now()
         total_forecast_seconds = sum(dt)
         forecast_hours = total_forecast_seconds / 3600
         forecast_end_hour = int((now.hour + forecast_hours) % 24)

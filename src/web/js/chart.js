@@ -7,6 +7,8 @@
 class ChartManager {
     constructor() {
         this.chartInstance = null;
+        // Tooltip titles for the "1 h" view; null shows the axis label.
+        this.tooltipTitles = null;
         console.log('[ChartManager] Initialized');
     }
 
@@ -18,79 +20,35 @@ class ChartManager {
     }
 
     /**
-     * Move a 48-hour, midnight-based series onto the chart's x-axis.
+     * The battery's maximum charge power in W, from either request dialect.
      *
-     * The chart shows the horizon starting *now*, which is the stored array rotated by
-     * the current slot and cut to the length of the solved result. The hourly branch is
-     * not a plain rotation - it appends tomorrow again - so anything that has to line up
-     * with the Load bar has to come through here rather than repeat the expression.
-     * Two copies of a rotation that must agree is how every slot bug in this feature
-     * has started.
+     * `ac_charge` is a fraction of it; EOS calls the field `max_ladeleistung_w`.
      *
-     * @param {Array<number>} series - 192 (quarter-hourly) or 48 (hourly) values
-     * @param {number} slot - Current slot index at the running resolution
-     * @param {number} length - Slots the chart is drawing
-     * @param {number} timeFrameBase - 900 or 3600
-     * @returns {Array<number>} Values aligned to the chart's x-axis
+     * @param {Object} request - the optimize request
+     * @returns {number} W, 0 when the request has no battery
      */
-    static alignToAxis(series, slot, length, timeFrameBase) {
-        const values = series || [];
-        if (!values.length) {
-            return [];
+    static maxChargePowerW(request) {
+        const battery = request ? request["pv_akku"] : null;
+        if (!battery) {
+            return 0;
         }
-        return timeFrameBase === 900
-            ? values.slice(slot).concat(values.slice(0, slot)).slice(0, length)
-            : values.slice(slot).concat(values.slice(24, 48)).slice(0, length);
+        return battery.hasOwnProperty("max_ladeleistung_w")
+            ? battery["max_ladeleistung_w"]
+            : battery["max_charge_power_w"];
     }
 
     /**
-     * The absolute slot a backend payload was produced in.
+     * Whether the optimizer's horizon starts at the current time.
      *
-     * The backend publishes it as "current_slot" next to "anchor" (the local
-     * midnight its forecast grid counts from): the controls payload carries
-     * the live slot, the optimize response the slot of its run. Deriving a
-     * slot from getHours() instead runs in the BROWSER's zone and sits one
-     * slot off against the midnight-anchored arrays for ~21 hours after each
-     * DST transition - getHours() is for labels only, never for indexing a
-     * series. The fallback keeps a stale payload without the field rendering
-     * the way it used to.
+     * Both the remote ("evopt") and the built-in ("local_evopt") EVopt solver start
+     * there rather than at a slot boundary, so the first entry is labelled with the
+     * time of the run. The chart and the schedule both ask here.
      *
-     * @param {Object} payload - data_controls or the optimize response
-     * @param {number} timeFrameBase - 900 or 3600
-     * @param {Date} [fallbackTime] - time for the legacy wall-clock derivation
-     * @returns {number} slot index at the running resolution
+     * @param {Object} controls - the controls payload
+     * @returns {boolean}
      */
-    static payloadSlot(payload, timeFrameBase, fallbackTime) {
-        const slot = payload ? payload["current_slot"] : undefined;
-        if (Number.isInteger(slot)) {
-            return slot;
-        }
-        const time = fallbackTime || new Date();
-        return timeFrameBase === 900
-            ? time.getHours() * 4 + Math.floor(time.getMinutes() / 15)
-            : time.getHours();
-    }
-
-    /**
-     * When a slot starts, as a Date for user-local display.
-     *
-     * Uses the payload's "anchor" so the name survives a DST day (slot 16 on
-     * the 25-hour day starts at 15:00); without it, falls back to the
-     * browser's midnight, which matches the old naming on ordinary days.
-     *
-     * @param {Object} payload - any payload carrying "anchor"
-     * @param {number} slot - slot index at the running resolution
-     * @param {number} timeFrameBase - 900 or 3600
-     * @returns {Date} start of the slot
-     */
-    static slotStartTime(payload, slot, timeFrameBase) {
-        const anchorMs = payload ? Date.parse(payload["anchor"]) : NaN;
-        if (!Number.isNaN(anchorMs)) {
-            return new Date(anchorMs + slot * timeFrameBase * 1000);
-        }
-        const midnight = new Date();
-        midnight.setHours(0, 0, 0, 0);
-        return new Date(midnight.getTime() + slot * timeFrameBase * 1000);
+    static horizonStartsNow(controls) {
+        return ["evopt", "local_evopt"].includes(controls["used_optimization_source"]);
     }
 
     /**
@@ -154,7 +112,7 @@ class ChartManager {
         if (!summed.some(value => value > 0)) {
             return [];
         }
-        return ChartManager.alignToAxis(summed, slot, length, timeFrameBase);
+        return Slots.alignToAxis(summed, slot, length, timeFrameBase);
     }
 
     /**
@@ -173,6 +131,253 @@ class ChartManager {
     }
 
     /**
+     * Everything the chart draws, one value per slot of its x-axis.
+     *
+     * Pure: no chart, no DOM, no globals. Energies stay in Wh and prices in
+     * currency/Wh, so the series can still be folded before `applySeries` turns them
+     * into display units. Every midnight-anchored array goes through
+     * `Slots.alignToAxis`, so all of them share the Load bar's rotation.
+     *
+     * @param {Object} data_request - the optimize request
+     * @param {Object} data_response - the optimize response
+     * @param {Object} data_controls - the controls payload
+     * @param {Object|null} priceInfo - price_info.json
+     * @returns {Object} per-slot series, see the return statement
+     */
+    static buildSlotSeries(data_request, data_response, data_controls, priceInfo = null) {
+        const result = data_response["result"];
+        const states = data_controls["current_states"] || {};
+        const timeFrameBase = data_controls["used_time_frame_base"];
+        const serverTime = new Date(data_response["timestamp"]);
+        // The slot this response was produced in - the rotation anchor for every
+        // midnight-anchored array drawn here.
+        const slot = Slots.payloadSlot(data_response, timeFrameBase, serverTime);
+        const length = result["Last_Wh_pro_Stunde"].length;
+        const align = series => Slots.alignToAxis(series, slot, length, timeFrameBase);
+        const evoptInCharge = ChartManager.horizonStartsNow(data_controls);
+
+        // Slot starts in the user's zone. Under EVopt the first entry starts now.
+        const starts = Array.from({ length }, (_, i) =>
+            Slots.slotStartTime(data_response, slot + i, timeFrameBase)
+        );
+        if (evoptInCharge && length > 0) {
+            starts[0] = serverTime;
+        }
+
+        // gesamtlast is the pure household load: EOS puts its AC charging into
+        // Last_Wh_pro_Stunde, so gesamtlast reads the same under both backends.
+        const household = align(data_request["ems"]["gesamtlast"]);
+        const appliance = result["Home_appliance_wh_per_hour"];
+        // The managed loads that are part of gesamtlast rather than something the
+        // solver placed - a pushed or pulled profile, and any contingent load no
+        // backend could time. They come out of the Load bar and go into the band,
+        // which leaves the stack total untouched (issue #362).
+        const forecastWh = ChartManager.managedLoadTotals(
+            data_response["managed_load_forecast"], slot, length, timeFrameBase
+        );
+        const load = household.map((value, i) =>
+            Math.max(0, value - (appliance[i] || 0) - (forecastWh[i] || 0))
+        );
+        // The band: what the solver placed plus what the forecast carries.
+        const managed = ChartManager.managedLoadTotals(
+            ChartManager.mergeSchedules(
+                data_response["managed_loads"], data_response["managed_load_forecast"]
+            ),
+            slot, length, timeFrameBase
+        );
+
+        // Grid and AC charge. EVopt: the planned AC charge comes out of the grid bar.
+        // EOS: Last_Wh_pro_Stunde already holds the load the optimizer added, which
+        // can differ from the planned AC charge, so that component comes out instead.
+        const maxChargeW = ChartManager.maxChargePowerW(data_request);
+        const plannedAcWh = align(data_response["ac_charge"]).map(value => value * maxChargeW);
+        const grid = [];
+        const acCharge = [];
+        result["Netzbezug_Wh_pro_Stunde"].forEach((value, i) => {
+            const plannedWh = plannedAcWh[i];
+            const optimizerAddedWh = evoptInCharge
+                ? plannedWh
+                : Math.max(0, (result["Last_Wh_pro_Stunde"][i] || 0) - (household[i] || 0));
+            let gridWh = value - optimizerAddedWh;
+            let acWh = plannedWh;
+            if (isNaN(gridWh) || !isFinite(gridWh)) {
+                console.warn(`Invalid grid calculation at index ${i}: Netzbezug=${value}, optimizer_added_load=${optimizerAddedWh}, using 0 for grid`);
+                gridWh = 0;
+                acWh = value; // Treat all as AC charge
+            } else if (gridWh < 0) {
+                // Below zero the split is meaningless: show the actual grid exchange
+                // and the planned AC charge side by side.
+                gridWh = value;
+            }
+            grid.push(gridWh);
+            acCharge.push(acWh);
+        });
+
+        // PV bars turn gold where dc_charge lets PV charge the battery - only when
+        // pv_battery_charge_control_enabled is set in the config.
+        const pvChargeFlags = data_response["dc_charge"] && states["pv_battery_charge_control_enabled"]
+            ? align(data_response["dc_charge"])
+            : null;
+
+        // Dynamic override (PV > Load), when the feature is on.
+        let dynOverride = null;
+        if (states["dyn_override_discharge_allowed_enabled"]) {
+            const width = 2 * Slots.slotsPerDay(timeFrameBase);
+            const flags = (states["dyn_override_discharge_allowed_array"] || [])
+                .map(value => (value ? 1 : 0))
+                .slice(0, width);
+            while (flags.length < width) {
+                flags.push(0);
+            }
+            dynOverride = align(flags);
+        }
+
+        // forecast_start_index counts from midnight; the price series from `slot`.
+        const forecastIndex = priceInfo && priceInfo.forecast_start_index !== null
+            && priceInfo.forecast_type !== "all_real"
+            ? Slots.offsetFrom(priceInfo.forecast_start_index, slot)
+            : null;
+
+        return {
+            timeFrameBase,
+            slot,
+            starts,
+            load,
+            appliance: appliance.slice(0, length),
+            managed,
+            pv: align(data_request["ems"]["pv_prognose_wh"]),
+            pvChargeFlags,
+            grid,
+            acCharge,
+            soc: result["akku_soc_pro_stunde"],
+            expense: result["Kosten_Euro_pro_Stunde"],
+            income: result["Einnahmen_Euro_pro_Stunde"],
+            dischargeAllowed: align(data_response["discharge_allowed"]),
+            dynOverride,
+            price: result["Electricity_price"],
+            forecastIndex,
+            forecastType: priceInfo ? priceInfo.forecast_type : null,
+        };
+    }
+
+    /**
+     * A `buildSlotSeries` result folded into clock hours, for the "1 h" view.
+     *
+     * Every series starts at the response's slot, so the first hour holds only the
+     * quarters left in it. Energies and money add up; price and SOC are averaged, as
+     * in the schedule; a flag is set for the hour if any quarter has it. Hourly
+     * series are returned as they are.
+     *
+     * @param {Object} series - from buildSlotSeries
+     * @returns {Object} the same shape, one entry per hour, with `hourly` set
+     */
+    static foldSeriesToHours(series) {
+        if (Slots.slotsPerHour(series.timeFrameBase) === 1) {
+            return series;
+        }
+        const fold = (values, reduce) =>
+            values ? Slots.foldToHours(values, series.slot, series.timeFrameBase, reduce) : values;
+        const perHour = Slots.slotsPerHour(series.timeFrameBase);
+        return {
+            ...series,
+            hourly: true,
+            starts: fold(series.starts, values => values[0]),
+            load: fold(series.load, Slots.SUM),
+            appliance: fold(series.appliance, Slots.SUM),
+            managed: fold(series.managed, Slots.SUM),
+            pv: fold(series.pv, Slots.SUM),
+            pvChargeFlags: fold(series.pvChargeFlags, Slots.ANY),
+            grid: fold(series.grid, Slots.SUM),
+            acCharge: fold(series.acCharge, Slots.SUM),
+            soc: fold(series.soc, Slots.MEAN),
+            expense: fold(series.expense, Slots.SUM),
+            income: fold(series.income, Slots.SUM),
+            dischargeAllowed: fold(series.dischargeAllowed, Slots.ANY),
+            dynOverride: fold(series.dynOverride, Slots.ANY),
+            price: fold(series.price, Slots.MEAN),
+            // The hour the forecast starts in counts as forecast, as in the schedule.
+            forecastIndex: series.forecastIndex === null ? null
+                : Slots.offsetFrom(series.slot + series.forecastIndex, series.slot, perHour),
+        };
+    }
+
+    /**
+     * Write a `buildSlotSeries` result into the chart's datasets, in display units.
+     *
+     * @param {Object} series - from buildSlotSeries
+     */
+    applySeries(series) {
+        const datasets = this.chartInstance.data.datasets;
+        const kWh = values => values.map(value => (value / 1000).toFixed(3));
+
+        this.chartInstance.data.labels = series.starts.map(Slots.hhmm);
+        // In the "1 h" view the tooltip names the whole hour, "05:00-05:59".
+        this.tooltipTitles = series.hourly
+            ? series.starts.map((start, i) => {
+                const next = series.starts[i + 1]
+                    || new Date(Math.floor(start.getTime() / 3600000 + 1) * 3600000);
+                return `${Slots.hhmm(start)}\u2013${Slots.hhmm(new Date(next.getTime() - 60000))}`;
+            })
+            : null;
+
+        datasets[0].data = kWh(series.load);
+        datasets[1].data = kWh(series.appliance);
+        // Empty rather than a zero line when there is nothing, so the legend entry
+        // does not imply a load.
+        datasets[13].data = kWh(series.managed);
+
+        datasets[2].data = kWh(series.pv);
+        if (series.pvChargeFlags) {
+            const flags = series.pvChargeFlags;
+            datasets[2].backgroundColor = series.pv.map((_, i) => (flags[i] ? '#df6c00' : '#FFA500'));
+            datasets[2].borderColor = series.pv.map((_, i) => (flags[i] ? '#ff7b00' : '#FF991C'));
+            // dataset[12] is a hidden carrier for the tooltip.
+            datasets[12].data = flags;
+        } else {
+            datasets[2].backgroundColor = '#FFA500';
+            datasets[2].borderColor = '#FF991C';
+            datasets[12].data = [];
+        }
+
+        datasets[3].data = kWh(series.grid);
+        datasets[4].data = kWh(series.acCharge);
+        datasets[5].data = series.soc;
+        datasets[6].data = series.expense;
+        datasets[7].data = series.income;
+        datasets[8].data = series.dischargeAllowed;
+        datasets[9].data = series.dynOverride || [];
+
+        // Electricity price in minor units per kWh, split at the forecast boundary.
+        const unit = `${localization.currency_minor_unit}/kWh`;
+        const price = series.price.map(value => value * 100000);
+        const split = series.forecastIndex;
+        datasets[10].label = `Electricity Price (${unit})`;
+        datasets[10].borderColor = 'rgba(255, 69, 0, 0.8)';
+        datasets[10].borderDash = [];
+        if (split !== null) {
+            datasets[10].data = price.map((value, i) => (i < split ? value : null));
+            Object.assign(datasets[11], {
+                data: price.map((value, i) => (i >= split ? value : null)),
+                label: `Electricity Price Forecast - ${series.forecastType.replace(/_/g, ' ')} (${unit})`,
+                borderColor: 'rgba(167, 167, 167, 0.7)',
+                borderWidth: 2,
+                type: 'line',
+                yAxisID: 'y1',
+                stepped: true,
+                pointRadius: 0,
+                pointHoverRadius: 4,
+                fill: false,
+                hidden: false,
+            });
+        } else {
+            datasets[10].data = price;
+            datasets[11].data = [];
+            datasets[11].hidden = true;
+        }
+        this.chartInstance.options.scales.y1.title.text = `Price (${unit})`;
+    }
+
+    /**
      * Update existing chart with new data
      */
     updateChart(data_request, data_response, data_controls, priceInfo = null) {
@@ -180,288 +385,12 @@ class ChartManager {
             console.warn('[ChartManager] No chart instance to update');
             return;
         }
-
-        // Server timestamp: kept for the user-local axis labels below.
-        const serverTime = new Date(data_response["timestamp"]);
-
-        const time_frame_base = data_controls["used_time_frame_base"];
-        // The slot this response was produced in - the rotation anchor for
-        // every midnight-anchored array drawn here.
-        const responseSlot = ChartManager.payloadSlot(
-            data_response, time_frame_base, serverTime
+        const series = ChartManager.buildSlotSeries(
+            data_request, data_response, data_controls, priceInfo
         );
-
-        // Check if EVopt-based optimizer is active (both remote "evopt" and local "local_evopt")
-        const evopt_in_charge = ["evopt", "local_evopt"].includes(data_controls["used_optimization_source"]);
-
-        // Create labels in user's local timezone - showing only hours with :00
-        this.chartInstance.data.labels = Array.from(
-            { length: data_response["result"]["Last_Wh_pro_Stunde"].length },
-            (_, i) => {
-                let labelTime;
-                if (time_frame_base === 900) {
-                    // Round down to previous quarter-hour
-                    const base = new Date(serverTime);
-                    base.setMinutes(Math.floor(base.getMinutes() / 15) * 15, 0, 0);
-                    labelTime = new Date(base.getTime() + i * 15 * 60 * 1000);
-                } else {
-                    // For hourly intervals, add i*1h to the full hour (HH:00) from serverTime
-                    let baseHour = new Date(serverTime);
-                    baseHour.setMinutes(0, 0, 0);
-                    labelTime = new Date(baseHour.getTime() + i * 60 * 60 * 1000);
-                }
-                if (evopt_in_charge && i === 0) {
-                    // Show current time as HH:MM for the first entry
-                    const hour = serverTime.getHours();
-                    const minute = serverTime.getMinutes();
-                    return `${hour.toString().padStart(2, '0')}:${minute.toString().padStart(2, '0')}`;
-                } else {
-                    const hour = labelTime.getHours();
-                    const minute = labelTime.getMinutes();
-                    return `${hour.toString().padStart(2, '0')}:${minute.toString().padStart(2, '0')}`;
-                }
-            }
+        this.applySeries(
+            ViewResolution.get("chart") === "hour" ? ChartManager.foldSeriesToHours(series) : series
         );
-
-        // Use gesamtlast from request as pure household load.
-        // EOS server includes AC charging energy in Last_Wh_pro_Stunde; using gesamtlast
-        // gives consistent display across both EOS and EVopt backends.
-        const axisLength = data_response["result"]["Last_Wh_pro_Stunde"].length;
-        const axisSlot = responseSlot;
-        const gesamtlastSliced = ChartManager.alignToAxis(
-            data_request["ems"]["gesamtlast"], axisSlot, axisLength, time_frame_base
-        );
-        // The managed loads that are part of gesamtlast rather than something the
-        // solver placed - a pushed or pulled profile, and any contingent load no
-        // backend could time. They come out of the Load bar below and go into the band,
-        // which leaves the stack total untouched and finally makes the appliance
-        // visible: before this it was inside the Load bar with nothing to say so, which
-        // is what issue #362 reported.
-        const forecastWh = ChartManager.managedLoadTotals(
-            data_response["managed_load_forecast"], axisSlot, axisLength, time_frame_base
-        );
-        // Calculate consumption (excluding home appliances and managed loads)
-        this.chartInstance.data.datasets[0].data = gesamtlastSliced.map((value, index) => {
-            const actHomeApplianceValue = data_response["result"]["Home_appliance_wh_per_hour"][index] || 0;
-            const managedValue = forecastWh[index] || 0;
-            return (Math.max(0, value - actHomeApplianceValue - managedValue) / 1000).toFixed(3);
-        });
-
-        // Home appliances
-        this.chartInstance.data.datasets[1].data = data_response["result"]["Home_appliance_wh_per_hour"].map(value => (value / 1000).toFixed(3));
-
-        // The band: what the solver placed plus what the forecast carries. Only the
-        // built-in solver reports placements, and only loads it was given; without both
-        // halves a forecast-only appliance has no band at all. Still empty rather than a
-        // zero line when there is nothing, so the legend entry does not imply a load.
-        this.chartInstance.data.datasets[13].data = ChartManager.managedLoadSeries(
-            ChartManager.mergeSchedules(
-                data_response["managed_loads"], data_response["managed_load_forecast"]
-            ),
-            axisSlot, axisLength, time_frame_base
-        );
-
-        // PV forecast
-        let pvData;
-        if (time_frame_base === 900) {
-            // 15-minute intervals, 192 slots
-            pvData = data_request["ems"]["pv_prognose_wh"]
-                .slice(responseSlot)
-                .concat(data_request["ems"]["pv_prognose_wh"].slice(0, responseSlot))
-                .slice(0, 192)
-                .map(value => (value / 1000).toFixed(3));
-        } else {
-            // Hourly intervals, 48 slots
-            pvData = data_request["ems"]["pv_prognose_wh"]
-                .slice(responseSlot)
-                .concat(data_request["ems"]["pv_prognose_wh"].slice(24, 48))
-                .map(value => (value / 1000).toFixed(3));
-        }
-        // Color PV forecast bars: gold when dc_charge=1 (PV charges battery), standard orange otherwise
-        // Only active when pv_battery_charge_control_enabled is set in config
-        const pvChargeCtrlEnabled = data_controls["current_states"] &&
-            data_controls["current_states"]["pv_battery_charge_control_enabled"];
-        if (data_response["dc_charge"] && pvChargeCtrlEnabled) {
-            let dcChargeSlots;
-            if (time_frame_base === 900) {
-                dcChargeSlots = data_response["dc_charge"].slice(responseSlot).concat(data_response["dc_charge"].slice(96, 192));
-            } else {
-                dcChargeSlots = data_response["dc_charge"].slice(responseSlot).concat(data_response["dc_charge"].slice(24, 48));
-            }
-            this.chartInstance.data.datasets[2].backgroundColor = pvData.map((_, i) =>
-                dcChargeSlots[i] ? '#df6c00' : '#FFA500'
-            );
-            this.chartInstance.data.datasets[2].borderColor = pvData.map((_, i) =>
-                dcChargeSlots[i] ? '#ff7b00' : '#FF991C'
-            );
-            // Store slots for dataset[12] tooltip carrier
-            this.chartInstance.data.datasets[12].data = dcChargeSlots;
-        } else {
-            // Reset to uniform orange when no dc_charge data
-            this.chartInstance.data.datasets[2].backgroundColor = '#FFA500';
-            this.chartInstance.data.datasets[2].borderColor = '#FF991C';
-            this.chartInstance.data.datasets[12].data = [];
-        }
-        this.chartInstance.data.datasets[2].data = pvData;
-
-        // Prepare arrays for grid and AC charge with redistribution logic
-        const gridData = [];
-        const acChargeData = [];
-
-        data_response["result"]["Netzbezug_Wh_pro_Stunde"].forEach((value, index) => {
-            var originalAcChargeValue = data_response["ac_charge"].slice(responseSlot).concat(data_response["ac_charge"].slice(24, 48))[index] * max_charge_power_w;
-
-            // EVopt: subtract planned AC charge from grid.
-            // EOS: Last_Wh_pro_Stunde already contains optimizer-added load, which can differ
-            // from planned AC charge, so subtract the embedded optimizer load component instead.
-            const responseLoadWh = data_response["result"]["Last_Wh_pro_Stunde"][index] || 0;
-            const householdLoadWh = gesamtlastSliced[index] || 0;
-            const optimizerAddedLoadWh = evopt_in_charge
-                ? originalAcChargeValue
-                : Math.max(0, responseLoadWh - householdLoadWh);
-
-            let gridValue = (value - optimizerAddedLoadWh) / 1000;
-            let adjustedAcChargeValue = originalAcChargeValue / 1000;
-
-            // Validation for invalid numbers
-            if (isNaN(gridValue) || !isFinite(gridValue)) {
-                console.warn(`Invalid grid calculation at index ${index}: Netzbezug=${value}, optimizer_added_load=${optimizerAddedLoadWh}, using 0 for grid`);
-                gridValue = 0;
-                adjustedAcChargeValue = (value / 1000); // Treat all as AC charge
-            }
-            // If calculated grid value would be negative, show actual grid data and planned AC charge
-            else if (gridValue < 0) {
-                console.info(`Negative calculated grid at index ${index}: ${gridValue.toFixed(3)}kW, showing actual Netzbezug=${(value / 1000).toFixed(3)}kW and planned AC charge=${(originalAcChargeValue / 1000).toFixed(3)}kW`);
-                // Show actual grid consumption/feed-in from Netzbezug_Wh_pro_Stunde
-                gridValue = value / 1000;
-                // Show planned AC charge
-                adjustedAcChargeValue = originalAcChargeValue / 1000;
-            }
-
-            gridData.push(gridValue.toFixed(3));
-            acChargeData.push(adjustedAcChargeValue.toFixed(3));
-        });
-
-        // Set the calculated data
-        this.chartInstance.data.datasets[3].data = gridData; // Grid consumption
-        this.chartInstance.data.datasets[4].data = acChargeData; // AC charging (adjusted)
-
-        // Rest of the datasets remain unchanged
-        this.chartInstance.data.datasets[5].data = data_response["result"]["akku_soc_pro_stunde"];
-        this.chartInstance.data.datasets[6].data = data_response["result"]["Kosten_Euro_pro_Stunde"];
-        this.chartInstance.data.datasets[7].data = data_response["result"]["Einnahmen_Euro_pro_Stunde"];
-        
-        if (time_frame_base === 900) {
-            this.chartInstance.data.datasets[8].data = data_response["discharge_allowed"].slice(responseSlot).concat(data_response["discharge_allowed"].slice(96, 192));
-        } else {
-            this.chartInstance.data.datasets[8].data = data_response["discharge_allowed"].slice(responseSlot).concat(data_response["discharge_allowed"].slice(24, 48));
-        }
-
-        // dataset[12] is populated alongside PV bar recolouring above — nothing more needed here
-
-        // Dynamic Override (PV > Load) dataset - show when feature is active
-        let dynOverrideData = null;
-        if (data_controls["current_states"]["dyn_override_discharge_allowed_enabled"]) {
-            // Get the override array from API response
-            const overrideArray = data_controls["current_states"]["dyn_override_discharge_allowed_array"] || [];
-            const arrayLength = time_frame_base === 900 ? (48 * 4) : 48;
-            
-            if (overrideArray && overrideArray.length > 0) {
-                // Convert boolean array to numeric (1 for true, 0 for false)
-                dynOverrideData = overrideArray.map(val => val ? 1 : 0);
-                // Ensure the array has the correct length
-                while (dynOverrideData.length < arrayLength) {
-                    dynOverrideData.push(0);
-                }
-                dynOverrideData = dynOverrideData.slice(0, arrayLength);
-            } else {
-                // If no override array available, initialize with zeros
-                dynOverrideData = new Array(arrayLength).fill(0);
-            }
-        } else {
-            // If feature is disabled, show empty array
-            dynOverrideData = [];
-        }
-
-        if (time_frame_base === 900) {
-            if (dynOverrideData.length > 0) {
-                this.chartInstance.data.datasets[9].data = dynOverrideData.slice(responseSlot).concat(dynOverrideData.slice(96, 192));
-            }
-        } else {
-            if (dynOverrideData.length > 0) {
-                this.chartInstance.data.datasets[9].data = dynOverrideData.slice(responseSlot).concat(dynOverrideData.slice(24, 48));
-            }
-        }
-
-        // Electricity Price - with segment styling for forecast data
-        const priceRawData = data_response["result"]["Electricity_price"];
-        const priceData = priceRawData.map(value => value * 100000);
-        
-        // Apply segment styling if forecast data is available
-        if (priceInfo && priceInfo.forecast_start_index !== null && priceInfo.forecast_type !== "all_real") {
-            // forecast_start_index is absolute from midnight; priceData starts
-            // at the response's slot, so subtract that offset.
-            const arrayOffset = responseSlot;
-            
-            const forecastIdx = Math.max(0, priceInfo.forecast_start_index - arrayOffset);
-            
-            // Split price data into real and forecast portions
-            const realPriceData = priceData.slice(0, forecastIdx);
-            const forecastPriceData = priceData.slice(forecastIdx);
-            
-            // Fill real portion with data, forecast portion with nulls (hidden)
-            const dataset10Data = [];
-            for (let i = 0; i < priceData.length; i++) {
-                dataset10Data.push(i < forecastIdx ? priceData[i] : null);
-            }
-            
-            // Fill new dataset 11 with forecast data, real portion with nulls (hidden)
-            const dataset11Data = [];
-            for (let i = 0; i < priceData.length; i++) {
-                dataset11Data.push(i >= forecastIdx ? priceData[i] : null);
-            }
-            
-            // Set dataset 10 (real prices) - solid orange
-            this.chartInstance.data.datasets[10].data = dataset10Data;
-            this.chartInstance.data.datasets[10].label = `Electricity Price (${localization.currency_minor_unit}/kWh)`;
-            this.chartInstance.data.datasets[10].borderColor = 'rgba(255, 69, 0, 0.8)';
-            this.chartInstance.data.datasets[10].borderDash = [];
-            
-            // Set dataset 11 (forecast prices) - gray
-            if (!this.chartInstance.data.datasets[11]) {
-                console.warn('[ChartManager] Dataset 11 does not exist for forecast visualization');
-            } else {
-                this.chartInstance.data.datasets[11].data = dataset11Data;
-                this.chartInstance.data.datasets[11].label = `Electricity Price Forecast - ${priceInfo.forecast_type.replace(/_/g, ' ')} (${localization.currency_minor_unit}/kWh)`;
-                this.chartInstance.data.datasets[11].borderColor = 'rgba(167, 167, 167, 0.7)';
-                // this.chartInstance.data.datasets[11].borderDash = [5, 5];  // Dotted pattern
-                this.chartInstance.data.datasets[11].borderWidth = 2;  // Thicker to see dashing
-                this.chartInstance.data.datasets[11].type = 'line';
-                this.chartInstance.data.datasets[11].yAxisID = 'y1';
-                this.chartInstance.data.datasets[11].stepped = true;
-                this.chartInstance.data.datasets[11].pointRadius = 0;
-                this.chartInstance.data.datasets[11].pointHoverRadius = 4;
-                this.chartInstance.data.datasets[11].fill = false;
-                this.chartInstance.data.datasets[11].hidden = false;
-            }
-            
-            this.chartInstance.options.scales.y1.title.text = `Price (${localization.currency_minor_unit}/kWh)`;
-        } else {
-            // No forecasting - all real prices
-            this.chartInstance.data.datasets[10].data = priceData;
-            this.chartInstance.data.datasets[10].label = `Electricity Price (${localization.currency_minor_unit}/kWh)`;
-            this.chartInstance.data.datasets[10].borderColor = 'rgba(255, 69, 0, 0.8)';
-            this.chartInstance.data.datasets[10].borderDash = [];
-            
-            // Hide dataset 11 if it exists
-            if (this.chartInstance.data.datasets[11]) {
-                this.chartInstance.data.datasets[11].data = [];
-                this.chartInstance.data.datasets[11].hidden = true;
-            }
-            
-            this.chartInstance.options.scales.y1.title.text = `Price (${localization.currency_minor_unit}/kWh)`;
-        }
-
         this.chartInstance.update('none'); // Update without animation
     }
 
@@ -524,6 +453,9 @@ class ChartManager {
                         padding: 12,
                         displayColors: true,
                         callbacks: {
+                            title: items => (items.length && this.tooltipTitles
+                                ? this.tooltipTitles[items[0].dataIndex]
+                                : (items.length ? items[0].label : '')),
                             label: function (context) {
                                 // Default label
                                 let label = context.dataset.label || '';
@@ -537,12 +469,12 @@ class ChartManager {
                                 else if (label === 'Managed Loads')
                                     return `${label}: ${value} kWh`;
                                 else if (label === 'PV forecast') {
-                                    // Amber bar = PV charging battery (dc_charge=1)
+                                    // Dark amber bar = PV may charge the battery (dc_charge=1)
                                     const isBatteryCharge = context.dataset.backgroundColor instanceof Array
                                         ? context.dataset.backgroundColor[context.dataIndex] !== '#FFA500'
                                         : false;
                                     return isBatteryCharge
-                                        ? `${label}: ${value} kWh \u26a1 charges battery`
+                                        ? `${label}: ${value} kWh \u26a1 may charge battery`
                                         : `${label}: ${value} kWh`;
                                 }
                                 else if (label === 'Grid')

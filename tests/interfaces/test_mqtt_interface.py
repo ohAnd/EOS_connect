@@ -10,6 +10,7 @@ way the main thread does when the timing is unlucky.
 """
 
 import threading
+from unittest.mock import patch
 
 from src.interfaces.mqtt_interface import MqttInterface
 
@@ -162,3 +163,15 @@ def test_registering_while_publishing_changes_does_not_break_the_publish():
     late.join(timeout=5)
     assert not late.is_alive()
     assert set(LATE_TOPICS) <= set(interface.topics_publish)
+
+
+def test_battery_overview_values_are_offered_as_sensors():
+    """Stored energy price and PV share reach HA like the other battery sensors."""
+    with patch("src.interfaces.mqtt_interface.mqtt.Client"):
+        interface = MqttInterface({"enabled": True, "broker": "localhost"})
+
+    price = interface.topics_publish["battery/stored_energy_price"]
+    share = interface.topics_publish["battery/pv_share"]
+    assert (price["type"], price["unit"], price["retain"]) == ("sensor", "ct/kWh", True)
+    assert (share["type"], share["unit"], share["retain"]) == ("sensor", "%", True)
+    assert "command_topic" not in price and "command_topic" not in share

@@ -34,6 +34,28 @@ from .optimization_backends.optimization_backend_local_evopt import (
 logger = logging.getLogger("__main__")
 
 
+def _shift_left(series, slots):
+    """*series* moved back by *slots*, padded with zeros so its length is kept."""
+    if not isinstance(series, list) or slots <= 0:
+        return series
+    return series[slots:] + [0] * min(slots, len(series))
+
+
+def _align_result(result, offset):
+    """
+    Start every ``result`` series at the current slot, in place.
+
+    *offset* is how far the current slot lies past the series' first slot: the
+    slots that ended while the run was out are dropped, and a run that finished
+    just before the slot it was planned from is padded at the front.
+    """
+    if not offset or not isinstance(result, dict):
+        return
+    for key, series in result.items():
+        if isinstance(series, list):
+            result[key] = series[offset:] if offset > 0 else [0.0] * (-offset) + series
+
+
 class OptimizationInterface:
     """
     Main abstraction for optimization backends.
@@ -77,9 +99,12 @@ class OptimizationInterface:
             _max_imp = config.get("local_evopt_max_grid_import_w") or 0
             _max_exp = config.get("local_evopt_max_grid_export_w") or 0
 
-            # Smart defaults: if grid limits are 0 (not configured), use inverter limits
-            if not _max_imp or _max_imp <= 0:
-                _max_imp = self.inverter_max_grid_charge_rate_w
+            # Import: 0 means no limit. The grid charge rate used to stand in here,
+            # but as an import limit it capped the whole house - load peaks and
+            # managed loads included - at the inverter's charge rate. The solver
+            # now bounds grid charging with that rate directly (max_grid_charge_w).
+            _max_imp = _max_imp if _max_imp > 0 else None
+            # Export: 0 still falls back to the inverter limit.
             if not _max_exp or _max_exp <= 0:
                 _max_exp = self.inverter_max_pv_charge_rate_w
             # Extract strategies to comply with line length limits
@@ -105,6 +130,9 @@ class OptimizationInterface:
                 terminal_soc_value=_terminal_soc_value,
                 max_grid_import_w=_max_imp,
                 max_grid_export_w=_max_exp,
+                # The raw setting, not the attribute: its "or 5000" would turn an
+                # explicit 0 into a limit.
+                max_grid_charge_w=inverter_max_grid_charge_rate_w,
                 plan_stability_weight=config.get(
                     "local_evopt_plan_stability_weight", 0.25
                 ),
@@ -152,6 +180,9 @@ class OptimizationInterface:
         self.home_appliance_released = False
         self.home_appliance_start_hour = None
         self.last_eos_request = None  # Store last request for dynamic override logic
+        # The local midnight the last applied response is counted from; None until
+        # the first one. See rebase_response.
+        self.plan_anchor = None
         self.last_control_data = [
             {
                 "ac_charge_demand": 0,
@@ -225,8 +256,9 @@ class OptimizationInterface:
         if hasattr(self.backend, "scheduler_interval"):
             self.backend.scheduler_interval = seconds
 
+    # pylint: disable-next=too-many-arguments
     def optimize(self, eos_request, timeout=None, managed_loads=None,
-                 managed_load_budget_w=0.0, charge_power_limit=None):
+                 managed_load_budget_w=0.0, charge_power_limit=None, *, run_now=None):
         """
         Main entry point for optimization.
         Accepts EOS-format request, returns EOS-format response.
@@ -241,6 +273,10 @@ class OptimizationInterface:
         *charge_power_limit* is the charging curve (``soc_percent -> W``) and reaches
         only a backend that plans with it; the others get the fixed limit inside the
         request.
+
+        *run_now* is the instant the request was built for. The backend counts every
+        slot of the run from it, and reports the grid it used as ``plan_anchor`` and
+        ``plan_slot`` - see ``rebase_response``.
         """
         if timeout is None:
             timeout = self.timeout
@@ -251,10 +287,155 @@ class OptimizationInterface:
             extra["managed_load_budget_w"] = managed_load_budget_w
         if charge_power_limit is not None and self.plans_charging_curve:
             extra["charge_power_limit"] = charge_power_limit
+        if run_now is not None:
+            extra["now"] = run_now
         eos_response, avg_runtime = self.backend.optimize(eos_request, timeout, **extra)
         return eos_response, avg_runtime
 
+    def rebase_response(self, response, now=None):
+        """
+        Put a response on the grid of the moment it is applied, in place.
+
+        A run is asked for at one instant and answered at another, and the
+        scheduler times it to finish on a slot boundary - so the two regularly lie
+        in different slots, and once a night on different days. The backend lays
+        its arrays on the grid of the request and says which one:
+        ``plan_anchor`` (that local midnight) and ``plan_slot`` (where
+        ``result[0]`` sits on it). Everything downstream - the control data, the
+        chart, MQTT, the schedule - reads a response as "midnight-anchored arrays
+        counted from today's midnight, ``result`` starting at the current slot",
+        and ``anchor``/``current_slot`` say which midnight and slot that is.
+
+        This is the one place that makes that true:
+
+        - after midnight, every midnight-anchored array moves back by the length
+          of the day that ended (yesterday's slot 24 is today's slot 0), and so do
+          ``washingstart``, the managed-load schedules and the request's ``ems``
+          series the response is drawn against;
+        - ``result`` loses the slots that ended while the run was out, or - for a
+          run that finishes just before the slot it was planned from - is padded
+          at the front until it reaches the current slot.
+
+        A response without ``plan_anchor`` (an error, an older backend) is left
+        as it is and only stamped with ``anchor``/``current_slot``.
+        """
+        now = now or datetime.now(self.time_zone)
+        anchor = local_midnight(self.time_zone, now)
+        current_slot = int((now - anchor).total_seconds()) // self.time_frame_base
+        if not isinstance(response, dict):
+            return response
+        response["anchor"] = anchor.isoformat()
+        response["current_slot"] = current_slot
+        if "error" in response:
+            return response
+        self.plan_anchor = anchor
+
+        plan_anchor = response.get("plan_anchor")
+        plan_slot = response.get("plan_slot")
+        if plan_anchor is None or not isinstance(plan_slot, int):
+            return response
+        try:
+            shift = int(
+                (anchor - datetime.fromisoformat(plan_anchor)).total_seconds()
+            ) // self.time_frame_base
+        except (TypeError, ValueError):
+            logger.warning("[OPTIMIZATION] Unreadable plan_anchor %r - response not rebased",
+                           plan_anchor)
+            return response
+
+        if shift:
+            self._move_back_a_day(response, shift)
+        _align_result(response.get("result"), current_slot - (plan_slot - shift))
+        return response
+
+    def _move_back_a_day(self, response, shift):
+        """
+        Move every midnight-anchored series back by *shift* slots, in place.
+
+        *shift* is the length of the day that ended, in slots: yesterday's slot
+        24 (or 25 after an autumn transition) is today's slot 0.
+        """
+        for container, keys in (
+            (response, ("ac_charge", "dc_charge", "discharge_allowed")),
+            (response.get("eauto_obj"), ("charge_array", "discharge_array")),
+            (response.get("managed_loads"), None),
+            ((self.last_eos_request or {}).get("ems"), None),
+        ):
+            if not isinstance(container, dict):
+                continue
+            for key in keys or list(container):
+                if isinstance(container.get(key), list):
+                    container[key] = _shift_left(container[key], shift)
+        start = response.get("washingstart")
+        if isinstance(start, int) and not isinstance(start, bool):
+            # A start in the day that ended is no start any more.
+            response["washingstart"] = start - shift if start >= shift else None
+        logger.info(
+            "[OPTIMIZATION] Response planned before midnight - moved back by %d slots",
+            shift,
+        )
+
+    def get_plan_anchor(self):
+        """The local midnight the last applied response counts from, or None."""
+        return self.plan_anchor
+
     def examine_response_to_control_data(self, optimized_response_in):
+        """
+        Examines the optimized response data for control parameters.
+
+        Returns the tuple of _extract_control_data. A run timed to end on a slot
+        boundary is planned from the slot after it (EOSBackend._plan_start).
+        Should it end a few seconds early, its plan has nothing for the slot
+        still running - EOS zeroes everything before start_hour - so that slot
+        keeps what the previous run decided.
+
+        The kept values are also written back into the response's arrays, which
+        the chart, the MQTT plan series and optimize_response.json are built
+        from: otherwise they show "nothing to do" for a slot that is still
+        being charged.
+        """
+        previous = dict(self.last_control_data[0])
+        result = self._extract_control_data(optimized_response_in)
+        current = self.last_control_data[0]
+        plan_start = optimized_response_in.get("plan_start")
+        if (
+            plan_start is None
+            or current["valid_until"] != datetime.fromisoformat(plan_start)
+            or current["valid_from"] != previous["valid_from"]
+        ):
+            return result
+        previous.pop("dyn_override_allowed_array", None)
+        current.update(previous)
+        slot = previous["slot"]
+        for key, value in (
+            ("ac_charge", previous["ac_charge_demand"]),
+            ("dc_charge", previous["dc_charge_demand"]),
+            ("discharge_allowed", int(bool(previous["discharge_allowed"]))),
+        ):
+            series = optimized_response_in.get(key)
+            if isinstance(series, list) and 0 <= slot < len(series):
+                series[slot] = value
+        upcoming = self.last_control_data[1]
+        logger.info(
+            "[CHARGE_DEMAND] Run ended before the slot it was planned from (%s):"
+            " %s keeps ac=%.3f dc=%.3f discharge=%s from the previous run;"
+            " %s from this plan ac=%.3f",
+            plan_start,
+            previous["valid_from"].strftime("%H:%M"),
+            previous["ac_charge_demand"],
+            previous["dc_charge_demand"],
+            bool(previous["discharge_allowed"]),
+            upcoming["valid_from"].strftime("%H:%M"),
+            upcoming["ac_charge_demand"],
+        )
+        return (
+            previous["ac_charge_demand"],
+            previous["dc_charge_demand"],
+            bool(previous["discharge_allowed"]),
+            *result[3:],
+        )
+
+    def _extract_control_data(self, optimized_response_in):
         """
         Examines the optimized response data for control parameters.
 

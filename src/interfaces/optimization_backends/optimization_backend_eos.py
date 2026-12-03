@@ -16,18 +16,33 @@ import pytz
 
 try:  # running from src/ as a script - src/ is on sys.path
     from interfaces.optimization_backends.optimization_backend_eos_genetic import (
+        AC_CHARGE_LIMIT_KEY,
         EOSGeneticPath,
+        supports_ac_charge_limit,
         supports_device_profiles,
         supports_genetic_optimize,
     )
 except ImportError:  # imported as src.interfaces... (tests)
     from .optimization_backend_eos_genetic import (
+        AC_CHARGE_LIMIT_KEY,
         EOSGeneticPath,
+        supports_ac_charge_limit,
         supports_device_profiles,
         supports_genetic_optimize,
     )
 
+try:  # running from src/ as a script - src/ is on sys.path
+    from timeseries_grid import local_midnight
+except ImportError:  # imported as src.interfaces... (tests)
+    from ...timeseries_grid import local_midnight
+
 logger = logging.getLogger("__main__")
+
+#: How close to the next hour a run may be expected to end and still be planned
+#: from that hour. The scheduler times its quarter-aligned run to end exactly on
+#: the boundary and runtimes scatter by a few seconds around their average, so
+#: "expected to end at 03:59:58" has to count as "ends at 04:00".
+PLAN_AHEAD_MARGIN_SECONDS = 30
 
 # Charge rates EOS_connect pushes into an EOS server that has none of its own,
 # as a factor of the maximum charging power.
@@ -60,6 +75,8 @@ class EOSBackend:
         self.last_optimization_runtime_number = 0
         self.eos_version = "0.0.2"  # default
         self._genetic_path = None
+        # Whether the server reads inverter.max_ac_charge_power_w; asked once below.
+        self._ac_charge_limit_supported = False
         try:
             self.eos_version = self._retrieve_eos_version()
             # if self.eos_version in ["0.1.0+dev", "0.2.0+dev"]:
@@ -124,6 +141,9 @@ class EOSBackend:
                     )
 
                 self.__ensure_ev_charge_rates()
+                self._ac_charge_limit_supported = supports_ac_charge_limit(
+                    self.base_url
+                )
                 # EOS marks the endpoint this backend grew up on deprecated, so
                 # wherever the current one is available it is the one used - for
                 # hourly runs too, not only for the quarter-hourly slots that
@@ -252,7 +272,7 @@ class EOSBackend:
                 + "rates for electric vehicles"
             )
 
-    def _get_expected_hourly_slots(self):
+    def _get_expected_hourly_slots(self, now=None):
         """
         Returns the expected number of hourly slots for the 2-day window
         (today midnight to day-after-tomorrow midnight) that the EOS server
@@ -264,7 +284,7 @@ class EOSBackend:
         tz = self.time_zone
         if isinstance(tz, str):
             tz = pytz.timezone(tz)
-        today = datetime.now(tz).date()
+        today = (now.astimezone(tz) if now is not None else datetime.now(tz)).date()
         today_midnight = tz.localize(
             datetime(today.year, today.month, today.day, 0, 0, 0)
         )
@@ -344,13 +364,62 @@ class EOSBackend:
                 eos_request["temperature_forecast"]
             )
 
-    def optimize(self, eos_request, timeout=180):
+    def _plan_start(self, now):
+        """
+        The hour the plan of a run started at *now* should begin with.
+
+        EOS plans from ``start_hour`` as if the whole hour were still ahead, and
+        the plan is put to use when the run ends. A run started at 03:59 with a
+        58 s runtime ends at 04:00, yet planned from 03:00 it books whatever
+        charge is left into the hour that just ended: its plan for 04:00 says
+        "nothing to do", charging stops on the boundary and only resumes with
+        the next run. So the plan starts with the hour the run is expected to
+        end in.
+
+        Never across midnight: ``start_hour`` is 0-23 and indexes arrays
+        anchored on today's midnight, so the hour after 23:00 cannot be
+        expressed.
+
+        Args:
+            now (datetime): The time the run starts, timezone-aware.
+
+        Returns:
+            datetime: The full hour the plan starts with.
+        """
+        current_hour = now.replace(minute=0, second=0, microsecond=0)
+        next_hour = (current_hour + timedelta(hours=1)).astimezone(self.time_zone)
+        avg_runtime = sum(self.last_optimization_runtimes) / 5
+        expected_end = now + timedelta(seconds=avg_runtime + PLAN_AHEAD_MARGIN_SECONDS)
+        if expected_end >= next_hour and next_hour.date() == now.date():
+            return next_hour
+        return current_hour
+
+    def _plan_grid(self, now, plan_start):
+        """
+        The grid the response's arrays are laid on - see
+        OptimizationInterface.rebase_response. EOS answers with the control arrays
+        anchored on the request's midnight and the result series starting at
+        start_hour.
+        """
+        plan_anchor = local_midnight(self.time_zone, now)
+        return {
+            "plan_anchor": plan_anchor.isoformat(),
+            "plan_slot": int((plan_start - plan_anchor).total_seconds())
+            // self.time_frame_base,
+        }
+
+    def optimize(self, eos_request, timeout=180, *, now=None):
         """
         Send the optimize request to the EOS server.
         Returns (response_json, avg_runtime)
+
+        *now* is the instant the run was asked for; the plan's hour and the grid
+        reported with the response are taken from it.
         """
+        now = now or datetime.now(self.time_zone)
+        eos_request = self._drop_unsupported_inverter_keys(eos_request)
         if self._genetic_path is not None:
-            return self._genetic_path.optimize(eos_request, timeout)
+            return self._genetic_path.optimize(eos_request, timeout, now=now)
         # Adjust all arrays for DST before sending to EOS server.
         # Sources always produce 48 (hourly) or 192 (15-min) slots.
         # For old EOS (< 0.1.0), the server computed a DST-aware expected
@@ -358,8 +427,7 @@ class EOSBackend:
         # mismatched arrays.  _adjust_arrays_for_dst handles this trimming.
         # For EOS >= 0.1.0, horizon_hours is fixed at 48 and the server
         # handles DST internally, so _adjust_arrays_for_dst is a no-op.
-        expected_hourly = self._get_expected_hourly_slots()
-        self._adjust_arrays_for_dst(eos_request, expected_hourly)
+        self._adjust_arrays_for_dst(eos_request, self._get_expected_hourly_slots(now))
 
         headers = {"accept": "application/json", "Content-Type": "application/json"}
         # start_hour is the EOS server's wire contract and means the wall-clock
@@ -378,11 +446,9 @@ class EOSBackend:
         # wrong would shift the whole plan on every day of the year rather than
         # two. Left as the server's documented contract. Revisit only with a
         # real EOS instance to test against.
+        plan_start = self._plan_start(now)
         request_url = (
-            self.base_url
-            + "/optimize"
-            + "?start_hour="
-            + str(datetime.now(self.time_zone).hour)
+            self.base_url + "/optimize" + "?start_hour=" + str(plan_start.hour)
         )
         logger.info(
             "[OPT-EOS] OPTIMIZE request optimization with: %s - and with timeout: %s",
@@ -416,7 +482,13 @@ class EOSBackend:
                 self.last_optimization_runtime_number + 1
             ) % 5
             avg_runtime = sum(self.last_optimization_runtimes) / 5
-            return response.json(), avg_runtime
+            # The hour the plan starts with, so the caller can tell a run that
+            # ended a few seconds before the hour it was planned from.
+            return {
+                **response.json(),
+                "plan_start": plan_start.isoformat(),
+                **self._plan_grid(now, plan_start),
+            }, avg_runtime
         except requests.exceptions.Timeout:
             logger.error(
                 "[OPT-EOS] OPTIMIZE Request timed out after %s seconds | "
@@ -456,6 +528,27 @@ class EOSBackend:
                 "error": f"Request to the EOS server at {self.base_url} failed "
                 "- see the log for details, will try again with next cycle"
             }, None
+
+    def _drop_unsupported_inverter_keys(self, eos_request):
+        """
+        Leave the inverter's AC charge limit out where the server does not read it.
+
+        EOS Connect always puts ``inverter.max_grid_charge_rate`` into the request,
+        so a server that knows the limit plans grid charging at what the inverter
+        really delivers. A server that does not would reject the request (0.2.0
+        answers HTTP 422), so the key goes before it is sent. The caller's request
+        is not modified.
+        """
+        inverter = eos_request.get("inverter")
+        if (
+            self._ac_charge_limit_supported
+            or not isinstance(inverter, dict)
+            or AC_CHARGE_LIMIT_KEY not in inverter
+        ):
+            return eos_request
+        stripped = dict(inverter)
+        del stripped[AC_CHARGE_LIMIT_KEY]
+        return {**eos_request, "inverter": stripped}
 
     def __get_config_path(self, path):
         """

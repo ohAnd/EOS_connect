@@ -19,7 +19,7 @@ import tests.web.wizard_driver as wz  # noqa: F401  (keeps the shared skip behav
 def _align(page, series, slot, length, base):
     return page.evaluate(
         """([series, slot, length, base]) =>
-            ChartManager.alignToAxis(series, slot, length, base)""",
+            Slots.alignToAxis(series, slot, length, base)""",
         [series, slot, length, base],
     )
 
@@ -306,3 +306,64 @@ def test_an_absent_forecast_key_still_leaves_the_band_empty(page):
     result = _run_update(page, *_fixtures())
     assert "error" not in result, result.get("error")
     assert result["managed"] == []
+
+
+# --- the series behind the chart --------------------------------------------------------
+
+def _series(page, request, response, controls, price_info=None):
+    return page.evaluate(
+        """([request, response, controls, priceInfo]) => {
+            const s = ChartManager.buildSlotSeries(request, response, controls, priceInfo);
+            return {...s, starts: s.starts.map(d => d.toISOString())};
+        }""",
+        [request, response, controls, price_info],
+    )
+
+
+def test_every_series_is_as_long_as_the_axis(page):
+    """
+    The midnight arrays used to come out longer than the axis - PV at 192 against an
+    axis of 168 - and only the chart's clipping hid it. A fold to hours cannot work
+    with that, so every series has to stop where the axis does.
+    """
+    request, response, controls = _fixtures(managed={"pool": [100.0] * 192})
+    for name in ("Last_Wh_pro_Stunde", "Home_appliance_wh_per_hour", "Netzbezug_Wh_pro_Stunde",
+                 "akku_soc_pro_stunde", "Kosten_Euro_pro_Stunde",
+                 "Einnahmen_Euro_pro_Stunde", "Electricity_price"):
+        response["result"][name] = response["result"][name][24:]
+    controls["current_states"] = {
+        "pv_battery_charge_control_enabled": True,
+        "dyn_override_discharge_allowed_enabled": True,
+        "dyn_override_discharge_allowed_array": [True] * 10,
+    }
+    series = _series(page, request, response, controls)
+    assert len(series["starts"]) == 168
+    for name in ("load", "appliance", "managed", "pv", "pvChargeFlags", "grid", "acCharge",
+                 "dischargeAllowed", "dynOverride"):
+        assert len(series[name]) == 168, name
+
+
+def test_the_axis_starts_at_the_response_slot(page):
+    request, response, controls = _fixtures()
+    response["anchor"] = "2026-09-13T00:00:00+00:00"
+    series = _series(page, request, response, controls)
+    assert series["slot"] == 24
+    assert series["starts"][:2] == ["2026-09-13T06:00:00.000Z", "2026-09-13T06:15:00.000Z"]
+
+
+def test_under_evopt_the_planned_charge_comes_out_of_the_grid_bar(page):
+    request, response, controls = _fixtures()
+    request["pv_akku"] = {"max_charge_power_w": 1000}
+    response["ac_charge"][24] = 0.25    # the first slot on the axis: 250 Wh
+    series = _series(page, request, response, controls)
+    assert series["acCharge"][0] == 250.0
+    assert series["grid"][0] == 150.0   # 400 Wh from the grid, 250 of them into the battery
+
+
+def test_the_price_forecast_starts_where_price_info_says(page):
+    series = _series(
+        page, *_fixtures(), {"forecast_start_index": 100, "forecast_type": "akkudoktor"}
+    )
+    assert series["forecastIndex"] == 76
+    real = _series(page, *_fixtures(), {"forecast_start_index": 100, "forecast_type": "all_real"})
+    assert real["forecastIndex"] is None

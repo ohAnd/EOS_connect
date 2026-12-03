@@ -113,7 +113,6 @@ class TestVictronInverterBase(BaseInverterTestSuite):
         monkeypatch.setattr(
             victron_mod, "ModbusTcpClient", DummyModbusTcpClient, raising=True
         )
-        victron_mod.logger.setLevel(logging.INFO)
 
 
 # =========================================================================
@@ -138,7 +137,6 @@ def victron_instance(monkeypatch, victron_config):
     monkeypatch.setattr(
         victron_mod, "ModbusTcpClient", DummyModbusTcpClient, raising=True
     )
-    victron_mod.logger.setLevel(logging.INFO)
     return VictronInverter(victron_config)
 
 

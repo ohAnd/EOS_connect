@@ -2,7 +2,6 @@ from abc import ABC, abstractmethod
 import logging
 
 logger = logging.getLogger("__main__").getChild("BaseInverter")
-logger.setLevel(logging.INFO)
 
 
 class BaseInverter(ABC):

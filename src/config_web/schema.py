@@ -1011,8 +1011,9 @@ _ALL_FIELDS: list[FieldDef] = [
         default=0,
         section="eos",
         level="expert",
-        description="Maximum grid import power (0 = no limit, uses inverter limit). "
-        "Use for grid connection limits.",
+        description="Maximum grid import power in W, for a limited grid connection "
+        "(0 = no limit). Grid charging is capped separately by "
+        "inverter.max_grid_charge_rate.",
         help_url="config-optimizer.html#eos",
         validation={"min": 0, "max": 100000},
         depends_on={"eos.source": "local_evopt"},
@@ -1245,7 +1246,14 @@ _ALL_FIELDS: list[FieldDef] = [
         description="Source for feed-in (export) prices",
         help_url="config-price.html#price",
         validation={
-            "choices": ["fixed", "elpris_dk", "epex_spot", "evcc", "timeseries"]
+            "choices": [
+                "fixed",
+                "elpris_dk",
+                "epex_spot",
+                "evcc",
+                "timeseries",
+                "stromligning",
+            ]
         },
         hot_reload=True,
         display_group="Feed-In Price",
@@ -1276,6 +1284,21 @@ _ALL_FIELDS: list[FieldDef] = [
         display_group="Feed-In Price",
     ),
     FieldDef(
+        key="price.feed_in_token",
+        field_type="str",
+        default="",
+        section="price",
+        level="standard",
+        description=(
+            "Stromligning grid supplier ID, optionally followed by a production "
+            "agreement's product ID (supplierId or supplierId/productId)"
+        ),
+        help_url="config-price.html#price",
+        depends_on={"price.feed_in_source": ["stromligning"]},
+        hot_reload=True,
+        display_group="Feed-In Price",
+    ),
+    FieldDef(
         key="price.feed_in_static_adder",
         field_type="float",
         default=0.0,
@@ -1291,6 +1314,7 @@ _ALL_FIELDS: list[FieldDef] = [
                 "epex_spot": "Static adjustment to the EPEX Spot price in ct/kWh (e.g., +3.5 for transport costs)",
                 "evcc": "Static adjustment to the EVCC feed-in rate in ct/kWh",
                 "timeseries": "Static adjustment to the sourced feed-in price in ct/kWh",
+                "stromligning": "Static adjustment to the Stromligning sale price in øre/kWh",
             }
         },
         # Every feed-in source applies (price + adder) * multiplier, so the
@@ -1304,6 +1328,7 @@ _ALL_FIELDS: list[FieldDef] = [
                 "epex_spot",
                 "evcc",
                 "timeseries",
+                "stromligning",
             ]
         },
         hot_reload=True,
@@ -1325,6 +1350,7 @@ _ALL_FIELDS: list[FieldDef] = [
                 "epex_spot": "Multiplier on the EPEX Spot price (1.0 = no change, 1.05 = +5%)",
                 "evcc": "Multiplier on the EVCC feed-in rate (1.0 = no change)",
                 "timeseries": "Multiplier on the sourced feed-in price (1.0 = no change)",
+                "stromligning": "Multiplier on the Stromligning sale price (1.0 = no change)",
             }
         },
         depends_on={
@@ -1334,6 +1360,7 @@ _ALL_FIELDS: list[FieldDef] = [
                 "epex_spot",
                 "evcc",
                 "timeseries",
+                "stromligning",
             ]
         },
         hot_reload=True,
@@ -1354,6 +1381,7 @@ _ALL_FIELDS: list[FieldDef] = [
                 "epex_spot": "Clamp to 0 when market price (EPEX Spot) goes negative",
                 "evcc": "Clamp to 0 when the EVCC feed-in rate goes negative",
                 "timeseries": "Clamp to 0 when the sourced feed-in price goes negative",
+                "stromligning": "Clamp to 0 when the Stromligning sale price goes negative",
             }
         },
         depends_on={
@@ -1363,6 +1391,7 @@ _ALL_FIELDS: list[FieldDef] = [
                 "epex_spot",
                 "evcc",
                 "timeseries",
+                "stromligning",
             ]
         },
         hot_reload=True,
@@ -2106,7 +2135,7 @@ _ALL_FIELDS: list[FieldDef] = [
         default=7,
         section="pv_autoscaling",
         level="standard",
-        description="How many days of measured PV yield to retain for scaling (1-14 days)",
+        description="How many complete past days of measured PV yield to keep for scaling, in addition to today (1-14 days)",
         help_url="config-solar.html#pv-autoscaling",
         validation={"min": 1, "max": 14},
         depends_on={"pv_autoscaling.enabled": [True]},
@@ -2240,8 +2269,10 @@ _ALL_FIELDS: list[FieldDef] = [
         section="inverter",
         level="standard",
         description=(
-            "Maximum inverter grid charge rate in W — not exposed by EVCC even "
-            "when EVCC controls the battery, so this stays manual"
+            "Maximum inverter grid charge rate in W — caps grid charging in the "
+            "plan (local_evopt, EOS server) and at the inverter; PV can charge on "
+            "top up to the battery limit. Not exposed by EVCC even when EVCC "
+            "controls the battery, so this stays manual"
         ),
         labels=["restart_required"],
         help_url="config-battery.html#inverter",
@@ -2418,6 +2449,21 @@ _ALL_FIELDS: list[FieldDef] = [
             "mqtt.enabled": [True, "enabled"],
             "mqtt.ha_mqtt_auto_discovery": [True],
         },
+        display_group="Home Assistant",
+    ),
+    FieldDef(
+        key="mqtt.publish_forecast_series",
+        field_type="bool",
+        default=False,
+        section="mqtt",
+        level="expert",
+        description=(
+            "Publish the plan as time series (SOC, grid, load, PV, control, cost)"
+            " - one retained JSON message per series under eos_connect/forecast/"
+        ),
+        labels=["restart_required"],
+        help_url="config-system.html#mqtt",
+        depends_on={"mqtt.enabled": [True, "enabled"]},
         display_group="Home Assistant",
     ),
     # ===== SYSTEM (top-level settings) =====
