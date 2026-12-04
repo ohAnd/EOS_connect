@@ -88,6 +88,14 @@
                         exact at hourly planning and coarse at quarter-hourly:
                         <a href="troubleshooting.html#tb-ha-purged">Older days come back empty</a>
                         says what to set and when it is worth it.</p>
+                    <p><strong>Load margin.</strong> <code>load.margin_percent</code> raises that
+                        forecast by a fixed percentage before the optimizer sees it, so a plan
+                        keeps some reserve when electricity is cheap. Managed loads and the stored
+                        consumption history are not raised. For a single day with more consumption
+                        than usual, <strong>Load Boost</strong> in the dashboard's override menu
+                        does the same until the end of the next day; the larger of the two
+                        applies. The chart shows the added energy as its own
+                        <em>Load Margin</em> band.</p>
                     <div data-schema-section="load"></div>
                 </div>
 

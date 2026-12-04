@@ -135,8 +135,8 @@
                         <code>pv_forecast</code>.</p>
 
                     <h3 id="control">Controlling the battery</h3>
-                    <p><strong><code>POST /controls/mode_override</code> is the only control endpoint.</strong>
-                        It overrides the optimizer's decision for a fixed window, then hands control back
+                    <p><strong><code>POST /controls/mode_override</code> is the endpoint that controls
+                        the battery.</strong> It overrides the optimizer's decision for a fixed window, then hands control back
                         automatically.</p>
 
                     <p>The request body must contain <strong>all three</strong> keys. Omit any one and the
@@ -264,6 +264,16 @@
                             <code>current_states.override_end_time</code> back from
                             <code>/json/current_controls.json</code>.</p>
                     </div>
+
+                    <h3 id="load-boost">Raising the load forecast</h3>
+                    <p><code>POST /controls/load_boost</code> raises the household load forecast by
+                        0&ndash;50 percent until the end of the next day and starts a new optimization
+                        run; <code>0</code> ends the boost. The state is the <code>load_margin</code>
+                        object in <code>/json/current_controls.json</code>.</p>
+
+                    <pre><code>curl -X POST http://localhost:8081/controls/load_boost \
+  -H "Content-Type: application/json" \
+  -d '{"percent": 25}'</code></pre>
 
                     <h3 id="config-api">Configuration API</h3>
                     <p>The settings UI is a client of this blueprint, mounted at <code>/api/config</code>.
@@ -710,6 +720,12 @@ curl -X POST "http://localhost:8081/api/backup/import?dry_run=1" \
                                     <td>Configured SOC window</td>
                                 </tr>
                                 <tr>
+                                    <td><code>load/margin</code>, <code>load/boost</code></td>
+                                    <td>%</td>
+                                    <td>Markup on the household load forecast: the setting and the
+                                        active boost (0 when none)</td>
+                                </tr>
+                                <tr>
                                     <td><code>inverter/special/temperature_*</code></td>
                                     <td>&deg;C</td>
                                     <td>Inverter, AC module, DC module and battery module temperatures</td>
@@ -857,6 +873,16 @@ series:
                                     <td>Percent. Not above the configured <code>max_soc_percentage</code> &mdash;
                                         set that to the highest value you want to reach (e.g. 100 for a
                                         calibration charge) and lower it at runtime.</td>
+                                </tr>
+                                <tr>
+                                    <td><code>eos_connect/load/margin/set</code></td>
+                                    <td>Percent, 0&ndash;50. Holds until the next restart, then
+                                        <code>load.margin_percent</code> applies again.</td>
+                                </tr>
+                                <tr>
+                                    <td><code>eos_connect/load/boost/set</code></td>
+                                    <td>Percent, 0&ndash;50. Holds until the end of the next day;
+                                        <code>0</code> ends it.</td>
                                 </tr>
                             </tbody>
                         </table>
