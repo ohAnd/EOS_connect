@@ -199,3 +199,4 @@ def test_load_margin_and_boost_are_settable_numbers():
             )
         assert received.pop() == {key: "25"}
         assert not received
+    assert "command_topic" not in interface.topics_publish["load/boost_today"]

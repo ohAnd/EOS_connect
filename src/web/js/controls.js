@@ -605,10 +605,9 @@ class ControlsManager {
      */
     static loadBoostSection() {
         const state = (typeof data_controls !== 'undefined' && data_controls?.load_margin) || {};
-        const active = state.boost_percent || 0;
-        const hint = state.boost_end_time
-            ? `Active until ${new Date(state.boost_end_time).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })}`
-            : 'Raises the load forecast until tomorrow midnight';
+        const today = state.boost_today_percent || 0;
+        const active = state.boost_tomorrow_percent || (today ? null : 0);
+        const hint = "Raises tomorrow's load forecast" + (today ? ` · Today: +${today} %` : '');
         const buttons = [0, 10, 25, 50].map(percent => `
             <button id="load_boost_${percent}" onclick="controlsManager.handleLoadBoost(${percent})"
                 style="padding: 12px 22px; font-size: 1.1em; min-width: 90px; color: #4bc0c0; border: 2px solid #4bc0c0; border-radius: 10px; cursor: pointer; background-color: ${percent === active ? 'rgba(75, 192, 192, 0.3)' : 'rgba(58, 58, 58, 0.8)'};">
@@ -622,8 +621,8 @@ class ControlsManager {
                 <div id="load_boost_hint" style="font-size: 0.9em; color: #888; margin: 5px 0 15px;">${hint}</div>
                 <div style="display: flex; justify-content: center; gap: 15px; flex-wrap: wrap;">${buttons}</div>
                 <div id="load_boost_help" style="font-size: 0.85em; color: #888; margin-top: 15px;">
-                    For days with more consumption than usual: the optimizer plans with a higher
-                    load forecast and charges more while electricity is cheap.
+                    For a day with more consumption than usual: the optimizer plans tomorrow with a
+                    higher load forecast and charges more while electricity is cheap. Off ends every boost.
                 </div>
             </div>`;
     }
@@ -641,7 +640,7 @@ class ControlsManager {
             if (!response.ok) {
                 throw new Error(`Error ${response.status}`);
             }
-            this.showToast(percent ? `Load boost +${percent} % until tomorrow midnight` : 'Load boost off', 'info', 3000);
+            this.showToast(percent ? `Load boost +${percent} % for tomorrow` : 'Load boost off', 'info', 3000);
             closeFullScreenOverlay(250);
             if (typeof init === 'function') {
                 setTimeout(init, 1500);

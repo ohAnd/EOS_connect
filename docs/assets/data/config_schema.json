@@ -396,7 +396,7 @@
       "default": 0,
       "section": "load",
       "level": "standard",
-      "description": "Raises the household load forecast by this percentage, so the optimizer plans some reserve (0 = off). Managed loads are not raised",
+      "description": "Raises the household load forecast by this percentage, so the optimizer plans some reserve (0 = off). Managed loads are not raised. For a single day, use Load Boost in the override menu instead",
       "labels": [],
       "help_url": "config-data.html#load",
       "validation": {

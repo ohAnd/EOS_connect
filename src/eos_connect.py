@@ -905,11 +905,12 @@ def battery_state_callback():
 
 
 def load_margin_topics():
-    """The load margin and load boost as MQTT topic values."""
+    """The load margin and load boosts as MQTT topic values."""
     state = load_margin.state()
     return {
         "load/margin": {"value": state["percent"]},
-        "load/boost": {"value": state["boost_percent"]},
+        "load/boost": {"value": state["boost_tomorrow_percent"]},
+        "load/boost_today": {"value": state["boost_today_percent"]},
     }
 
 
@@ -1224,7 +1225,9 @@ def create_optimize_request(run_now=None):
         )
         slots_per_hour = 3600 // time_frame_base
         gesamtlast = load_interface.get_load_profile(EOS_TGT_DURATION * slots_per_hour)
-        gesamtlast, margin_wh = load_margin.raise_profile(gesamtlast, run_now)
+        gesamtlast, margin_wh = load_margin.raise_profile(
+            gesamtlast, time_frame_base, run_now
+        )
         # Managed loads join the household profile here, and nowhere else. Applied
         # before the partial-slot scaling below so the in-progress slot is discounted
         # once, consistently, for base load and contributions alike.
@@ -3011,8 +3014,8 @@ def handle_mode_override():
 @app.route("/controls/load_boost", methods=["POST"])
 def handle_load_boost():
     """
-    Sets the load boost: {"percent": <0-50>}, 0 clears it. It raises the load
-    forecast until the end of tomorrow.
+    Sets the load boost for tomorrow: {"percent": <0-50>}. It raises tomorrow's
+    load forecast; 0 clears every boost.
     """
     try:
         load_margin.set_boost((request.get_json(silent=True) or {})["percent"])

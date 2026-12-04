@@ -780,7 +780,8 @@ _ALL_FIELDS: list[FieldDef] = [
         level="standard",
         description=(
             "Raises the household load forecast by this percentage, so the "
-            "optimizer plans some reserve (0 = off). Managed loads are not raised"
+            "optimizer plans some reserve (0 = off). Managed loads are not raised. "
+            "For a single day, use Load Boost in the override menu instead"
         ),
         hot_reload=True,
         help_url="config-data.html#load",

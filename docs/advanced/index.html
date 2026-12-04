@@ -266,9 +266,10 @@
                     </div>
 
                     <h3 id="load-boost">Raising the load forecast</h3>
-                    <p><code>POST /controls/load_boost</code> raises the household load forecast by
-                        0&ndash;50 percent until the end of the next day and starts a new optimization
-                        run; <code>0</code> ends the boost. The state is the <code>load_margin</code>
+                    <p><code>POST /controls/load_boost</code> raises the household load forecast of
+                        the next day by 0&ndash;50 percent and starts a new optimization run. A boost
+                        stays on its day, so one for the day after can be set while it runs;
+                        <code>0</code> ends every boost. The state is the <code>load_margin</code>
                         object in <code>/json/current_controls.json</code>.</p>
 
                     <pre><code>curl -X POST http://localhost:8081/controls/load_boost \
@@ -720,10 +721,11 @@ curl -X POST "http://localhost:8081/api/backup/import?dry_run=1" \
                                     <td>Configured SOC window</td>
                                 </tr>
                                 <tr>
-                                    <td><code>load/margin</code>, <code>load/boost</code></td>
+                                    <td><code>load/margin</code>, <code>load/boost</code>,
+                                        <code>load/boost_today</code></td>
                                     <td>%</td>
-                                    <td>Markup on the household load forecast: the setting and the
-                                        active boost (0 when none)</td>
+                                    <td>Markup on the household load forecast: the setting, the boost
+                                        set for tomorrow and the boost running today (0 when none)</td>
                                 </tr>
                                 <tr>
                                     <td><code>inverter/special/temperature_*</code></td>
@@ -881,8 +883,8 @@ series:
                                 </tr>
                                 <tr>
                                     <td><code>eos_connect/load/boost/set</code></td>
-                                    <td>Percent, 0&ndash;50. Holds until the end of the next day;
-                                        <code>0</code> ends it.</td>
+                                    <td>Percent, 0&ndash;50. Applies to the next day;
+                                        <code>0</code> ends every boost.</td>
                                 </tr>
                             </tbody>
                         </table>
