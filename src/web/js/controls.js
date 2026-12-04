@@ -394,9 +394,11 @@ class ControlsManager {
                         `;
         }).join('')}
                     </div>
-                    
+
                 </div>
-                
+
+                ${ControlsManager.loadBoostSection()}
+
                 ${overrideActive ? `
                     <!-- Back to Automatic Section -->
                     <div style="background-color: rgba(0,0,0,0.3); border-radius: 8px; padding: 25px; margin-bottom: 20px; border-left: 4px solid #28a745;">
@@ -595,6 +597,58 @@ class ControlsManager {
             console.error('[ControlsManager] Error setting override control:', error);
             this.hideLoadingModal();
             this.showToast('Failed to set override control: ' + error.message, 'error', 4000);
+        }
+    }
+
+    /**
+     * The Load Boost section of the override menu
+     */
+    static loadBoostSection() {
+        const state = (typeof data_controls !== 'undefined' && data_controls?.load_margin) || {};
+        const active = state.boost_percent || 0;
+        const hint = state.boost_end_time
+            ? `Active until ${new Date(state.boost_end_time).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })}`
+            : 'Raises the load forecast until tomorrow midnight';
+        const buttons = [0, 10, 25, 50].map(percent => `
+            <button id="load_boost_${percent}" onclick="controlsManager.handleLoadBoost(${percent})"
+                style="padding: 12px 22px; font-size: 1.1em; min-width: 90px; color: #4bc0c0; border: 2px solid #4bc0c0; border-radius: 10px; cursor: pointer; background-color: ${percent === active ? 'rgba(75, 192, 192, 0.3)' : 'rgba(58, 58, 58, 0.8)'};">
+                ${percent ? `+${percent} %` : 'Off'}
+            </button>`).join('');
+        return `
+            <div style="background-color: rgba(0,0,0,0.3); border-radius: 8px; padding: 25px; margin-bottom: 20px; border-left: 4px solid #4bc0c0;">
+                <div style="font-size: 1.2em; font-weight: bold; color: #4bc0c0;">
+                    <i class="fas fa-arrow-trend-up" style="margin-right: 10px;"></i>Load Boost
+                </div>
+                <div id="load_boost_hint" style="font-size: 0.9em; color: #888; margin: 5px 0 15px;">${hint}</div>
+                <div style="display: flex; justify-content: center; gap: 15px; flex-wrap: wrap;">${buttons}</div>
+                <div id="load_boost_help" style="font-size: 0.85em; color: #888; margin-top: 15px;">
+                    For days with more consumption than usual: the optimizer plans with a higher
+                    load forecast and charges more while electricity is cheap.
+                </div>
+            </div>`;
+    }
+
+    /**
+     * Set the load boost and close the override menu
+     */
+    async handleLoadBoost(percent) {
+        try {
+            const response = await fetch('controls/load_boost', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ percent })
+            });
+            if (!response.ok) {
+                throw new Error(`Error ${response.status}`);
+            }
+            this.showToast(percent ? `Load boost +${percent} % until tomorrow midnight` : 'Load boost off', 'info', 3000);
+            closeFullScreenOverlay(250);
+            if (typeof init === 'function') {
+                setTimeout(init, 1500);
+            }
+        } catch (error) {
+            console.error('[ControlsManager] Error setting load boost:', error);
+            this.showToast('Failed to set load boost: ' + error.message, 'error', 4000);
         }
     }
 

@@ -391,6 +391,23 @@
       "display_group": "Managed Loads"
     },
     {
+      "key": "load.margin_percent",
+      "type": "int",
+      "default": 0,
+      "section": "load",
+      "level": "standard",
+      "description": "Raises the household load forecast by this percentage, so the optimizer plans some reserve (0 = off). Managed loads are not raised",
+      "labels": [],
+      "help_url": "config-data.html#load",
+      "validation": {
+        "min": 0,
+        "max": 50
+      },
+      "depends_on": null,
+      "hot_reload": true,
+      "display_group": "Load Margin"
+    },
+    {
       "key": "load.managed_loads_cycle_seconds",
       "type": "int",
       "default": 300,

@@ -773,6 +773,21 @@ _ALL_FIELDS: list[FieldDef] = [
         display_group="Managed Loads",
     ),
     FieldDef(
+        key="load.margin_percent",
+        field_type="int",
+        default=0,
+        section="load",
+        level="standard",
+        description=(
+            "Raises the household load forecast by this percentage, so the "
+            "optimizer plans some reserve (0 = off). Managed loads are not raised"
+        ),
+        hot_reload=True,
+        help_url="config-data.html#load",
+        validation={"min": 0, "max": 50},
+        display_group="Load Margin",
+    ),
+    FieldDef(
         key="load.managed_loads_cycle_seconds",
         field_type="int",
         default=300,

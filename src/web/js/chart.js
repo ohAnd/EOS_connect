@@ -175,8 +175,11 @@ class ChartManager {
         const forecastWh = ChartManager.managedLoadTotals(
             data_response["managed_load_forecast"], slot, length, timeFrameBase
         );
+        // What the load margin added to gesamtlast: out of the Load bar, into its own band.
+        const marginWh = align(data_response["load_margin_forecast"]);
+        const margin = marginWh.some(value => value > 0) ? marginWh : [];
         const load = household.map((value, i) =>
-            Math.max(0, value - (appliance[i] || 0) - (forecastWh[i] || 0))
+            Math.max(0, value - (appliance[i] || 0) - (forecastWh[i] || 0) - (margin[i] || 0))
         );
         // The band: what the solver placed plus what the forecast carries.
         const managed = ChartManager.managedLoadTotals(
@@ -245,6 +248,7 @@ class ChartManager {
             load,
             appliance: appliance.slice(0, length),
             managed,
+            margin,
             pv: align(data_request["ems"]["pv_prognose_wh"]),
             pvChargeFlags,
             grid,
@@ -285,6 +289,7 @@ class ChartManager {
             load: fold(series.load, Slots.SUM),
             appliance: fold(series.appliance, Slots.SUM),
             managed: fold(series.managed, Slots.SUM),
+            margin: fold(series.margin, Slots.SUM),
             pv: fold(series.pv, Slots.SUM),
             pvChargeFlags: fold(series.pvChargeFlags, Slots.ANY),
             grid: fold(series.grid, Slots.SUM),
@@ -325,6 +330,7 @@ class ChartManager {
         // Empty rather than a zero line when there is nothing, so the legend entry
         // does not imply a load.
         datasets[13].data = kWh(series.managed);
+        datasets[14].data = kWh(series.margin);
 
         datasets[2].data = kWh(series.pv);
         if (series.pvChargeFlags) {
@@ -422,7 +428,8 @@ class ChartManager {
                     // energy shows up only in the Grid bar it causes, and the demand side
                     // reads far too low. Appended rather than placed next to Load because
                     // forty-odd datasets[N] references index past it.
-                    { label: 'Managed Loads', data: [], backgroundColor: 'rgba(57, 135, 229, 0.35)', borderColor: 'rgba(57, 135, 229, 1)', borderWidth: 1, stack: 'load' }
+                    { label: 'Managed Loads', data: [], backgroundColor: 'rgba(57, 135, 229, 0.35)', borderColor: 'rgba(57, 135, 229, 1)', borderWidth: 1, stack: 'load' },
+                    { label: 'Load Margin', data: [], backgroundColor: 'rgba(75, 192, 192, 0.5)', borderColor: 'rgba(75, 192, 192, 1)', borderWidth: 1, stack: 'load' }
                 ]
             },
             options: {
@@ -466,7 +473,7 @@ class ChartManager {
                                     return `${label}: ${value} kWh`;
                                 else if (label === 'Home Appliance')
                                     return `${label}: ${value} kWh`;
-                                else if (label === 'Managed Loads')
+                                else if (label === 'Managed Loads' || label === 'Load Margin')
                                     return `${label}: ${value} kWh`;
                                 else if (label === 'PV forecast') {
                                     // Dark amber bar = PV may charge the battery (dc_charge=1)

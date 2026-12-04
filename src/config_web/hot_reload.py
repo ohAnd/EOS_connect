@@ -60,6 +60,9 @@ Supported fields (Local EVopt strategies):
 - ``eos.local_evopt_plan_stability_scope``
 - ``eos.local_evopt_plan_stability_weight``
 
+Supported fields (Load margin):
+- ``load.margin_percent``  (also triggers an immediate run)
+
 Supported fields (External EVopt):
 - ``eos.external_evopt_terminal_soc_value``
 
@@ -269,6 +272,7 @@ class HotReloadAdapter:
         pv_interface: Running PvInterface instance (or None).
         optimization_interface: Running OptimizationInterface instance (or None).
         load_manager: Running ManagedLoadManager instance (or None).
+        load_margin: Running LoadMargin instance (or None).
         config_provider: Callable that returns the current merged config dict (or None).
         on_run_trigger: Optional callable() invoked after a hot-reload that makes the
             current optimization result stale (e.g. strategy change).  Typically wired
@@ -288,6 +292,7 @@ class HotReloadAdapter:
         on_run_trigger=None,
         pv_reload_debounce_seconds=0.3,
         load_manager=None,
+        load_margin=None,
     ):
         self._price = price_interface
         self._battery = battery_interface
@@ -295,6 +300,7 @@ class HotReloadAdapter:
         self._optimizer = optimization_interface
         self._feed_in_price = feed_in_price_interface
         self._load_manager = load_manager
+        self._load_margin = load_margin
         self._config_provider = config_provider
         self.on_run_trigger = on_run_trigger
         self._pv_reload_debounce_seconds = pv_reload_debounce_seconds
@@ -350,8 +356,23 @@ class HotReloadAdapter:
             self._schedule_pv_reload(key, new_value)
         elif key.startswith(_MANAGED_LOAD_PREFIX) or key in _MANAGED_LOAD_GLOBAL_KEYS:
             self._apply_managed_load(key)
+        elif key == "load.margin_percent":
+            self._apply_load_margin(key, new_value)
         else:
             return  # Not a hot-reloadable key — skip silently
+
+    def _apply_load_margin(self, key, new_value):
+        """Apply the load margin and plan again with it."""
+        if self._load_margin is None:
+            return
+        try:
+            self._load_margin.set_percent(new_value)
+        except (TypeError, ValueError) as exc:
+            logger.warning("[HotReload] Cannot coerce %s=%r: %s", key, new_value, exc)
+            return
+        self._applied_keys.append(key)
+        logger.info("[HotReload] Updated load margin = %s %%", self._load_margin.percent)
+        self._fire_run_trigger(key)
 
     def _apply_managed_load(self, key):
         """

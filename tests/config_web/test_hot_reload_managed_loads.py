@@ -11,6 +11,7 @@ from src.config_web.hot_reload import HotReloadAdapter
 from src.config_web.merger import build_merged_config
 from src.config_web.schema import ConfigSchema
 from src.config_web.store import ConfigStore
+from src.interfaces.load_margin import LoadMargin
 from src.loads.manager import ManagedLoadManager
 
 BERLIN = ZoneInfo("Europe/Berlin")
@@ -185,3 +186,25 @@ def test_a_saved_target_temperature_reaches_the_running_model(live_save):
     save, manager = live_save
     assert save({"managed_loads.0.target_temp": 31.0}).status_code == 200
     assert manager.instance("pool").config["target_temp"] == 31.0
+
+
+def test_the_load_margin_is_hot_reloadable_and_plans_again():
+    margin = LoadMargin(BERLIN)
+    runs = []
+    adapter = HotReloadAdapter(load_margin=margin, on_run_trigger=lambda: runs.append(1))
+
+    adapter.on_config_changed("load.margin_percent", 0, 15)
+    assert (margin.percent, adapter.last_applied, runs) == (
+        15, ["load.margin_percent"], [1],
+    )
+
+    adapter.on_config_changed("load.margin_percent", 15, "lots")
+    assert (margin.percent, adapter.last_applied, runs) == (15, [], [1])
+
+    HotReloadAdapter().on_config_changed("load.margin_percent", 0, 15)
+
+
+def test_the_load_margin_field_is_bounded_and_hot_reloadable():
+    field = ConfigSchema().get("load.margin_percent")
+    assert field.validation == {"min": 0, "max": 50}
+    assert field.hot_reload is True and field.default == 0

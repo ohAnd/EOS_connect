@@ -41,6 +41,7 @@ from interfaces.optimization_backends.optimization_backend_eos_genetic import (
     supports_genetic_optimize,
 )
 from interfaces.load_interface import LoadInterface
+from interfaces.load_margin import LoadMargin
 from interfaces.battery_interface import BatteryInterface
 from interfaces.evcc_interface import EvccInterface
 from interfaces.price_interface import PriceInterface
@@ -417,6 +418,10 @@ load_interface = interface_factory.create_load_interface(
     # nothing putting the energy back and the appliance simply vanished from the
     # forecast. A plain value, not a callable: `eos.source` needs a restart anyway.
     places_additional_load=eos_interface.places_home_appliance,
+)
+
+load_margin = LoadMargin(
+    time_zone, config_manager.config.get("load", {}).get("margin_percent", 0)
 )
 
 # Configured and ignored is the worst of the three states, so it gets said out loud
@@ -899,6 +904,21 @@ def battery_state_callback():
     change_control_state()
 
 
+def load_margin_topics():
+    """The load margin and load boost as MQTT topic values."""
+    state = load_margin.state()
+    return {
+        "load/margin": {"value": state["percent"]},
+        "load/boost": {"value": state["boost_percent"]},
+    }
+
+
+def load_margin_changed():
+    """Publishes the load margin and plans again with it."""
+    mqtt_interface.update_publish_topics(load_margin_topics())
+    optimization_scheduler.request_immediate_run()
+
+
 def mqtt_control_callback(mqtt_cmd):
     """
     Handles MQTT control commands by parsing the command dictionary and updating the system's state.
@@ -1025,6 +1045,18 @@ def mqtt_control_callback(mqtt_cmd):
         )
         logger.info("[MAIN] MQTT Event - battery soc limit command: %s", mqtt_cmd)
 
+    for key, setter in (
+        ("load_margin", load_margin.set_percent),
+        ("load_boost", load_margin.set_boost),
+    ):
+        if key in mqtt_cmd:
+            try:
+                setter(mqtt_cmd[key])
+            except (TypeError, ValueError):
+                logger.warning("[MAIN] MQTT Event - invalid %s: %s", key, mqtt_cmd)
+                continue
+            load_margin_changed()
+
 
 # wait for the interfaces to initialize - depend on entries for pv_forecast
 init_time = 3 + 1 * len(config_manager.config["pv_forecast"])
@@ -1129,6 +1161,9 @@ def _deferred_inverter_initialization():
 # issue #362 reported. Set on every run of `create_optimize_request`.
 last_managed_forecast = {}
 
+# What the load margin added to the last request, in Wh per slot.
+last_load_margin = []
+
 
 # summarize all date
 def create_optimize_request(run_now=None):
@@ -1189,6 +1224,7 @@ def create_optimize_request(run_now=None):
         )
         slots_per_hour = 3600 // time_frame_base
         gesamtlast = load_interface.get_load_profile(EOS_TGT_DURATION * slots_per_hour)
+        gesamtlast, margin_wh = load_margin.raise_profile(gesamtlast, run_now)
         # Managed loads join the household profile here, and nowhere else. Applied
         # before the partial-slot scaling below so the in-progress slot is discounted
         # once, consistently, for base load and contributions alike.
@@ -1221,7 +1257,7 @@ def create_optimize_request(run_now=None):
             # optimizer run, decaying towards zero until the next provider fetch.
             pv_prognose_wh = list(pv_prognose_wh)
             gesamtlast = list(gesamtlast)
-            for ts in (pv_prognose_wh, gesamtlast):
+            for ts in (pv_prognose_wh, gesamtlast, margin_wh):
                 if ts and len(ts) > current_slot:
                     ts[current_slot] *= scale_factor
                     logger.debug(
@@ -1237,8 +1273,9 @@ def create_optimize_request(run_now=None):
                 if series and len(series) > current_slot:
                     series[current_slot] *= scale_factor
 
-        global last_managed_forecast  # pylint: disable=global-statement
+        global last_managed_forecast, last_load_margin  # pylint: disable=global-statement
         last_managed_forecast = managed_forecast
+        last_load_margin = margin_wh
 
         return {
             "pv_prognose_wh": pv_prognose_wh,
@@ -1959,6 +1996,7 @@ class OptimizationScheduler:
         # solver placed. Attached here, after the request went out, because it is ours
         # alone: an EOS server validates what it is posted and would reject the key.
         optimized_response["managed_load_forecast"] = last_managed_forecast
+        optimized_response["load_margin_forecast"] = last_load_margin
         self.last_request_response["response"] = json.dumps(
             optimized_response, indent=4
         )
@@ -2355,6 +2393,7 @@ def change_control_state():
             "battery/pv_share": {"value": battery_interface.get_pv_share()},
             "battery/soc_min": {"value": battery_interface.get_min_soc()},
             "battery/soc_max": {"value": battery_interface.get_max_soc()},
+            **load_margin_topics(),
             "status": {"value": "online"},
         }
     )
@@ -2561,6 +2600,7 @@ hot_reload_adapter = HotReloadAdapter(
     optimization_interface=eos_interface,
     feed_in_price_interface=feed_in_price_interface,
     load_manager=load_manager,
+    load_margin=load_margin,
     config_provider=config_web.get_config,
 )
 # Wire the run trigger so hot-reload changes that affect optimizer behaviour
@@ -2738,6 +2778,7 @@ def get_controls():
             "currency_minor_unit": currency_minor_unit,
         },
         "state": optimization_scheduler.get_current_state(),
+        "load_margin": load_margin.state(),
         # Live day totals, so the header agrees with the PV auto-scaling overlay instead
         # of trailing it by up to one optimizer run.
         "pv_forecast": pv_forecast_totals,
@@ -2965,6 +3006,26 @@ def handle_mode_override():
             status=400,
             content_type="application/json",
         )
+
+
+@app.route("/controls/load_boost", methods=["POST"])
+def handle_load_boost():
+    """
+    Sets the load boost: {"percent": <0-50>}, 0 clears it. It raises the load
+    forecast until the end of tomorrow.
+    """
+    try:
+        load_margin.set_boost((request.get_json(silent=True) or {})["percent"])
+    except (KeyError, TypeError, ValueError):
+        return Response(
+            json.dumps({"error": "Invalid payload"}),
+            status=400,
+            content_type="application/json",
+        )
+    load_margin_changed()
+    return Response(
+        json.dumps({"status": "success"}), content_type="application/json"
+    )
 
 
 # The /logs family lives in web_routes.py so the boot server can serve it too:

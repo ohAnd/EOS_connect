@@ -175,3 +175,27 @@ def test_battery_overview_values_are_offered_as_sensors():
     assert (price["type"], price["unit"], price["retain"]) == ("sensor", "ct/kWh", True)
     assert (share["type"], share["unit"], share["retain"]) == ("sensor", "%", True)
     assert "command_topic" not in price and "command_topic" not in share
+
+
+def test_load_margin_and_boost_are_settable_numbers():
+    """Both arrive as commands, and a retained one is skipped like any setting."""
+    received = []
+    with patch("src.interfaces.mqtt_interface.mqtt.Client"):
+        interface = MqttInterface(
+            {"enabled": True, "broker": "localhost"}, on_mqtt_command=received.append
+        )
+
+    for topic, key in (("load/margin", "load_margin"), ("load/boost", "load_boost")):
+        entry = interface.topics_publish[topic]
+        assert (entry["type"], entry["min"], entry["max"]) == ("number", 0, 50)
+        assert entry["command_topic"] == topic + "/set"
+        for retain in (False, True):
+            message = type("Message", (), {})()
+            message.topic = f"{interface.base_topic}/{topic}/set"
+            message.payload = b"25"
+            message.retain = retain
+            interface._MqttInterface__on_message(  # pylint: disable=protected-access
+                None, None, message
+            )
+        assert received.pop() == {key: "25"}
+        assert not received
