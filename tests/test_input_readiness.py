@@ -7,10 +7,13 @@ for a day without sun. These tests pin what counts as "not there yet", what is o
 reported, and what the dashboard is told while it waits.
 """
 
+from datetime import datetime, timedelta, timezone
+
 import pytest
 
 from src.input_readiness import (
     INPUT_RETRY_SECONDS,
+    INPUT_WAIT_WARNING_SECONDS,
     InputGap,
     describe,
     empty_series_in_request,
@@ -135,3 +138,40 @@ class TestWaitingResponse:
 def test_describe_joins_the_labels():
     gaps = [InputGap("a", "PV forecast", 0, 1), InputGap("b", "feed-in prices", 0, 1)]
     assert describe(gaps) == "PV forecast, feed-in prices"
+
+
+class TestWaitingView:
+    """The keys the dashboard's waiting view reads (main.js: firstRunView)."""
+
+    SINCE = datetime(2026, 12, 5, 8, 0, 0, tzinfo=timezone.utc)
+
+    def _response(self, waited_s, checked=None):
+        gaps = [InputGap("pv_prognose_wh", "PV forecast", 0, HOURLY)]
+        return waiting_response(
+            gaps,
+            checked=checked,
+            since=self.SINCE,
+            now=self.SINCE + timedelta(seconds=waited_s),
+        )
+
+    def test_every_checked_input_is_listed_with_its_state(self):
+        response = self._response(
+            20, checked=("pv_prognose_wh", "strompreis_euro_pro_wh")
+        )
+        assert response["inputs"] == [
+            {"key": "pv_prognose_wh", "label": "PV forecast", "ready": False},
+            {"key": "strompreis_euro_pro_wh", "label": "electricity prices", "ready": True},
+        ]
+
+    def test_without_the_checked_list_only_the_gaps_are_listed(self):
+        assert [i["key"] for i in self._response(20)["inputs"]] == ["pv_prognose_wh"]
+
+    def test_the_times_are_the_wait_start_and_the_next_check(self):
+        response = self._response(20)
+        assert response["waiting_since"] == "2026-12-05T08:00:00+00:00"
+        assert response["next_check_at"] == "2026-12-05T08:00:35+00:00"
+        assert response["retry_seconds"] == INPUT_RETRY_SECONDS
+
+    def test_overdue_from_the_warning_threshold_on(self):
+        assert self._response(INPUT_WAIT_WARNING_SECONDS - 1)["overdue"] is False
+        assert self._response(INPUT_WAIT_WARNING_SECONDS)["overdue"] is True

@@ -20,6 +20,7 @@ before handing a request to a backend.
 """
 
 from dataclasses import dataclass
+from datetime import timedelta
 
 #: How long the optimization waits before checking the inputs again.
 INPUT_RETRY_SECONDS = 15
@@ -112,20 +113,54 @@ def describe(gaps):
     return ", ".join(gap.label for gap in gaps)
 
 
-def waiting_response(gaps, retry_seconds=INPUT_RETRY_SECONDS):
+def waiting_response(
+    gaps,
+    retry_seconds=INPUT_RETRY_SECONDS,
+    *,
+    checked=None,
+    since=None,
+    now=None,
+):
     """
     The placeholder the UI shows while the first optimization waits for inputs.
 
     Shaped like the scheduler's start-up placeholder, ``status`` and
-    ``message``, which the dashboard overlay already renders as title and text.
+    ``message``, so every client that renders those keeps working. The other
+    keys feed the dashboard's waiting view:
+
+    - ``inputs``: every series the check asked for (*checked*, request keys, in
+      that order) with ``ready`` - what has arrived and what is still missing;
+    - ``waiting_since`` / ``next_check_at``: ISO times, from *since* and *now*;
+    - ``retry_seconds``: the length of one wait, for the countdown;
+    - ``overdue``: the wait has outlasted ``INPUT_WAIT_WARNING_SECONDS``.
     """
     labels = [gap.label for gap in gaps]
     names = " and ".join([", ".join(labels[:-1]), labels[-1]] if len(labels) > 1 else labels)
-    return {
+    missing_keys = {gap.key for gap in gaps}
+    keys = list(checked) if checked is not None else [gap.key for gap in gaps]
+    by_key = {gap.key: gap.label for gap in gaps}
+    response = {
         "status": "Waiting for input data",
         "message": (
             f"Not available yet: {names}. The first optimization starts automatically "
             f"as soon as the data is there - next check in {retry_seconds} s."
         ),
         "waiting_for": [gap.key for gap in gaps],
+        "inputs": [
+            {
+                "key": key,
+                "label": by_key.get(key) or REQUIRED_EMS_INPUTS.get(key, key),
+                "ready": key not in missing_keys,
+            }
+            for key in keys
+        ],
+        "retry_seconds": retry_seconds,
+        "overdue": False,
     }
+    if since is not None:
+        response["waiting_since"] = since.isoformat()
+    if now is not None:
+        response["next_check_at"] = (now + timedelta(seconds=retry_seconds)).isoformat()
+        if since is not None:
+            response["overdue"] = (now - since).total_seconds() >= INPUT_WAIT_WARNING_SECONDS
+    return response

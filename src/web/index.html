@@ -49,6 +49,23 @@
                     text-align: center;"></p>
             </div>
 
+            <!-- After the start: what the first optimization is waiting for and when it
+                 looks again, then that it is calculating. Same bar as the startup
+                 progress above, so the three phases read as one sequence. -->
+            <div id="first-run" class="first-run" hidden>
+                <ul id="first-run-inputs" class="first-run__inputs" aria-label="Input data"></ul>
+                <div class="first-run__track">
+                    <div id="first-run-bar" class="first-run__bar"></div>
+                </div>
+                <p id="first-run-label" class="first-run__label" aria-live="polite"></p>
+                <div id="first-run-hint" class="first-run__hint" hidden>
+                    <p id="first-run-hint-text"></p>
+                    <button id="first-run-config-btn" type="button" class="first-run__btn">
+                        <i class="fas fa-gear"></i> Open configuration
+                    </button>
+                </div>
+            </div>
+
             <!-- Startup failed on a setting the user has to correct. The config UI
                  is reachable the whole time this is showing - that is the point. -->
             <div id="boot-fatal" style="

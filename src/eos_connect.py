@@ -1529,7 +1529,12 @@ class OptimizationScheduler:
         self._update_thread_optimization_loop = None
         # The wait for input series (see __inputs_ready): since when, whether it has
         # been reported as a warning, and which short series were last reported.
-        self._input_wait = {"since": None, "warned": False, "short": frozenset()}
+        self._input_wait = {
+            "since": None,
+            "warned": False,
+            "short": frozenset(),
+            "checked": (),
+        }
         self._stop_event = threading.Event()
         self._immediate_run_event = threading.Event()
         self._last_avg_runtime = 120  # Initialize with a default value
@@ -1724,7 +1729,8 @@ class OptimizationScheduler:
             ),
         }
         if pv_interface.has_forecast_source():
-            series["pv_prognose_wh"] = pv_interface.get_current_pv_forecast()
+            series = {"pv_prognose_wh": pv_interface.get_current_pv_forecast(), **series}
+        self._input_wait["checked"] = tuple(series)
         gaps = input_readiness.find_input_gaps(series, horizon_slots(time_frame_base))
 
         short = frozenset(gap for gap in gaps if not gap.missing)
@@ -1771,7 +1777,13 @@ class OptimizationScheduler:
         self.current_state["request_state"] = input_readiness.STATE_WAITING
         if self.current_state["last_request_timestamp"] is None:
             self.last_request_response["response"] = json.dumps(
-                input_readiness.waiting_response(missing), indent=4
+                input_readiness.waiting_response(
+                    missing,
+                    checked=self._input_wait["checked"],
+                    since=self._input_wait["since"],
+                    now=now,
+                ),
+                indent=4,
             )
         mqtt_interface.update_publish_topics(
             {"optimization/state": {"value": input_readiness.STATE_WAITING}}
