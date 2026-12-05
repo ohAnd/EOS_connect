@@ -611,9 +611,12 @@ class VictronInverter(BaseInverter):
             mode = self._read_raw_word(_HUB4_MODE)
             if not self.pv_priority_dry_run and mode != _EXTERNAL_CONTROL_MODE:
                 if mode != previous_mode:
-                    logger.info(
-                        "[VictronModbus] PV priority idle: GX ESS mode %d "
-                        "(External Control required). GX keeps control.",
+                    # Nothing else holds the battery: in its own ESS mode the GX
+                    # discharges as usual, whatever EOS Connect has planned.
+                    logger.warning(
+                        "[VictronModbus] PV priority cannot hold: GX ESS mode %d, "
+                        "External Control (3) required. The battery may discharge "
+                        "until the GX is switched to External Control.",
                         mode,
                     )
                 previous_mode = mode

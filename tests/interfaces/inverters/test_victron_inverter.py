@@ -938,3 +938,31 @@ def test_victron_write_lock_is_independent_of_dry_run(make_min_soc_victron):
     inv.shutdown()
     assert not inv.client.writes
     assert inv.client.closed
+
+
+def test_pv_priority_warns_on_every_hold_it_cannot_enforce(
+    make_min_soc_victron, monkeypatch, caplog
+):
+    """Outside External Control the hold does nothing, so say so on each hold."""
+    inv = make_min_soc_victron(victron_avoid_discharge_method="pv_priority")
+    keepalive = {}
+    monkeypatch.setattr(
+        inv,
+        "start_vebus_keepalive",
+        lambda targets, **kwargs: keepalive.update(kwargs),
+    )
+    inv.client.store[ADDR_HUB4MODE] = 1
+
+    with caplog.at_level(logging.WARNING):
+        for _ in range(2):
+            inv.set_mode_avoid_discharge()
+            reader = keepalive["target_reader"]
+            assert reader() == {}
+            assert reader() == {}  # repeated samples stay quiet
+
+    warnings = [
+        r for r in caplog.records if "PV priority cannot hold" in r.getMessage()
+    ]
+    assert len(warnings) == 2
+    assert all(r.levelno == logging.WARNING for r in warnings)
+    assert not inv.client.writes
