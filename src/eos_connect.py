@@ -47,7 +47,7 @@ from interfaces.mqtt_interface import MqttInterface
 from interfaces.pv_interface import PvInterface, wants_temperature_forecast
 from interfaces.port_interface import PortInterface
 from interfaces.update_checker import UpdateChecker
-from interfaces.inverters import create_inverter
+from interfaces.inverters import VictronInverter, create_inverter
 from interfaces.inverters.null_inverter import NullInverter
 from interfaces.inverters.evcc_inverter import EvccInverter
 from interfaces.pv_autoscaler import PvAutoscaler, TIMEFRAME_IDS, timeframe_bounds
@@ -227,6 +227,12 @@ shutdown_event = threading.Event()
 RESTART.on_request = shutdown_event.set
 
 
+def _wait_for_shutdown():
+    """Keep the main thread responsive to Ctrl-C on Windows with Python 3.13."""
+    while not shutdown_event.wait(timeout=0.25):
+        pass
+
+
 def _request_shutdown(signum, _frame):
     """Wake the main thread so a signal gets the same teardown as Ctrl-C."""
     logger.info("[Main] Received %s — shutting down", signal.Signals(signum).name)
@@ -275,7 +281,7 @@ def _enter_rescue_mode():
         config_web.stop()
 
     try:
-        shutdown_event.wait()
+        _wait_for_shutdown()
     except KeyboardInterrupt:
         logger.info("[Main] Shutting down EOS Connect (user requested)")
     else:
@@ -372,6 +378,7 @@ with BOOT.step("base_control"):
 inverter_interface = interface_factory.create_inverter_interface(
     {
         **config_manager.config["inverter"],
+        "victron_load_config": config_manager.config.get("load", {}),
         "battery_min_soc_percentage": config_manager.config.get("battery", {}).get(
             "min_soc_percentage"
         ),
@@ -1260,6 +1267,12 @@ def create_optimize_request(run_now=None):
         # This prevents sawtooth patterns caused by mismatched max_charge_power values
         base_control.optimization_max_charge_power_w = max_charge_power
 
+        current_soc = round(battery_interface.get_current_soc())
+        if isinstance(inverter_interface, VictronInverter):
+            battery_interface.set_inverter_min_soc(
+                inverter_interface.get_planning_min_soc(battery_interface.min_soc_set)
+            )
+
         akku_object = {
             "capacity_wh": config_manager.config["battery"]["capacity_wh"],
             "charging_efficiency": config_manager.config["battery"][
@@ -1269,7 +1282,7 @@ def create_optimize_request(run_now=None):
                 "discharge_efficiency"
             ],
             "max_charge_power_w": max_charge_power,
-            "initial_soc_percentage": round(battery_interface.get_current_soc()),
+            "initial_soc_percentage": current_soc,
             "min_soc_percentage": battery_interface.get_min_soc(),
             "max_soc_percentage": battery_interface.get_max_soc(),
         }
@@ -3025,7 +3038,7 @@ if __name__ == "__main__":
     try:
         # The web server has its own thread now; the main thread's job is to stay
         # available for signals and to run the teardown once.
-        shutdown_event.wait()
+        _wait_for_shutdown()
     except KeyboardInterrupt:
         logger.info("[Main] Shutting down EOS Connect (user requested)")
     else:
