@@ -20,7 +20,7 @@ import pytest
 from werkzeug.serving import make_server
 
 from src.boot_server import build_boot_app
-from src.boot_state import BootState
+from src.boot_state import STEPS, BootState
 from src.config_web.api import config_bp, init_api
 from src.config_web.backup import backup_bp, init_backup
 from src.config_web.migration import migrate_yaml_to_store
@@ -99,7 +99,7 @@ def test_the_overlay_reports_which_step_is_running(browser, boot_server):
         assert "MQTT broker" in label
         assert "Step" in label
         # The denominator is the whole catalogue, so the bar never grows its own scale.
-        assert "of 21" in label
+        assert f"of {len(STEPS)}" in label
         assert page.text_content("#waiting_text").strip() == "Starting up ..."
     finally:
         page.context.close()

@@ -30,6 +30,7 @@ from startup_validator import StartupValidator
 from interface_factory import InterfaceFactory
 from constants import CURRENCY_SYMBOL_MAP, CURRENCY_MINOR_UNIT_MAP
 from timeseries_grid import horizon_slots, local_midnight
+import input_readiness
 from interfaces.base_control import (
     BaseControl,
     calculate_tgt_dc_charge_power,
@@ -1006,30 +1007,10 @@ logger.info("[Main] Waiting %s seconds for interfaces to initialize", init_time)
 with BOOT.step("settle", f"{init_time} s"):
     time.sleep(init_time)
 
-# After the base wait, poll until PV forecast data is actually populated.
-# The background thread fetches all PV sources SEQUENTIALLY, so with multiple
-# entries the total fetch time can exceed init_time (e.g. 4 sources × slow API
-# = 8 s while init_time = 7 s).  We give up to 30 extra seconds before giving
-# up and logging a warning so the first optimization run is not penalised.
-if config_manager.config["pv_forecast"]:
-    BOOT.begin("pv_wait")
-    _pv_poll_deadline = time.time() + 30
-    while (
-        not pv_interface.get_current_pv_forecast() and time.time() < _pv_poll_deadline
-    ):
-        time.sleep(1)
-    if pv_interface.get_current_pv_forecast():
-        logger.info("[Main] PV forecast ready after startup wait")
-        BOOT.finish("pv_wait")
-    else:
-        logger.warning(
-            "[Main] PV forecast not available after %d s startup wait; "
-            "first optimization run will proceed without PV data",
-            init_time + 30,
-        )
-        BOOT.fail("pv_wait", "no forecast data after the startup wait")
-else:
-    BOOT.skip("pv_wait", "no PV installations configured")
+# The PV forecast is not waited for here: its first fetch can take longer than any
+# fixed wait, and holding the start back kept the dashboard and the control loop
+# waiting with it. The optimization waits for its inputs itself (input_readiness),
+# and the dashboard says what it is waiting for.
 
 # Perform initial battery price calculation if enabled (blocking, synchronous)
 # This ensures the first optimization run has the correct battery price
@@ -1511,6 +1492,15 @@ class OptimizationScheduler:
         __run_optimization_loop():
     """
 
+    #: What the dashboard shows until the first optimization response arrives.
+    FIRST_RUN_PLACEHOLDER = {
+        "status": "starting up",
+        "message": (
+            "The first request has been sent to EOS and is now waiting for "
+            "the completion of the first optimization run."
+        ),
+    }
+
     def __init__(self, update_interval):
         self.update_interval = update_interval
         # The managed-load records ride alongside the request they were sent with.
@@ -1527,16 +1517,7 @@ class OptimizationScheduler:
                 },
                 indent=4,
             ),
-            "response": json.dumps(
-                {
-                    "status": "starting up",
-                    "message": (
-                        "The first request has been sent to EOS and is now waiting for "
-                        "the completion of the first optimization run."
-                    ),
-                },
-                indent=4,
-            ),
+            "response": json.dumps(self.FIRST_RUN_PLACEHOLDER, indent=4),
         }
         self.current_state = {
             "request_state": None,
@@ -1546,6 +1527,9 @@ class OptimizationScheduler:
             "next_run": None,
         }
         self._update_thread_optimization_loop = None
+        # The wait for input series (see __inputs_ready): since when, whether it has
+        # been reported as a warning, and which short series were last reported.
+        self._input_wait = {"since": None, "warned": False, "short": frozenset()}
         self._stop_event = threading.Event()
         self._immediate_run_event = threading.Event()
         self._last_avg_runtime = 120  # Initialize with a default value
@@ -1639,16 +1623,24 @@ class OptimizationScheduler:
         """
         while not self._stop_event.is_set():
             try:
-                self.__run_optimization_loop()
+                ran = self.__run_optimization_loop()
 
-                # Calculate actual sleep time based on smart scheduling
                 loop_now = datetime.now(time_zone)
-                next_eval = eos_interface.calculate_next_run_time(
-                    loop_now,
-                    getattr(self, "_last_avg_runtime", 120),  # Use last known runtime
-                    self.update_interval,
-                )
-                actual_sleep_interval = max(10, (next_eval - loop_now).total_seconds())
+                if ran is False:
+                    # Waiting for an input: check again soon rather than at the next
+                    # scheduled run, which can be a whole refresh interval away.
+                    actual_sleep_interval = input_readiness.INPUT_RETRY_SECONDS
+                    next_eval = loop_now + timedelta(seconds=actual_sleep_interval)
+                else:
+                    # Calculate actual sleep time based on smart scheduling
+                    next_eval = eos_interface.calculate_next_run_time(
+                        loop_now,
+                        getattr(self, "_last_avg_runtime", 120),
+                        self.update_interval,
+                    )
+                    actual_sleep_interval = max(
+                        10, (next_eval - loop_now).total_seconds()
+                    )
                 self.__set_state_next_run(next_eval.astimezone(time_zone).isoformat())
                 mqtt_interface.update_publish_topics(
                     {
@@ -1694,6 +1686,97 @@ class OptimizationScheduler:
 
         # self.__start_update_service_optimization_loop()
 
+    def __inputs_ready(self):
+        """
+        Whether every input series is there; reports the wait when one is not.
+        """
+        missing = self.__missing_inputs()
+        if missing:
+            self.__wait_for_inputs(missing)
+            return False
+        if self._input_wait["since"] is not None:
+            logger.info(
+                "[OPTIMIZATION] Input data complete after %.0f s - optimizing",
+                (datetime.now(time_zone) - self._input_wait["since"]).total_seconds(),
+            )
+            if self.current_state["last_request_timestamp"] is None:
+                # The first request goes out now; the dashboard stops saying it waits.
+                self.last_request_response["response"] = json.dumps(
+                    self.FIRST_RUN_PLACEHOLDER, indent=4
+                )
+        self._input_wait["since"] = None
+        self._input_wait["warned"] = False
+        return True
+
+    def __missing_inputs(self):
+        """
+        The input series the optimization cannot run without, still empty.
+
+        Load and temperature always have a default and are not asked. The PV
+        forecast is asked only where a source can produce one; without PV the
+        request carries zeros (see get_ems_data). A series that is there but
+        shorter than the horizon is reported once and does not hold the run back.
+        """
+        series = {
+            "strompreis_euro_pro_wh": price_interface.get_current_prices(),
+            "einspeiseverguetung_euro_pro_wh": (
+                feed_in_price_interface.get_current_feedin_prices()
+            ),
+        }
+        if pv_interface.has_forecast_source():
+            series["pv_prognose_wh"] = pv_interface.get_current_pv_forecast()
+        gaps = input_readiness.find_input_gaps(series, horizon_slots(time_frame_base))
+
+        short = frozenset(gap for gap in gaps if not gap.missing)
+        if short and short != self._input_wait["short"]:
+            logger.warning(
+                "[OPTIMIZATION] Shorter than the %d-slot horizon: %s",
+                horizon_slots(time_frame_base),
+                ", ".join(f"{gap.label} ({gap.have})" for gap in sorted(
+                    short, key=lambda gap: gap.key
+                )),
+            )
+        self._input_wait["short"] = short
+        return input_readiness.missing_inputs(gaps)
+
+    def __wait_for_inputs(self, missing):
+        """
+        Skip this run: report what is missing, to the log, MQTT and the dashboard.
+
+        No request is built and the control data stays as it is, so a waiting
+        run changes nothing the control loop acts on. Until the first request has
+        gone out, the response placeholder the dashboard overlay shows says what
+        the optimization is waiting for.
+        """
+        now = datetime.now(time_zone)
+        if self._input_wait["since"] is None:
+            self._input_wait["since"] = now
+        waited = (now - self._input_wait["since"]).total_seconds()
+        names = input_readiness.describe(missing)
+        if waited >= input_readiness.INPUT_WAIT_WARNING_SECONDS:
+            if not self._input_wait["warned"]:
+                logger.warning(
+                    "[OPTIMIZATION] Still no %s after %d min - no optimization until"
+                    " it is there; check the source's configuration and the log",
+                    names,
+                    waited // 60,
+                )
+                self._input_wait["warned"] = True
+        else:
+            logger.info(
+                "[OPTIMIZATION] Waiting for input data (%s) - next check in %d s",
+                names,
+                input_readiness.INPUT_RETRY_SECONDS,
+            )
+        self.current_state["request_state"] = input_readiness.STATE_WAITING
+        if self.current_state["last_request_timestamp"] is None:
+            self.last_request_response["response"] = json.dumps(
+                input_readiness.waiting_response(missing), indent=4
+            )
+        mqtt_interface.update_publish_topics(
+            {"optimization/state": {"value": input_readiness.STATE_WAITING}}
+        )
+
     def __run_optimization_loop(self):
         """
         Executes the optimization process by creating an optimization request,
@@ -1707,6 +1790,9 @@ class OptimizationScheduler:
         5. Extracts control data from the response and, if no error is detected,
            applies the control settings and updates the control state.
         6. Calculates the time for the next optimization run and logs the sleep duration.
+        Returns False, before any of that, while an input series is still empty - the
+        caller then checks again after input_readiness.INPUT_RETRY_SECONDS - and True
+        once the run is done.
         Raises:
             Any exceptions raised during file operations, JSON serialization,
             or EOS interface communication will propagate to the caller.
@@ -1716,7 +1802,13 @@ class OptimizationScheduler:
             - The `config_manager.config` dictionary is expected to contain the
               necessary configuration values for "eos.timeout" and "refresh_time".
         """
+        # Before anything with a side effect - offering the managed loads below hands
+        # placements back. A source that has not delivered yet leaves its series
+        # empty, and no backend can plan with an empty series (#412).
+        if not self.__inputs_ready():
+            return False
         logger.info("[Main] start new run")
+
         # Contingent loads reach a solver that can place them as something to schedule,
         # beside the request rather than inside it: that dict is posted verbatim to an
         # EOS server, which validates what it is sent, and no other backend could use
@@ -1861,6 +1953,7 @@ class OptimizationScheduler:
                 evcc_interface.get_charging_mode()
             )
             # change_control_state() # -> moved to __run_control_loop
+        return True
 
     def __start_update_service_control_loop(self):
         """

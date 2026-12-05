@@ -21,8 +21,10 @@ from datetime import datetime, timedelta
 
 try:  # running from src/ — src/ is on sys.path
     from timeseries_grid import local_midnight
+    from input_readiness import describe, empty_series_in_request
 except ImportError:  # imported as src.interfaces (tests)
     from ..timeseries_grid import local_midnight
+    from ..input_readiness import describe, empty_series_in_request
 
 from .optimization_backends.optimization_backend_eos import EOSBackend
 from .optimization_backends.optimization_backend_evopt import EVOptBackend
@@ -280,6 +282,16 @@ class OptimizationInterface:
         """
         if timeout is None:
             timeout = self.timeout
+        # No backend may be handed an empty series: the EOS server rejects the
+        # request, EVopt plans with zeros - for the PV forecast a day without sun.
+        # The run loop waits for its inputs before it builds a request; this is the
+        # net for every other way a request could arrive here.
+        empty = empty_series_in_request(eos_request)
+        if empty:
+            logger.error(
+                "[OPTIMIZATION] Request not sent - no data for: %s", describe(empty)
+            )
+            return {"error": f"missing input data: {describe(empty)}"}, None
         self.last_eos_request = eos_request  # Store for dynamic override logic
         extra = {}
         if managed_loads is not None and self.schedules_managed_loads:
