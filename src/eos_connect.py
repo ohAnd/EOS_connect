@@ -1270,9 +1270,7 @@ def create_optimize_request(run_now=None):
         current_soc = round(battery_interface.get_current_soc())
         if isinstance(inverter_interface, VictronInverter):
             battery_interface.set_inverter_min_soc(
-                inverter_interface.get_planning_min_soc(
-                    battery_interface.min_soc_set, current_soc
-                )
+                inverter_interface.get_planning_min_soc(battery_interface.min_soc_set)
             )
 
         akku_object = {

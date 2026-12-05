@@ -832,11 +832,39 @@ def test_pv_priority_rejects_reversed_load_limits(make_min_soc_victron):
 def test_victron_planning_uses_gx_minimum_read_only(make_min_soc_victron):
     inv = make_min_soc_victron(victron_write_lock=True)
     inv.client.store[ADDR_MIN_SOC] = 750
-    assert inv.get_planning_min_soc(15, 75) == 75
-    assert inv.get_planning_min_soc(80, 85) == 80
-    inv.client.store[ADDR_MIN_SOC] = 0xFFFF
-    assert inv.get_planning_min_soc(15, 60) == 60
+    assert inv.get_planning_min_soc(15) == 75
+    assert inv.get_planning_min_soc(80) == 80
     assert not inv.client.writes
+
+
+def test_planning_ignores_our_own_min_soc_hold(make_min_soc_victron):
+    """The hold lifts 2901 to the SoC; planning with that would never end it."""
+    inv = make_min_soc_victron()
+    inv.client.store[ADDR_SOC] = 62
+    inv.set_mode_avoid_discharge()
+    assert inv.client.store[ADDR_MIN_SOC] == 620  # the hold is in force
+
+    assert inv.get_planning_min_soc(10) == 15  # restore target, not 62
+
+    inv.set_mode_allow_discharge()
+    assert inv.get_planning_min_soc(10) == 15  # read back from the GX
+
+
+def test_planning_falls_back_to_the_last_gx_minimum(make_min_soc_victron):
+    """An unreadable 2901 must not pin the floor to the current SoC."""
+    inv = make_min_soc_victron(victron_write_lock=True)
+    inv.client.store[ADDR_MIN_SOC] = 300
+    assert inv.get_planning_min_soc(15) == 30
+
+    inv.client.store[ADDR_MIN_SOC] = 0xFFFF
+    assert inv.get_planning_min_soc(15) == 30
+
+
+def test_planning_uses_the_eos_minimum_without_any_gx_reading(make_min_soc_victron):
+    """With no GX value seen yet, the EOS minimum is the floor."""
+    inv = make_min_soc_victron(victron_write_lock=True)
+    inv.client.store[ADDR_MIN_SOC] = 0xFFFF
+    assert inv.get_planning_min_soc(15) == 15
 
 
 def test_pv_priority_dry_run_logs_without_writing(

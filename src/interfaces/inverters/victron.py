@@ -134,6 +134,8 @@ class VictronInverter(BaseInverter):
         self._min_soc_override_active: bool = False
         # The minimum this hold has written, so the refresh only ever ratchets up
         self._min_soc_target: float | None = None
+        # Last valid GX minimum SoC, for planning through a failed read.
+        self._last_gx_min_soc_pct: float | None = None
         self._min_soc_refresh_thread: threading.Thread | None = None
         self._min_soc_refresh_stop = threading.Event()
         # One modbus session, two writers: the refresh thread and whichever mode
@@ -361,22 +363,40 @@ class VictronInverter(BaseInverter):
         """Read the ESS minimum SoC in percent (register 2901)."""
         return self._read_raw_word(_MIN_SOC_REG) / _MIN_SOC_RAW_PER_PCT
 
-    def get_planning_min_soc(self, configured_min_pct: float, current_soc: float) -> float:
-        """Respect both the EOS and GX minimum when planning battery discharge."""
-        try:
-            with self._min_soc_lock:
-                gx_min_pct = self._read_min_soc_pct()
-            if not 0 <= gx_min_pct <= 100:
-                raise ValueError(f"invalid value {gx_min_pct:g}%")
-        except Exception as exc:  # pylint: disable=broad-exception-caught
-            minimum = max(configured_min_pct, current_soc)
-            logger.warning(
-                "[VictronModbus] Cannot read GX ESS minimum SoC (%s). "
-                "Using %.1f%% for planning to avoid assuming discharge capacity.",
-                exc,
-                minimum,
-            )
-            return minimum
+    def get_planning_min_soc(self, configured_min_pct: float) -> float:
+        """Respect both the EOS and GX minimum when planning battery discharge.
+
+        During our own min_soc hold, register 2901 holds the current SoC. Planning
+        with it would leave no usable energy, so the optimizer could never plan
+        the discharge that ends the hold. The hold gives 2901 back to
+        restore_min_soc_pct, so that is the GX minimum to plan with.
+
+        A failed read falls back to the last value read, then to the EOS
+        minimum: one Modbus hiccup must not block discharge for a whole run.
+        """
+        with self._min_soc_lock:
+            if self._min_soc_override_active:
+                gx_min_pct = self.restore_min_soc_pct
+            else:
+                try:
+                    gx_min_pct = self._read_min_soc_pct()
+                    if not 0 <= gx_min_pct <= 100:
+                        raise ValueError(f"invalid value {gx_min_pct:g}%")
+                    self._last_gx_min_soc_pct = gx_min_pct
+                except Exception as exc:  # pylint: disable=broad-exception-caught
+                    gx_min_pct = self._last_gx_min_soc_pct
+                    logger.warning(
+                        "[VictronModbus] Cannot read GX ESS minimum SoC (%s). "
+                        "Planning with %s.",
+                        exc,
+                        (
+                            "the EOS minimum"
+                            if gx_min_pct is None
+                            else f"the last GX value {gx_min_pct:g}%"
+                        ),
+                    )
+                    if gx_min_pct is None:
+                        return configured_min_pct
 
         minimum = max(configured_min_pct, gx_min_pct)
         logger.debug(
