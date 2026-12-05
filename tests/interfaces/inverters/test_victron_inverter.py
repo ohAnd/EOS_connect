@@ -817,16 +817,55 @@ def test_pv_priority_updates_hold_targets(make_min_soc_victron, monkeypatch):
     assert ADDR_HUB4MODE not in [address for address, _ in inv.client.writes]
 
 
-def test_pv_priority_rejects_reversed_load_limits(make_min_soc_victron):
-    """Reject invalid configuration before changing ESS mode."""
+def test_pv_priority_rejects_reversed_load_limits(make_min_soc_victron, caplog):
+    """Reject invalid limits without writing, and without raising into the
+    control loop: an exception there would end change_control_state()."""
     inv = make_min_soc_victron(
         victron_avoid_discharge_method="pv_priority",
         victron_house_load_min_w=2000,
         victron_house_load_max_w=1000,
     )
-    with pytest.raises(ValueError, match="0 <= min < max"):
+    with caplog.at_level(logging.ERROR):
+        inv.set_mode_avoid_discharge()
         inv.set_mode_avoid_discharge()
     assert not inv.client.writes
+    assert inv._vebus_keepalive_thread is None  # pylint: disable=protected-access
+    holds = [r for r in caplog.records if "PV priority cannot hold" in r.getMessage()]
+    assert len(holds) == 2
+    assert "0 <= min < max" in holds[0].getMessage()
+
+
+@pytest.mark.parametrize(
+    "limits",
+    [
+        {"victron_house_load_min_w": 2000, "victron_house_load_max_w": 1000},
+        {"victron_house_load_min_w": 500, "victron_house_load_max_w": 500},
+        {"victron_house_load_min_w": -1},
+        {"victron_house_load_max_w": "lots"},
+    ],
+)
+def test_pv_priority_dry_run_with_bad_limits_still_starts(
+    make_min_soc_victron, caplog, limits
+):
+    """A bad setting used to stop the inverter from being created at all."""
+    with caplog.at_level(logging.ERROR):
+        inv = make_min_soc_victron(
+            victron_avoid_discharge_method="pv_priority",
+            victron_pv_priority_dry_run=True,
+            **limits,
+        )
+    assert inv._vebus_keepalive_thread is None  # pylint: disable=protected-access
+    assert "PV priority dry run not started" in caplog.text
+    assert not inv.client.writes
+
+
+def test_load_limits_are_not_checked_for_other_methods(make_min_soc_victron, caplog):
+    """min_soc users never see the pv_priority fields; their values do not matter."""
+    with caplog.at_level(logging.ERROR):
+        make_min_soc_victron(
+            victron_house_load_min_w=2000, victron_house_load_max_w=1000
+        )
+    assert "PV priority" not in caplog.text
 
 
 def test_victron_planning_uses_gx_minimum_read_only(make_min_soc_victron):

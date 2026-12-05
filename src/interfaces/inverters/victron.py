@@ -146,7 +146,20 @@ class VictronInverter(BaseInverter):
 
         if self.write_blocked:
             logger.info("[VictronModbus] Victron register writes are disabled")
-        if self.pv_priority_dry_run:
+        # Checked once here: a bad setting must not stop the inverter from starting.
+        self._pv_priority_error: str | None = None
+        if (
+            self.pv_priority_dry_run
+            or self.avoid_discharge_method == AVOID_DISCHARGE_PV_PRIORITY
+        ):
+            try:
+                self._house_load_limits()
+            except ValueError as exc:
+                self._pv_priority_error = str(exc)
+                logger.error("[VictronModbus] PV priority disabled: %s", exc)
+        if self.pv_priority_dry_run and self._pv_priority_error:
+            logger.error("[VictronModbus] PV priority dry run not started")
+        elif self.pv_priority_dry_run:
             logger.info("[VictronModbus] PV priority dry run enabled (read-only)")
             self.start_vebus_keepalive(
                 dict.fromkeys(_VE_BUS_SETPOINTS, 0),
@@ -591,17 +604,29 @@ class VictronInverter(BaseInverter):
             self._min_soc_override_active = False
             self._min_soc_target = None
 
-    def _pv_priority_reader(self, registers):
-        """Create a fresh load-based controller for one hold period."""
-        load = self.config.get("victron_load_config", {})
-        min_load_w = float(self.config.get("victron_house_load_min_w", 0))
-        max_load_w = float(self.config.get("victron_house_load_max_w", 30000))
+    def _house_load_limits(self) -> tuple[float, float]:
+        """Return the plausible household load range, or raise ValueError."""
+        try:
+            min_load_w = float(self.config.get("victron_house_load_min_w", 0))
+            max_load_w = float(self.config.get("victron_house_load_max_w", 30000))
+        except (TypeError, ValueError):
+            min_load_w = max_load_w = math.nan
         if not (
             math.isfinite(min_load_w)
             and math.isfinite(max_load_w)
             and 0 <= min_load_w < max_load_w
         ):
-            raise ValueError("Victron house load limits must satisfy 0 <= min < max")
+            raise ValueError(
+                "Victron house load limits must satisfy 0 <= min < max "
+                f"(min {self.config.get('victron_house_load_min_w')}, "
+                f"max {self.config.get('victron_house_load_max_w')})"
+            )
+        return min_load_w, max_load_w
+
+    def _pv_priority_reader(self, registers):
+        """Create a fresh load-based controller for one hold period."""
+        load = self.config.get("victron_load_config", {})
+        min_load_w, max_load_w = self._house_load_limits()
         correction_w = 0.0
         first_sample = True
         previous_mode = None
@@ -783,6 +808,14 @@ class VictronInverter(BaseInverter):
 
         targets = dict.fromkeys(_VE_BUS_SETPOINTS, 0)
         if self.avoid_discharge_method == AVOID_DISCHARGE_PV_PRIORITY:
+            if self._pv_priority_error:
+                # Raising here would escape change_control_state() and take the
+                # battery and EVCC callbacks with it; the hold just stays off.
+                logger.error(
+                    "[VictronModbus] PV priority cannot hold: %s",
+                    self._pv_priority_error,
+                )
+                return
             if self._vebus_target_reader is None:
                 self.stop_vebus_keepalive(write_zero=False)
             reader = self._pv_priority_reader(tuple(targets))
