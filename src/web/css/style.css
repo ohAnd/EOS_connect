@@ -3,7 +3,7 @@
 @media (min-width: 769px) {
     #energyChart {
         width: 100% !important;
-        height: 90% !important;
+        height: 100% !important;
         display: block;
     }
     .content {
@@ -338,16 +338,31 @@ body {
     height: 80%;
 }
 
+/*
+ * The bottom row sits on the same four columns as the tiles above it: Schedule is as
+ * wide as one tile of a four-tile row, Optimization takes the other three. With the
+ * managed-loads tile the top row has five columns and Schedule keeps its width.
+ *
+ * Both boxes are flex columns, so the header and the content share the box's height
+ * instead of the content taking all of it and pushing the page a header taller than
+ * the screen.
+ */
 .left-box {
-    width: 75%;
+    flex: 1;
+    min-width: 0;
     margin: 10px;
     padding: 10px;
     border-radius: 10px;
     background-color: rgb(78, 78, 78);
+    display: flex;
+    flex-direction: column;
 }
 
 .right-box {
-    width: 24%;
+    /* A tile's share of the row (25%) less its 10px margin either side. */
+    box-sizing: border-box;
+    width: calc(25% - 20px);
+    flex: none;
     margin: 10px;
     padding: 10px;
     border-radius: 10px;
@@ -364,6 +379,77 @@ body {
     text-align: center;
     border-radius: 10px;
     position: relative;
+}
+
+/* Badges and switches at the right edge of a panel header, side by side */
+.header_actions {
+    position: absolute;
+    top: 10px;
+    right: 10px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.header_actions>.header_notification {
+    position: static;
+}
+
+/* A header too narrow to lay its actions over the title puts them beside it. */
+.header_with_actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.header_with_actions>.header_title {
+    flex: 1;
+    min-width: 0;
+}
+
+.header_with_actions>.header_actions {
+    position: static;
+    margin-top: 0;
+}
+
+/* "15 min | 1 h" switch in the chart and schedule headers */
+.view-resolution {
+    display: inline-flex;
+    border-radius: 5px;
+    overflow: hidden;
+    font-size: 0.65em;
+}
+
+.view-resolution[hidden] {
+    display: none;
+}
+
+.view-resolution button {
+    background-color: rgb(58, 58, 58);
+    color: lightgray;
+    border: none;
+    padding: 4px 7px;
+    font: inherit;
+    cursor: pointer;
+}
+
+.view-resolution .label-short {
+    display: none;
+}
+
+@media (max-width: 768px) {
+    .view-resolution .label-long {
+        display: none;
+    }
+
+    .view-resolution .label-short {
+        display: inline;
+    }
+}
+
+.view-resolution button.active {
+    background-color: rgb(200, 200, 200);
+    color: rgb(40, 40, 40);
 }
 
 .header_notification {
@@ -507,6 +593,17 @@ th {
     .right-box {
         width: auto;
         height: auto;
+        flex: none;
+    }
+
+    /*
+     * Stacked, nothing above the chart gives it a height, and Chart.js keeps whatever
+     * the canvas had: 150px on a fresh load, the landscape height after turning the
+     * phone. A height of its own makes both the same and lets the chart follow a turn.
+     */
+    .left-box>.content {
+        flex: none;
+        height: clamp(200px, 62vw, 70vh);
     }
 
     /* .right-box {
@@ -526,6 +623,17 @@ th {
 
     #mobileview_rotate {
         display: block;
+    }
+
+    /* One line like the other panels: the switch shrinks to a single badge with the
+       current resolution (a tap switches, view_resolution.js), and the last-run time
+       makes room for it. The countdown on the left stays. */
+    .view-resolution button:not(.active) {
+        display: none;
+    }
+
+    .header_actions #timestamp_last_run {
+        display: none;
     }
 }
 
@@ -580,6 +688,10 @@ th {
     font-style: italic;
     text-align: center;
     padding-bottom: 0.5em;
+    /* Stays in view while the 96 quarter-hour rows scroll underneath. */
+    position: sticky;
+    top: 0;
+    background-color: rgb(78, 78, 78);
 }
 
 .table-body .table-cell:first-child {
@@ -1050,6 +1162,136 @@ input[type="number"] {
     .fs-overlay-close {
         width: 28px;
         height: 28px;
+    }
+}
+
+/* ===================================
+   Dialog (showDialog / confirmDialog in ui.js)
+
+   A short question or notice, sized to its content - not the full-screen card above,
+   which left a three-line confirmation in the corner of an empty screen. Its own layer
+   above #full_screen_overlay (1000) and below #loading-modal (10001), so it can be
+   opened from inside an overlay and cancelled back into it.
+
+   Desktop: centred card, 480px at most. Phone in portrait: bottom sheet across the
+   full width, actions stacked with the primary one on top - where the thumb is.
+   =================================== */
+
+.dialog-overlay {
+    position: fixed;
+    inset: 0;
+    background-color: rgba(0, 0, 0, 0.6);
+    z-index: 1100;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    box-sizing: border-box;
+}
+
+.dialog-card {
+    background-color: rgb(78, 78, 78);
+    border-radius: 10px;
+    box-shadow: 0 0 20px rgba(0, 0, 0, 0.5);
+    width: min(480px, 100%);
+    max-height: 100%;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+
+.dialog-header {
+    padding: 15px 20px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+    background-color: rgb(58, 58, 58);
+    color: lightgray;
+    font-weight: bold;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+}
+
+.dialog-close {
+    background: none;
+    border: none;
+    color: lightgray;
+    font-size: 1.5em;
+    cursor: pointer;
+    padding: 0;
+    width: 30px;
+    height: 30px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 50%;
+    transition: background-color 0.2s;
+    flex-shrink: 0;
+}
+
+.dialog-close:hover {
+    background-color: rgba(255, 255, 255, 0.1);
+}
+
+.dialog-body {
+    padding: 20px;
+    overflow: auto;
+    color: #ccc;
+    font-size: 0.9em;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+}
+
+.dialog-body p {
+    margin: 0 0 12px 0;
+}
+
+.dialog-body p:last-child {
+    margin-bottom: 0;
+}
+
+.dialog-actions {
+    display: flex;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 0 20px 20px 20px;
+}
+
+.dialog-actions .config-btn {
+    justify-content: center;
+}
+
+@media (max-width: 768px) and (orientation: portrait) {
+    .dialog-overlay {
+        align-items: flex-end;
+        padding: 8px;
+    }
+
+    .dialog-card {
+        width: 100%;
+        border-radius: 12px;
+    }
+
+    .dialog-header {
+        padding: 12px 15px;
+    }
+
+    .dialog-body {
+        padding: 15px;
+    }
+
+    /* Stacked full-width, primary first: the action list is declared primary-last
+       for the desktop row, so reverse it here. */
+    .dialog-actions {
+        flex-direction: column-reverse;
+        padding: 0 15px 15px 15px;
+    }
+
+    .dialog-actions .config-btn {
+        width: 100%;
+        padding: 12px 18px;
+        font-size: 1em;
     }
 }
 

@@ -5,7 +5,13 @@ from datetime import datetime, timezone, timedelta
 
 import pytest
 
-from src.interfaces.price_interface import PriceInterface, STROMLIGNING_API_BASE
+from src.interfaces.price_interface import (
+    PriceInterface,
+    STROMLIGNING_API_BASE,
+    stromligning_forecast_marker,
+    timestamp_key,
+)
+from src.version import __version__
 
 # Accessing protected members is fine in white-box tests.
 # pylint: disable=protected-access
@@ -245,6 +251,58 @@ def test_stromligning_quarter_hour_aggregation(monkeypatch):
     )
 
 
+def test_refresh_price_currency_follows_a_live_source_switch(monkeypatch):
+    """The currency is re-derived from src, not kept from startup."""
+    monkeypatch.setattr(
+        PriceInterface,
+        "_PriceInterface__start_update_service",
+        lambda self: None,
+    )
+    price_interface = PriceInterface(
+        {"source": "stromligning", "token": "radius_c"},
+        time_frame_base=3600,
+        timezone=timezone.utc,
+    )
+    assert price_interface.get_price_currency() == "DKK"
+
+    price_interface.src = "smartenergy_at"
+    assert price_interface.refresh_price_currency() == "EUR"
+    assert price_interface.get_price_currency() == "EUR"
+
+    price_interface.src = "stromligning"
+    price_interface.refresh_price_currency()
+    assert price_interface.get_price_currency() == "DKK"
+
+
+def test_stromligning_request_names_eos_connect(monkeypatch):
+    """The request carries a User-Agent naming EOS Connect and its version."""
+    seen = {}
+
+    def fake_get(url, headers=None, timeout=None):
+        # pylint: disable=unused-argument
+        seen["headers"] = headers
+        return DummyResponse(_build_sample_response())
+
+    monkeypatch.setattr("src.interfaces.price_interface.requests.get", fake_get)
+    monkeypatch.setattr(
+        PriceInterface,
+        "_PriceInterface__start_update_service",
+        lambda self: None,
+    )
+
+    price_interface = PriceInterface(
+        {"source": "stromligning", "token": "radius_c/velkommen_gron_el"},
+        time_frame_base=3600,
+        timezone=timezone.utc,
+    )
+    price_interface.update_prices(
+        4, start_time=datetime(2025, 10, 20, 22, tzinfo=timezone.utc)
+    )
+
+    assert seen["headers"]["User-Agent"] == f"EOS_connect/{__version__}"
+    assert seen["headers"]["accept"] == "application/json"
+
+
 @pytest.mark.parametrize(
     "token,expected_query",
     [
@@ -312,6 +370,217 @@ def test_stromligning_token_parsing_invalid(monkeypatch, token):
 
     assert price_interface.src == "default"
     assert price_interface._stromligning_url is None
+
+
+@pytest.mark.parametrize("time_frame_base,slots", [(900, 12), (3600, 3)])
+def test_stromligning_hourly_forecast_entries_cover_their_hour(
+    monkeypatch, caplog, time_frame_base, slots
+):
+    """
+    With forecast=true the API continues the 15m published prices with hourly
+    forecast entries marked resolution "1h". Each must cover its whole hour,
+    not just its first quarter, and must not be reported as missing coverage.
+    """
+    payload = [
+        {
+            "date": f"2025-10-20T22:{minute:02d}:00.000Z",
+            "price": 2.0,
+            "resolution": "15m",
+        }
+        for minute in (0, 15, 30, 45)
+    ] + [
+        {
+            "date": "2025-10-20T23:00:00.000Z",
+            "price": 1.5,
+            "resolution": "1h",
+            "forecast": True,
+        },
+        {
+            "date": "2025-10-21T00:00:00.000Z",
+            "price": 1.0,
+            "resolution": "1h",
+            "forecast": True,
+        },
+    ]
+
+    def fake_get(url, headers=None, timeout=None):
+        # pylint: disable=unused-argument
+        return DummyResponse(payload)
+
+    monkeypatch.setattr("src.interfaces.price_interface.requests.get", fake_get)
+    monkeypatch.setattr(
+        PriceInterface,
+        "_PriceInterface__start_update_service",
+        lambda self: None,
+    )
+
+    price_interface = PriceInterface(
+        {"source": "stromligning", "token": "radius_c/velkommen_gron_el"},
+        time_frame_base=time_frame_base,
+        timezone=timezone.utc,
+    )
+    with caplog.at_level("WARNING"):
+        price_interface.update_prices(
+            slots, start_time=datetime(2025, 10, 20, 22, tzinfo=timezone.utc)
+        )
+
+    per_hour = 3600 // time_frame_base
+    expected = [p / 1000 for p in (2.0, 1.5, 1.0) for _ in range(per_hour)]
+    assert price_interface.get_current_prices() == pytest.approx(expected, rel=1e-9)
+    assert "Incomplete STROMLIGNING price coverage" not in caplog.text
+
+
+def _stromligning_iface_with_payload(monkeypatch, payload, time_frame_base):
+    def fake_get(url, headers=None, timeout=None):
+        # pylint: disable=unused-argument
+        return DummyResponse(payload)
+
+    monkeypatch.setattr("src.interfaces.price_interface.requests.get", fake_get)
+    monkeypatch.setattr(
+        PriceInterface,
+        "_PriceInterface__start_update_service",
+        lambda self: None,
+    )
+    return PriceInterface(
+        {"source": "stromligning", "token": "radius_c/velkommen_gron_el"},
+        time_frame_base=time_frame_base,
+        timezone=timezone.utc,
+    )
+
+
+def _stromligning_published_hour(hour, price):
+    return [
+        {
+            "date": f"2025-10-20T{hour:02d}:{minute:02d}:00.000Z",
+            "price": price,
+            "resolution": "15m",
+        }
+        for minute in (0, 15, 30, 45)
+    ]
+
+
+@pytest.mark.parametrize("time_frame_base", [900, 3600])
+def test_stromligning_forecast_entries_are_marked_as_forecast(
+    monkeypatch, time_frame_base
+):
+    """
+    Entries flagged forecast: true are Strømligning's own forecast, not
+    published prices: the served metadata must say where they start, so the
+    chart hatches them the same way as the feed-in side does.
+    """
+    payload = _stromligning_published_hour(22, 2.0) + [
+        {
+            "date": "2025-10-20T23:00:00.000Z",
+            "price": 1.5,
+            "resolution": "1h",
+            "forecast": True,
+        },
+        {
+            "date": "2025-10-21T00:00:00.000Z",
+            "price": 1.0,
+            "resolution": "1h",
+            "forecast": True,
+        },
+    ]
+    price_interface = _stromligning_iface_with_payload(
+        monkeypatch, payload, time_frame_base
+    )
+    per_hour = 3600 // time_frame_base
+    price_interface.update_prices(
+        3 * per_hour, start_time=datetime(2025, 10, 20, 22, tzinfo=timezone.utc)
+    )
+
+    assert price_interface.get_forecast_metadata() == {
+        "forecast_start_index": per_hour,
+        "forecast_type": "smart_forecast",
+        "forecast_source": "stromligning.dk",
+    }
+
+
+@pytest.mark.parametrize("time_frame_base", [900, 3600])
+def test_stromligning_published_prices_only_are_all_real(monkeypatch, time_frame_base):
+    """Without forecast entries and with full coverage nothing is hatched."""
+    payload = _stromligning_published_hour(22, 2.0) + _stromligning_published_hour(
+        23, 1.5
+    )
+    price_interface = _stromligning_iface_with_payload(
+        monkeypatch, payload, time_frame_base
+    )
+    per_hour = 3600 // time_frame_base
+    price_interface.update_prices(
+        2 * per_hour, start_time=datetime(2025, 10, 20, 22, tzinfo=timezone.utc)
+    )
+
+    assert price_interface.get_forecast_metadata() == {
+        "forecast_start_index": None,
+        "forecast_type": "all_real",
+        "forecast_source": None,
+    }
+
+
+@pytest.mark.parametrize("time_frame_base", [900, 3600])
+def test_stromligning_uncovered_tail_is_simple_repetition(monkeypatch, time_frame_base):
+    """
+    A tail the API did not cover is filled with the last price; it is
+    reported as simple repetition from its first slot, as other sources do.
+    """
+    payload = _stromligning_published_hour(22, 2.0)
+    price_interface = _stromligning_iface_with_payload(
+        monkeypatch, payload, time_frame_base
+    )
+    per_hour = 3600 // time_frame_base
+    price_interface.update_prices(
+        3 * per_hour, start_time=datetime(2025, 10, 20, 22, tzinfo=timezone.utc)
+    )
+
+    assert price_interface.get_forecast_metadata() == {
+        "forecast_start_index": per_hour,
+        "forecast_type": "simple_repetition",
+        "forecast_source": None,
+    }
+
+
+_MARKER_ANCHOR = datetime(2026, 11, 22, 23, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize(
+    "forecast_hour,gap_start,expected",
+    [
+        # Forecast from hour 24, tail covered: the forecast is what is hatched.
+        (24, None, (24, "smart_forecast", "stromligning.dk")),
+        # A filled tail after the forecast start does not move the marker.
+        (24, 36, (24, "smart_forecast", "stromligning.dk")),
+        # No forecast entries, a filled tail from 24: repetition from there.
+        (None, 24, (24, "simple_repetition", None)),
+        # Neither: all real.
+        (None, None, (None, "all_real", None)),
+        # Forecast beyond the window: as if there were none.
+        (60, None, (None, "all_real", None)),
+        # Forecast started before slot 0: hatched from the first slot.
+        (-2, None, (0, "smart_forecast", "stromligning.dk")),
+    ],
+)
+def test_stromligning_forecast_marker(forecast_hour, gap_start, expected):
+    """The shared decision both Strømligning sources report to the chart."""
+    forecast_from = (
+        None
+        if forecast_hour is None
+        else _MARKER_ANCHOR + timedelta(hours=forecast_hour)
+    )
+
+    assert (
+        stromligning_forecast_marker(forecast_from, _MARKER_ANCHOR, 48, 3600, gap_start)
+        == expected
+    )
+
+
+def test_stromligning_forecast_marker_counts_quarter_slots():
+    """At 900 s the same hour lands four times as far into the array."""
+    forecast_from = _MARKER_ANCHOR + timedelta(hours=24)
+
+    assert stromligning_forecast_marker(
+        forecast_from, _MARKER_ANCHOR, 192, 900, None
+    ) == (96, "smart_forecast", "stromligning.dk")
 
 
 def test_akkudoktor_hourly(monkeypatch):
@@ -628,17 +897,227 @@ def test_fixed_24h_array_quarter_hour(monkeypatch):
 # ============================================================================
 
 
+# =========================================================================
+# energyforecast.de: matching the learning samples by instant
+# =========================================================================
+
+_ONE_HOUR_EAST = timezone(timedelta(hours=1))
+
+
+class TestTimestampKey:
+    """Two spellings of one instant have to meet; anything else keeps its own.
+
+    The learning samples and the energyforecast prediction are matched by this
+    key. energyforecast.de answers in local time with an offset
+    (``2026-11-21T00:00:00.000+01:00``), Tibber spells ``startsAt`` the same way,
+    and the EVCC path builds its stamps in UTC - three spellings for the same
+    moments, and a raw string comparison only ever joined two of them.
+    """
+
+    def test_the_same_instant_spelled_two_ways_gets_one_key(self):
+        """UTC and a local offset name the same moment."""
+        assert timestamp_key("2026-11-21T00:00:00.000+01:00") == timestamp_key(
+            "2026-11-20T23:00:00.000Z"
+        )
+
+    def test_utc_written_as_an_offset_also_matches(self):
+        """The EVCC path writes ``+00:00`` where the API writes ``Z``."""
+        assert timestamp_key("2026-11-20T23:00:00+00:00") == timestamp_key(
+            "2026-11-20T23:00:00.000Z"
+        )
+
+    def test_a_datetime_and_its_own_iso_string_agree(self):
+        """Either shape may arrive; they must not key differently."""
+        moment = datetime(2026, 11, 21, 0, 0, tzinfo=_ONE_HOUR_EAST)
+        assert timestamp_key(moment) == timestamp_key(moment.isoformat())
+
+    def test_two_different_instants_do_not_collide(self):
+        """An hour apart stays an hour apart."""
+        assert timestamp_key("2026-11-21T00:00:00+01:00") != timestamp_key(
+            "2026-11-21T01:00:00+01:00"
+        )
+
+    def test_a_stamp_without_a_zone_keeps_its_spelling(self):
+        """No zone names no instant, so there is nothing to convert it to.
+
+        Returning the raw string keeps what the old comparison did: it still
+        matches an identical spelling, and nothing else.
+        """
+        assert timestamp_key("2026-11-21T00:00:00") == "2026-11-21T00:00:00"
+
+    def test_a_stamp_that_is_not_a_date_keeps_its_spelling(self):
+        """Garbage in, the same garbage out - never an exception."""
+        assert timestamp_key("not a date") == "not a date"
+
+
+class TestOneBrokenTimestampInThePrediction:
+    """A stamp the parser cannot read must not take the price update with it.
+
+    timestamp_key() answers with epoch floats for the stamps it understands and
+    with the raw string for the ones it does not, so a single bad entry puts a
+    str and a float into the same ``>`` comparison. Unguarded that raises
+    TypeError out of update_prices() and no price is written at all.
+    """
+
+    FACTOR = 1.19
+    OFFSET = 0.26
+    MIDNIGHT = datetime(2026, 11, 21, 0, 0, tzinfo=_ONE_HOUR_EAST)
+
+    def _epex(self, hour):
+        """EUR/kWh, a curve that moves, so the regression has a slope to find."""
+        return 0.06 + 0.012 * ((hour * 5) % 9)
+
+    def _interface(self, monkeypatch, broken_hour):
+        today = [
+            {
+                "total": self.FACTOR * self._epex(hour) + self.OFFSET,
+                "energy": 0.1,
+                "startsAt": (self.MIDNIGHT + timedelta(hours=hour)).isoformat(
+                    timespec="milliseconds"
+                ),
+                "currency": "EUR",
+            }
+            for hour in range(24)
+        ]
+        tibber = {
+            "data": {
+                "viewer": {
+                    "homes": [
+                        {
+                            "currentSubscription": {
+                                "priceInfo": {"today": today, "tomorrow": []}
+                            }
+                        }
+                    ]
+                }
+            }
+        }
+
+        # Spelled the way energyforecast.de answers: local time with an offset
+        # and milliseconds. One entry carries a stamp nothing can parse.
+        forecast = []
+        for hour in range(48):
+            start = self.MIDNIGHT + timedelta(hours=hour)
+            forecast.append(
+                {
+                    "start": (
+                        "n/a"
+                        if hour == broken_hour
+                        else start.isoformat(timespec="milliseconds")
+                    ),
+                    "end": (start + timedelta(hours=1)).isoformat(
+                        timespec="milliseconds"
+                    ),
+                    "price": self._epex(hour % 24),
+                    "price_origin": "market",
+                }
+            )
+
+        class Response:
+            """Stands in for both APIs; which one is decided by the URL."""
+
+            def __init__(self, payload):
+                self.payload = payload
+
+            def raise_for_status(self):
+                """The stub never fails."""
+
+            def json(self):
+                """The recorded payload."""
+                return self.payload
+
+        monkeypatch.setattr(
+            "src.interfaces.price_interface.requests.post",
+            lambda url, **_kwargs: Response(tibber),
+        )
+        monkeypatch.setattr(
+            "src.interfaces.price_interface.requests.get",
+            lambda url, **_kwargs: Response(forecast),
+        )
+        monkeypatch.setattr(
+            PriceInterface,
+            "_PriceInterface__start_update_service",
+            lambda self: None,
+        )
+        return PriceInterface(
+            {
+                "source": "tibber",
+                "token": "dummy",
+                "energyforecast_enabled": True,
+                "energyforecast_token": "test_token",
+                "energyforecast_market_zone": "DE-LU",
+            },
+            time_frame_base=3600,
+            timezone=_ONE_HOUR_EAST,
+        )
+
+    def test_the_price_update_survives_and_still_learns(self, monkeypatch, caplog):
+        """Broken inside today's hours: it drops out, the other 23 still teach."""
+        iface = self._interface(monkeypatch, broken_hour=3)
+
+        with caplog.at_level("INFO"):
+            iface.update_prices(48, start_time=self.MIDNIGHT)
+
+        prices = iface.get_current_prices()
+        assert len(prices) == 48
+        assert iface.get_forecast_metadata()["forecast_type"] == "smart_forecast"
+        expected = [
+            (self.FACTOR * self._epex(hour % 24) + self.OFFSET) / 1000
+            for hour in range(24, 48)
+        ]
+        assert prices[24:] == pytest.approx(expected, rel=1e-6)
+        # 24 hours sent, one of them unreadable.
+        assert "23 overlapping slots found" in caplog.text
+
+    def test_a_broken_stamp_in_the_tail_costs_the_forecast_but_not_the_run(
+        self, monkeypatch, caplog
+    ):
+        """Broken among tomorrow's hours: one price short, so the set is refused.
+
+        The prediction is taken whole or not at all - a 23-value tail would be
+        padded out by the caller and nobody could tell which hour was invented.
+        Prices are still written, from the next fallback.
+        """
+        iface = self._interface(monkeypatch, broken_hour=30)
+
+        with caplog.at_level("INFO"):
+            iface.update_prices(48, start_time=self.MIDNIGHT)
+
+        prices = iface.get_current_prices()
+        assert len(prices) == 48
+        assert iface.get_forecast_metadata()["forecast_type"] != "smart_forecast"
+        assert "Insufficient future prices from energyforecast" in caplog.text
+
+
 def test_tibber_energyforecast_fallback_enabled(monkeypatch):
-    """Test Tibber with energyforecast smart price prediction (tomorrow missing)."""
-    # Simulate Tibber response with only today (no tomorrow)
+    """Tibber has a short day; energyforecast fills the rest from what it learned.
+
+    The data hides the relationship ``total = 1.19 * epex + 0.26``, so the test
+    can say what the prediction has to come out as instead of only counting
+    values. Eight known hours is just over the six-hour minimum the learning
+    asks for.
+
+    Both sides are spelled the way the services spell them: Tibber's
+    ``startsAt`` and energyforecast's ``start`` are local time with an offset
+    and milliseconds.
+    """
+    factor, offset = 1.19, 0.26
+    midnight = datetime(2025, 10, 20, 0, tzinfo=timezone.utc)
+
+    def epex(hour):
+        """EUR/kWh, a curve with a slope for the regression to find."""
+        return 0.06 + 0.012 * ((hour * 5) % 9)
+
     today = [
         {
-            "total": 250 + i * 10,  # 25.0, 26.0, 27.0, 28.0 ct/kWh
+            "total": factor * epex(hour) + offset,
             "energy": 0.1,
-            "startsAt": f"2025-10-20T{i:02d}:00:00.000Z",
+            "startsAt": (midnight + timedelta(hours=hour)).isoformat(
+                timespec="milliseconds"
+            ),
             "currency": "EUR",
         }
-        for i in range(4)
+        for hour in range(8)
     ]
     tibber_response = {
         "data": {
@@ -654,17 +1133,22 @@ def test_tibber_energyforecast_fallback_enabled(monkeypatch):
         }
     }
 
-    # Simulate energyforecast response (EPEX spot prices)
-    energyforecast_data = {
-        "data": [
-            {
-                "start": f"2025-10-20T{i:02d}:00:00.000Z",
-                "end": f"2025-10-20T{i+1:02d}:00:00.000Z",
-                "price_ct_per_kwh": 10.0 + i,
-            }
-            for i in range(8)  # 0-7 hours
-        ]
-    }
+    # A plain list of entries with a "price" in EUR/kWh - the shape the API
+    # answers with. A dict, or a differently named price, is discarded before
+    # the learning ever runs.
+    energyforecast_data = [
+        {
+            "start": (midnight + timedelta(hours=hour)).isoformat(
+                timespec="milliseconds"
+            ),
+            "end": (midnight + timedelta(hours=hour + 1)).isoformat(
+                timespec="milliseconds"
+            ),
+            "price": epex(hour),
+            "price_origin": "market",
+        }
+        for hour in range(48)
+    ]
 
     def fake_post(url, headers=None, json=None, timeout=None):
         """Mock both Tibber and energyforecast API calls."""
@@ -676,9 +1160,7 @@ def test_tibber_energyforecast_fallback_enabled(monkeypatch):
             def json(self):
                 if "tibber" in url:
                     return tibber_response
-                elif "energyforecast" in url:
-                    return energyforecast_data
-                return {}
+                return energyforecast_data
 
         return R()
 
@@ -702,16 +1184,19 @@ def test_tibber_energyforecast_fallback_enabled(monkeypatch):
         time_frame_base=3600,
         timezone=timezone.utc,
     )
-    price_interface.update_prices(
-        8, start_time=datetime(2025, 10, 20, 0, tzinfo=timezone.utc)
-    )
+    price_interface.update_prices(24, start_time=midnight)
 
     prices = price_interface.get_current_prices()
-    # First 4 hours should be Tibber prices
-    assert prices[0] == pytest.approx(0.250, rel=1e-9)  # 25.0 ct/kWh
-    assert prices[1] == pytest.approx(0.260, rel=1e-9)  # 26.0 ct/kWh
-    # Hours 4-7 should be populated by energyforecast prediction (not simple repetition)
-    assert len(prices) == 8
+    assert len(prices) == 24
+    # The eight hours Tibber sent, unchanged.
+    assert prices[0] == pytest.approx((factor * epex(0) + offset) / 1000, rel=1e-9)
+    assert prices[7] == pytest.approx((factor * epex(7) + offset) / 1000, rel=1e-9)
+
+    metadata = price_interface.get_forecast_metadata()
+    assert metadata["forecast_type"] == "smart_forecast"
+    assert metadata["forecast_source"] == "energyforecast.de"
+    expected = [(factor * epex(hour) + offset) / 1000 for hour in range(8, 24)]
+    assert prices[8:] == pytest.approx(expected, rel=1e-6)
 
 
 def test_tibber_energyforecast_disabled(monkeypatch):
@@ -871,6 +1356,10 @@ def test_smartenergy_at_energyforecast_disabled(monkeypatch):
     price_interface = PriceInterface(
         {
             "source": "smartenergy_at",
+            # Not a typo in spite of the name: the SmartEnergy path only reaches
+            # the energyforecast fallback when tgt_duration exceeds the 24 hourly
+            # values it always builds, and this scenario asks for 8. Turning the
+            # option on here would change nothing but the config dump.
             "energyforecast_enabled": False,
         },
         time_frame_base=3600,
@@ -1022,17 +1511,24 @@ def test_energyforecast_config_validation():
     monkeypatch_instance.undo()
 
 
-def test_energyforecast_insufficient_overlap(monkeypatch):
-    """Test energyforecast prediction with insufficient overlapping data."""
-    # Only 2 hours of overlap (less than MIN_OVERLAP_HOURS=6)
+def test_energyforecast_insufficient_overlap(monkeypatch, caplog):
+    """Two known hours is under the six the learning asks for, so it declines.
+
+    A regression through two points always fits perfectly and says nothing
+    about tomorrow, which is what the minimum is there to prevent. Prices are
+    still written - the next fallback takes over.
+    """
+    midnight = datetime(2025, 10, 20, 0, tzinfo=timezone.utc)
     today = [
         {
-            "total": 250,
+            "total": 0.25,
             "energy": 0.1,
-            "startsAt": f"2025-10-20T{i:02d}:00:00.000Z",
+            "startsAt": (midnight + timedelta(hours=hour)).isoformat(
+                timespec="milliseconds"
+            ),
             "currency": "EUR",
         }
-        for i in range(2)
+        for hour in range(2)
     ]
     tibber_response = {
         "data": {
@@ -1048,16 +1544,19 @@ def test_energyforecast_insufficient_overlap(monkeypatch):
         }
     }
 
-    energyforecast_data = {
-        "data": [
-            {
-                "start": f"2025-10-20T{i:02d}:00:00.000Z",
-                "end": f"2025-10-20T{i+1:02d}:00:00.000Z",
-                "price_ct_per_kwh": 10.0,
-            }
-            for i in range(4)
-        ]
-    }
+    energyforecast_data = [
+        {
+            "start": (midnight + timedelta(hours=hour)).isoformat(
+                timespec="milliseconds"
+            ),
+            "end": (midnight + timedelta(hours=hour + 1)).isoformat(
+                timespec="milliseconds"
+            ),
+            "price": 0.10,
+            "price_origin": "market",
+        }
+        for hour in range(48)
+    ]
 
     def fake_post(url, headers=None, json=None, timeout=None):
         class R:
@@ -1067,9 +1566,7 @@ def test_energyforecast_insufficient_overlap(monkeypatch):
             def json(self):
                 if "tibber" in url:
                     return tibber_response
-                elif "energyforecast" in url:
-                    return energyforecast_data
-                return {}
+                return energyforecast_data
 
         return R()
 
@@ -1094,9 +1591,10 @@ def test_energyforecast_insufficient_overlap(monkeypatch):
         timezone=timezone.utc,
     )
 
-    # Should handle gracefully (fallback to simple repetition when insufficient overlap)
-    price_interface.update_prices(
-        4, start_time=datetime(2025, 10, 20, 0, tzinfo=timezone.utc)
-    )
+    with caplog.at_level("WARNING"):
+        price_interface.update_prices(4, start_time=midnight)
+
     prices = price_interface.get_current_prices()
     assert len(prices) == 4
+    assert "Insufficient overlap for learning" in caplog.text
+    assert price_interface.get_forecast_metadata()["forecast_type"] != "smart_forecast"

@@ -46,6 +46,11 @@ CHARGING_MODE_PRIORITY = {
 # EVCC >= this version replaced loadpoint modes "pv"/"minpv" with "smart" + "alwaysCharge"
 NEW_MODE_API_MIN_VERSION = "0.316.0"
 
+# EVCC >= this version renamed battery mode "hold" to "holddischarge" and rejects the old name
+HOLDDISCHARGE_MIN_VERSION = "0.320.0"
+BATTERY_HOLD_MODE_NEW = "holddischarge"
+BATTERY_HOLD_MODE_LEGACY = "hold"
+
 # raw loadpoint mode values understood without translation
 LEGACY_MODES = ("off", "pv", "minpv", "now")
 
@@ -125,6 +130,8 @@ class EvccInterface:
         self.evcc_version = None  # Placeholder for EVCC version if needed
         self.uses_new_mode_labels = False  # True once smart/alwaysCharge scheme is detected
         self._unknown_modes_warned = set()  # avoid log spam for unrecognized mode values
+        # battery mode name for "avoid discharge"; unknown version -> assume current EVCC
+        self.battery_hold_mode = BATTERY_HOLD_MODE_NEW
 
         self.update_interval = update_interval
         self.on_charging_state_change = on_charging_state_change  # Store the callback
@@ -182,6 +189,7 @@ class EvccInterface:
                         self.evcc_version,
                     )
                 self.__update_uses_new_mode_labels_from_version()
+                self.__update_battery_hold_mode_from_version()
             return True
         except requests.exceptions.ConnectionError as e:
             logger.error(
@@ -218,6 +226,25 @@ class EvccInterface:
         except InvalidVersion:
             logger.warning(
                 "[EVCC] Unable to parse EVCC version '%s' for mode-scheme detection.",
+                self.evcc_version,
+            )
+
+    def __update_battery_hold_mode_from_version(self):
+        """
+        Picks the battery mode name for "avoid discharge" by comparing evcc_version to
+        HOLDDISCHARGE_MIN_VERSION. Unknown or unparsable versions keep the current choice;
+        a 400 from EVCC switches it at runtime.
+        """
+        if not self.evcc_version:
+            return
+        try:
+            if parse_version(self.evcc_version) >= parse_version(HOLDDISCHARGE_MIN_VERSION):
+                self.battery_hold_mode = BATTERY_HOLD_MODE_NEW
+            else:
+                self.battery_hold_mode = BATTERY_HOLD_MODE_LEGACY
+        except InvalidVersion:
+            logger.warning(
+                "[EVCC] Unable to parse EVCC version '%s' for battery mode detection.",
                 self.evcc_version,
             )
 
@@ -611,9 +638,28 @@ class EvccInterface:
         """
         Enables the external battery mode with AVOID DISCHARGE in the EVCC.
         """
-        evcc_url = self.url + "/api/batterymode/hold"
         try:
-            response = requests.post(evcc_url, timeout=6)
+            response = requests.post(
+                self.url + "/api/batterymode/" + self.battery_hold_mode, timeout=6
+            )
+            if response.status_code == 400:
+                # EVCC renamed "hold" to "holddischarge" in 0.320.0 - try the other name
+                other_mode = (
+                    BATTERY_HOLD_MODE_LEGACY
+                    if self.battery_hold_mode == BATTERY_HOLD_MODE_NEW
+                    else BATTERY_HOLD_MODE_NEW
+                )
+                retry = requests.post(
+                    self.url + "/api/batterymode/" + other_mode, timeout=6
+                )
+                if retry.ok:
+                    logger.info(
+                        "[EVCC] Battery mode '%s' rejected, using '%s' from now on.",
+                        self.battery_hold_mode,
+                        other_mode,
+                    )
+                    self.battery_hold_mode = other_mode
+                    response = retry
             response.raise_for_status()
             logger.debug(
                 "[EVCC] External battery mode set AVOID DISCHARGE. response: %s",

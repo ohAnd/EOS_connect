@@ -117,6 +117,27 @@ class TestFieldAliases:
         entries = normalize_entries(payload, BERLIN)
         assert entries[0]["value"] == 1.25
 
+    def test_helios_forecast_shape_is_accepted(self):
+        """Helios Forecast's `forecast` attribute: datetime/watts plus a P10/P90 band."""
+        payload = [
+            {
+                "datetime": "2026-09-12T14:00:00+02:00",
+                "watts": 3120.4,
+                "p10": 2610.0,
+                "p90": 3450.8,
+            },
+            {
+                "datetime": "2026-09-12T14:15:00+02:00",
+                "watts": 3038.1,
+                "p10": None,
+                "p90": None,
+            },
+        ]
+        entries = normalize_entries(payload, BERLIN)
+        assert [e["value"] for e in entries] == [3120.4, 3038.1]
+        assert entries[0]["start"].hour == 14 and entries[0]["start"].minute == 0
+        assert entries[0]["end"] == entries[1]["start"]
+
     def test_the_canonical_spelling_wins_over_an_alias(self):
         payload = [
             {

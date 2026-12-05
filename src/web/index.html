@@ -433,20 +433,25 @@
                 <div class="header"><i class="fa-solid fa-chart-column"></i> Optimization
                     <span class="header_notification" id="timestamp_next_run"
                         style="left: 10px;right: unset;">00:00:00</span>
-                    <span class="header_notification" id="mobileview_rotate"
-                        style="right: 6.0em; background-color: inherit;"
-                        title="Rotate your device to landscape for a better view">
-                        <i class="fa-solid fa-mobile-screen-button"></i> <i class="fa-solid fa-rotate"></i>
+                    <span class="header_actions">
+                        <span class="header_notification" id="mobileview_rotate"
+                            style="background-color: inherit;"
+                            title="Rotate your device to landscape for a better view">
+                            <i class="fa-solid fa-mobile-screen-button"></i> <i class="fa-solid fa-rotate"></i>
+                        </span>
+                        <span class="view-resolution" data-view="chart" role="group" aria-label="Resolution" hidden><button type="button" data-resolution="slot" title="One entry per 15 minutes"><span class="label-long">15 min</span><span class="label-short">15m</span></button><button type="button" data-resolution="hour" title="One entry per clock hour"><span class="label-long">1 h</span><span class="label-short">1h</span></button></span>
+                        <span class="header_notification" id="timestamp_last_run">00:00:00</span>
                     </span>
-                    <span class="header_notification" id="timestamp_last_run">00:00:00</span>
                 </div>
                 <div class="content">
                     <canvas id="energyChart"></canvas>
                 </div>
             </div>
             <div class="right-box">
-                <div class="header"><i class="fa-solid fa-calendar-days"></i><span id="load_schedule_header"> Schedule
-                        next 24 hours</span></div>
+                <div class="header header_with_actions"><span class="header_title"><i
+                            class="fa-solid fa-calendar-days"></i><span id="load_schedule_header"> Schedule
+                            next 24 hours</span></span>
+                    <span class="header_actions"><span class="view-resolution" data-view="schedule" role="group" aria-label="Resolution" hidden><button type="button" data-resolution="slot" title="One entry per 15 minutes"><span class="label-long">15 min</span><span class="label-short">15m</span></button><button type="button" data-resolution="hour" title="One entry per clock hour"><span class="label-long">1 h</span><span class="label-short">1h</span></button></span></span></div>
                 <div class="content">
                     <div id="discharge_scheduler" class="table">
                         <div class="table-header">
@@ -510,6 +515,8 @@
 
     <!-- Load JavaScript modules in correct order -->
     <script src="js/constants.js?v={{ asset_version }}"></script>
+    <script src="js/slots.js?v={{ asset_version }}"></script>
+    <script src="js/view_resolution.js?v={{ asset_version }}"></script>
     <script src="js/ui.js?v={{ asset_version }}"></script>
     <script src="js/data.js?v={{ asset_version }}"></script>
     <script src="js/bugreport.js?v={{ asset_version }}"></script>

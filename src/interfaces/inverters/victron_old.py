@@ -6,7 +6,6 @@ import hashlib
 # pylint: disable=duplicate-code
 
 logger = logging.getLogger("__main__").getChild("VictronModbus")
-logger.setLevel(logging.INFO)
 logger.info("[Inverter] Loading Victron Inverter")
 
 

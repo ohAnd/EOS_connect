@@ -60,6 +60,7 @@ from interfaces.state_source import (
 from interfaces.evcc_entities import connection_for, connections_from_section
 from loads import api as loads_api
 from loads import mqtt_topics as managed_load_topics
+from interfaces import mqtt_forecast_topics
 from loads.manager import ManagedLoadManager, ManagedLoadSources
 from config_web import ConfigWebModule
 
@@ -564,6 +565,8 @@ feed_in_config = {
     "data_path": price_config.get("feed_in_data_path", "attributes.data"),
     "data_token": price_config.get("feed_in_data_token", ""),
     "value_unit": price_config.get("feed_in_value_unit", "EUR/kWh"),
+    # Stromligning: 'supplierId' or 'supplierId/productId' (production agreement)
+    "token": price_config.get("feed_in_token", ""),
 }
 
 feed_in_price_interface = interface_factory.create_feed_in_price_interface(
@@ -867,6 +870,15 @@ if load_manager.enabled_ids():
 else:
     BOOT.skip("load_sensors", "no managed loads configured")
 
+# The plan as time series (#106): opt-in, a few kilobytes per series and run.
+PUBLISH_FORECAST_SERIES = bool(
+    config_manager.config["mqtt"].get("publish_forecast_series", False)
+)
+if PUBLISH_FORECAST_SERIES:
+    mqtt_interface.register_topics(
+        mqtt_forecast_topics.build_topics(price_interface.get_price_currency())
+    )
+
 
 # Callback functions for event handling
 def charging_state_callback(new_state):
@@ -1120,12 +1132,14 @@ last_managed_forecast = {}
 
 
 # summarize all date
-def create_optimize_request():
+def create_optimize_request(run_now=None):
     """
     Creates an optimization request payload for energy management systems.
 
     Args:
-        api_version (str): The API version to use for the request. Defaults to "new".
+        run_now (datetime): The instant the run is asked for. The backend counts
+            the run's slots from the same instant, so the in-progress slot
+            discounted here is the one it plans first.
 
     Returns:
         dict: A dictionary containing the payload for the optimization request.
@@ -1166,6 +1180,9 @@ def create_optimize_request():
         einspeiseverguetung_euro_pro_wh = (
             feed_in_price_interface.get_current_feedin_prices()
         )
+        feed_in_price_interface.check_currency_match(
+            price_interface.src, price_interface.get_price_currency()
+        )
         slots_per_hour = 3600 // time_frame_base
         gesamtlast = load_interface.get_load_profile(EOS_TGT_DURATION * slots_per_hour)
         # Managed loads join the household profile here, and nowhere else. Applied
@@ -1179,7 +1196,7 @@ def create_optimize_request():
             "source", "eos_server"
         )
         if eos_source_for_scale in ("evopt", "local_evopt"):
-            now = datetime.now(time_zone)
+            now = run_now or datetime.now(time_zone)
             # Absolute seconds since true local midnight: the arrays indexed
             # below are midnight-anchored, and the wall clock sits one slot off
             # against them for ~21 hours after each DST transition. The modulo
@@ -1228,40 +1245,21 @@ def create_optimize_request():
         }
 
     def get_pv_akku_data():
-        # Use dynamic max charge power if charging curve is enabled, otherwise use fixed value
-        # This ensures EVopt receives realistic charging limits based on current SOC
-        current_dynamic_max = battery_interface.get_max_charge_power()
-        config_fixed_max = config_manager.config["battery"]["max_charge_power_w"]
-        is_dynamic = config_manager.config["battery"].get(
-            "charging_curve_enabled", True
-        )
+        # Every optimizer gets the fixed limit, never the charging curve's current value.
+        # EOS and EVopt take one scalar for all 48 hours, and both use it as the
+        # discharge limit as well: the curve's value at a nearly full battery (0.05 C)
+        # capped the planned discharge at a few hundred watts (#355). The curve still
+        # limits real charging - the control loop caps every setpoint with
+        # get_max_charge_power() - and local_evopt applies it slot by slot in its plan
+        # (see OptimizationInterface.optimize).
+        max_charge_power = config_manager.config["battery"]["max_charge_power_w"]
 
-        if is_dynamic and current_dynamic_max > 0:
-            max_charge_power = current_dynamic_max
-            source_label = "dynamic"
-        elif is_dynamic and current_dynamic_max == 0:
-            # Battery data not yet available (first run or fetch failed); fall back to
-            # configured value so the optimizer gets a meaningful charge limit instead of 0.
-            max_charge_power = config_fixed_max
-            source_label = "dynamic_fallback_to_fixed"
-            logger.warning(
-                "[CHARGE_DEMAND] Dynamic max_charge_power is 0 (battery data not yet "
-                "fetched); using configured fixed value %s W for this optimization run.",
-                config_fixed_max,
-            )
-        else:
-            max_charge_power = config_fixed_max
-            source_label = "fixed"
-
-        # Debug logging for charge demand tracking
         logger.info(
             "[CHARGE_DEMAND] Optimizer request preparation: max_charge_power=%s W "
-            "(source=%s, dynamic_max=%s, config_fixed=%s, charging_curve_enabled=%s)",
+            "(fixed; current charging curve value=%s W, charging_curve_enabled=%s)",
             max_charge_power,
-            source_label,
-            current_dynamic_max,
-            config_fixed_max,
-            is_dynamic,
+            battery_interface.get_max_charge_power(),
+            config_manager.config["battery"].get("charging_curve_enabled", True),
         )
 
         # Store this value in base_control so it can use the same value when
@@ -1298,6 +1296,15 @@ def create_optimize_request():
         wechselrichter_object = {
             "max_power_wh": config_manager.config["inverter"]["max_pv_charge_rate"],
         }
+        # The grid charge rate caps the planned grid charge on its own, apart from the
+        # battery's limit, which still holds for PV charging (#390). Left out at 0:
+        # EOS reads 0 as "no AC charging at all". The EOS backend drops the key for a
+        # server that does not know it.
+        max_grid_charge_rate = config_manager.config["inverter"].get(
+            "max_grid_charge_rate", 0
+        )
+        if max_grid_charge_rate and max_grid_charge_rate > 0:
+            wechselrichter_object["max_ac_charge_power_w"] = max_grid_charge_rate
         if eos_interface.is_eos_version_at_least("0.0.2"):
             wechselrichter_object = {
                 "device_id": "inverter1",
@@ -1374,13 +1381,16 @@ def appliance_start_datetime():
     """The absolute instant washingstart names, or None when there is none.
 
     washingstart is a slot index into the 48-hour midnight-anchored arrays, so
-    it reaches 47 - anything from 24 up is TOMORROW.
+    it reaches 47 - anything from 24 up is TOMORROW. It counts from the midnight
+    of the response it came with, not from today's: between midnight and the
+    next run that is yesterday, and counting from today put the start a day late.
     """
     slot = eos_interface.get_home_appliance_start_hour()
     if not isinstance(slot, int) or isinstance(slot, bool) or slot < 0:
         return None
+    anchor = eos_interface.get_plan_anchor() or local_midnight(time_zone)
     # astimezone() re-normalizes the pytz offset across a DST transition.
-    return (local_midnight(time_zone) + timedelta(hours=slot)).astimezone(time_zone)
+    return (anchor + timedelta(hours=slot)).astimezone(time_zone)
 
 
 def appliance_start_clock_hour():
@@ -1730,8 +1740,11 @@ class OptimizationScheduler:
         if getattr(eos_interface, "schedules_managed_loads", False):
             managed_records = load_manager.schedulable()
 
-        # create optimize request
-        json_optimize_input = create_optimize_request()
+        # One instant for the whole run: the request is built for it and the backend
+        # counts its slots from it. The answer comes back later - often in the next
+        # slot, once a night on the next day - and rebase_response moves it there.
+        run_now = datetime.now(time_zone)
+        json_optimize_input = create_optimize_request(run_now)
         self.__set_state_request()
 
         with open(
@@ -1742,15 +1755,20 @@ class OptimizationScheduler:
         mqtt_interface.update_publish_topics(
             {"optimization/state": {"value": self.get_current_state()["request_state"]}}
         )
+        # The charging curve at today's battery temperature; None when it is disabled.
+        # Only the built-in optimizer uses it - see get_pv_akku_data for the others.
+        charge_curve = battery_interface.charge_curve_for_planning()
         if managed_records is not None:
             optimized_response, avg_runtime = eos_interface.optimize(
                 json_optimize_input,
                 managed_loads=managed_records,
                 managed_load_budget_w=load_manager.max_power_w,
+                charge_power_limit=charge_curve,
+                run_now=run_now,
             )
         else:
             optimized_response, avg_runtime = eos_interface.optimize(
-                json_optimize_input
+                json_optimize_input, charge_power_limit=charge_curve, run_now=run_now
             )
         # Store the runtime for use in sleep calculation (defensive against None)
         try:
@@ -1771,21 +1789,32 @@ class OptimizationScheduler:
                 e,
             )
             self._last_avg_runtime = 120
+        # A schedule only arrives when a run ends, so how long runs take is part of
+        # the gap between two schedules the load manager has to tolerate.
+        load_manager.scheduler_runtime = self._last_avg_runtime
 
-        json_optimize_input["timestamp"] = datetime.now(time_zone).isoformat()
+        # Put the response on the grid of now before anything reads it: it was
+        # planned for run_now, which is often a slot - or a day - behind. This also
+        # stamps `anchor` and `current_slot`, which the UI and MQTT align with.
+        response_now = datetime.now(time_zone)
+        eos_interface.rebase_response(optimized_response, response_now)
+        # Read the control data before anything is serialized: when a run ends just
+        # before the slot it was planned from, this writes the kept values back into
+        # the response, so the stored JSON, the chart and MQTT show what is applied.
+        (
+            ac_charge_demand,
+            dc_charge_demand,
+            discharge_allowed,
+            error,
+            dyn_override_array,
+        ) = eos_interface.examine_response_to_control_data(optimized_response)
+
+        # When the request was built for, not when the answer arrived.
+        json_optimize_input["timestamp"] = run_now.isoformat()
         self.last_request_response["request"] = json.dumps(
             json_optimize_input, indent=4
         )
-        response_now = datetime.now(time_zone)
-        response_anchor = local_midnight(time_zone, response_now)
         optimized_response["timestamp"] = response_now.isoformat()
-        # The absolute slot this response was produced in, plus the grid anchor
-        # it counts from - the UI aligns the midnight-anchored arrays with
-        # these instead of re-deriving a slot from a browser clock.
-        optimized_response["current_slot"] = (
-            int((response_now - response_anchor).total_seconds()) // time_frame_base
-        )
-        optimized_response["anchor"] = response_anchor.isoformat()
         # The managed loads that are part of `gesamtlast` rather than something the
         # solver placed. Attached here, after the request went out, because it is ours
         # alone: an EOS server validates what it is posted and would reject the key.
@@ -1808,14 +1837,6 @@ class OptimizationScheduler:
             base_path + "/json/optimize_response.json", "w", encoding="utf-8"
         ) as file:
             json.dump(optimized_response, file, indent=4)
-        # +++++++++
-        (
-            ac_charge_demand,
-            dc_charge_demand,
-            discharge_allowed,
-            error,
-            dyn_override_array,
-        ) = eos_interface.examine_response_to_control_data(optimized_response)
         # Settle each load's gate on what the optimizer decided, before anything else
         # acts on the response. A load the optimizer did not answer for keeps the plan
         # the managed-load module worked out on its own - which is why this runs
@@ -1826,12 +1847,22 @@ class OptimizationScheduler:
             load_manager.adopt_schedules(
                 optimized_response.get("managed_loads") or {},
                 cost=optimized_response.get("managed_loads_cost"),
+                anchor=eos_interface.get_plan_anchor(),
             )
 
         if error is not True:
             setting_control_data(ac_charge_demand, dc_charge_demand, discharge_allowed)
             # Store the override array for API response
             self._last_dyn_override_array = dyn_override_array
+            if PUBLISH_FORECAST_SERIES:
+                mqtt_interface.update_publish_topics(
+                    mqtt_forecast_topics.build_values(
+                        optimized_response,
+                        json_optimize_input,
+                        time_frame_base,
+                        dyn_override_array,
+                    )
+                )
             # get recent evcc states
             base_control.set_current_evcc_charging_state(
                 evcc_interface.get_charging_state()
@@ -2094,6 +2125,9 @@ with BOOT.step("scheduler"):
     # shorter than the optimizer's cadence had the fallback planner publishing into
     # the household forecast on top of a solver that was merely about to run.
     load_manager.scheduler_interval = optimization_scheduler.update_interval
+    # The built-in solver keeps its runs to a share of the same cadence: a plan that
+    # takes longer than the interval arrives stale and leaves loads unscheduled.
+    eos_interface.set_scheduler_interval(optimization_scheduler.update_interval)
 
 
 def change_control_state():
@@ -2170,6 +2204,10 @@ def change_control_state():
             "battery/dyn_max_charge_power": {
                 "value": battery_interface.get_max_charge_power()
             },
+            "battery/stored_energy_price": {
+                "value": battery_interface.get_price_ct_per_kwh()
+            },
+            "battery/pv_share": {"value": battery_interface.get_pv_share()},
             "battery/soc_min": {"value": battery_interface.get_min_soc()},
             "battery/soc_max": {"value": battery_interface.get_max_soc()},
             "status": {"value": "online"},

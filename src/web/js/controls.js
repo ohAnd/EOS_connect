@@ -791,7 +791,7 @@ class ControlsManager {
             // The manager plans in absolute slots since the server's local
             // midnight; the live index comes from the controls payload rather
             // than the browser clock.
-            const currentSlot = ChartManager.payloadSlot(
+            const currentSlot = Slots.payloadSlot(
                 data_controls, slotSeconds, new Date()
             );
 
@@ -919,11 +919,44 @@ class ControlsManager {
             </div>
             ${this._managedLoadEnergy(load, detail, scheduled)}
             ${this._managedLoadFacts(load, detail, model, release, 'core', drawn)}
-            ${this._managedLoadPlanStrip(load.plan || [], slotSeconds, currentSlot,
+            ${this._managedLoadPlanStrip(load.plan || [], slotSeconds,
+                                          this._planSlot(load, slotSeconds, currentSlot),
                                           load.plan_reasons || [], load.ambient_series,
-                                          load.water_series, detail)}
+                                          load.water_series, detail,
+                                          this._planGrid(load))}
             ${this._managedLoadWorkings(load, detail, model, release, counter)}
         </div>`;
+    }
+
+    /**
+     * The grid a load's plan counts from, as a payload Slots.slotStartTime reads.
+     *
+     * A plan is indexed from the midnight of the cycle that made it. Between midnight
+     * and the next cycle that is yesterday, and drawing it against today's midnight put
+     * every bar - and the "now" marker - a day off.
+     *
+     * @param {Object} load - An entry from GET /api/managed_loads
+     * @returns {Object} A payload with the plan's anchor, or the controls payload
+     */
+    _planGrid(load) {
+        return load && load.plan_anchor ? { anchor: load.plan_anchor } : data_controls;
+    }
+
+    /**
+     * The slot happening now, counted on the load's plan grid.
+     *
+     * @param {Object} load - An entry from GET /api/managed_loads
+     * @param {number} slotSeconds - Seconds per slot
+     * @param {number} currentSlot - The current slot on the controls payload's grid
+     * @returns {number} The same moment as an index into ``load.plan``
+     */
+    _planSlot(load, slotSeconds, currentSlot) {
+        const planAnchor = Date.parse(load && load.plan_anchor);
+        const liveAnchor = Date.parse(data_controls && data_controls.anchor);
+        if (Number.isNaN(planAnchor) || Number.isNaN(liveAnchor)) {
+            return currentSlot;
+        }
+        return currentSlot + Math.round((liveAnchor - planAnchor) / (slotSeconds * 1000));
     }
 
     /**
@@ -1425,17 +1458,18 @@ class ControlsManager {
      * when", which is the question you have once you are deciding whether the plan is
      * sensible.
      *
-     * @param {number[]} plan - Wh per slot, starting at local midnight today
+     * @param {number[]} plan - Wh per slot, starting at the plan's local midnight
      * @param {number} slotSeconds - Seconds per slot
      * @param {number} currentSlot - Index of the slot happening now
      * @param {string[]} slotReasons - Why each slot carries no energy, if known
      * @param {object} [ambient] - Forecast as retrieved and as used, for outdoor loads
      * @param {object} [water] - Store temperature so far and as projected
      * @param {object} [detail] - Model detail, for the current values on the captions
+     * @param {object} [grid] - Payload whose anchor slot 0 counts from; see _planGrid
      * @returns {string} Strip HTML, or "" when nothing is planned
      */
     _managedLoadPlanStrip(plan, slotSeconds, currentSlot, slotReasons = [], ambient = null,
-                          water = null, detail = {}) {
+                          water = null, detail = {}, grid = data_controls) {
         if (!plan.length) {
             return '';
         }
@@ -1450,15 +1484,13 @@ class ControlsManager {
             return '';
         }
 
-        const slotsPerHour = Math.max(1, Math.round(3600 / slotSeconds));
-        const slotsPerDay = 24 * slotsPerHour;
+        const slotsPerHour = Slots.slotsPerHour(slotSeconds);
+        const slotsPerDay = Slots.slotsPerDay(slotSeconds);
 
-        // Slot 0 is the server's local midnight today, by the same convention
-        // the optimizer array uses - taken from the controls payload's anchor,
-        // with the browser's midnight as the legacy fallback.
-        const slotStart = i => ChartManager.slotStartTime(
-            data_controls, i, slotSeconds
-        );
+        // Slot 0 is the local midnight the plan counts from - the anchor of the
+        // cycle that made it, which past midnight is yesterday's until the next
+        // cycle. The browser's midnight stays the legacy fallback.
+        const slotStart = i => Slots.slotStartTime(grid, i, slotSeconds);
 
         const hhmm = d => d.toLocaleTimeString(navigator.language,
             { hour: '2-digit', minute: '2-digit' });

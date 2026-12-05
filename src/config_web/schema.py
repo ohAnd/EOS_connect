@@ -112,6 +112,7 @@ MANAGED_LOAD_TYPES = [
     "sauna",
     "hot_water_tank",
     "buffer_tank",
+    "space_heating",
     "external_contingent",
     "external_profile",
 ]
@@ -122,6 +123,21 @@ MANAGED_LOAD_THERMAL_TYPES = [
     "sauna",
     "hot_water_tank",
     "buffer_tank",
+    "space_heating",
+]
+
+# Types whose physical starting values are derived from a description of the building
+# (living area, construction, insulation) rather than entered directly.
+MANAGED_LOAD_BUILDING_TYPES = ["space_heating"]
+MANAGED_LOAD_CONSTRUCTIONS = ["massive", "light"]
+MANAGED_LOAD_EMITTERS = ["floor", "radiators"]
+MANAGED_LOAD_BUILDING_FORMS = ["detached", "semi_detached", "terraced", "apartment"]
+MANAGED_LOAD_INSULATION = [
+    "before_1979",
+    "1979_1994",
+    "1995_2015",
+    "renovated",
+    "new_build",
 ]
 
 # Types the planner and the release gate apply to - everything except a pushed profile,
@@ -143,6 +159,13 @@ MANAGED_LOAD_COVER_TYPES = ["pool_heatpump"]
 
 # Placement strategies offered to the user.
 MANAGED_LOAD_STRATEGIES = ["combined", "cheapest_slots", "pv_surplus"]
+
+# Where a load's per-slot efficiency comes from. Mirrors ``loads.efficiency.SOURCES``.
+MANAGED_LOAD_EFFICIENCY_SOURCES = ["off", "cop", "ambient", "pushed"]
+MANAGED_LOAD_EFFICIENCY_REFERENCES = ["warmest", "coolest"]
+
+# How a heated store is planned. Mirrors ``loads.models.thermal.PLANNING_MODES``.
+MANAGED_LOAD_PLANNING_MODES = ["energy", "temperature"]
 
 
 @dataclass
@@ -824,7 +847,11 @@ _ALL_FIELDS: list[FieldDef] = [
         default=180,
         section="eos",
         level="standard",
-        description="Timeout for optimization requests in seconds",
+        description=(
+            "Timeout for optimization requests in seconds. The built-in optimizer "
+            "spends at most 80 % of it solving, and never more than a quarter of "
+            "the optimization interval"
+        ),
         labels=[],
         help_url="config-optimizer.html#eos",
         validation={"min": 10, "max": 600},
@@ -945,13 +972,48 @@ _ALL_FIELDS: list[FieldDef] = [
         hot_reload=True,
     ),
     FieldDef(
+        key="eos.local_evopt_plan_stability_scope",
+        field_type="select",
+        default="managed_loads",
+        section="eos",
+        level="expert",
+        description="Which decisions are kept close to the previous run's plan, so "
+        "near-equal options do not flip from one cycle to the next",
+        help_url="config-optimizer.html#plan-stability",
+        validation={
+            "choices": [
+                "off",
+                "managed_loads",
+                "managed_loads_and_battery",
+            ]
+        },
+        depends_on={"eos.source": "local_evopt"},
+        display_group="Local Optimizer",
+        hot_reload=True,
+    ),
+    FieldDef(
+        key="eos.local_evopt_plan_stability_weight",
+        field_type="float",
+        default=0.25,
+        section="eos",
+        level="expert",
+        description="Cost of changing the plan, as a fraction of the mean import "
+        "price per kWh moved (0 = off)",
+        help_url="config-optimizer.html#plan-stability",
+        validation={"min": 0, "max": 2},
+        depends_on={"eos.source": "local_evopt"},
+        display_group="Local Optimizer",
+        hot_reload=True,
+    ),
+    FieldDef(
         key="eos.local_evopt_max_grid_import_w",
         field_type="int",
         default=0,
         section="eos",
         level="expert",
-        description="Maximum grid import power (0 = no limit, uses inverter limit). "
-        "Use for grid connection limits.",
+        description="Maximum grid import power in W, for a limited grid connection "
+        "(0 = no limit). Grid charging is capped separately by "
+        "inverter.max_grid_charge_rate.",
         help_url="config-optimizer.html#eos",
         validation={"min": 0, "max": 100000},
         depends_on={"eos.source": "local_evopt"},
@@ -991,7 +1053,11 @@ _ALL_FIELDS: list[FieldDef] = [
         default=0,
         section="eos",
         level="expert",
-        description="CBC solver time limit in seconds for built-in optimizer (0 = no limit)",
+        description=(
+            "CBC solver time limit in seconds for built-in optimizer, all solver runs "
+            "of one optimization together (0 = 80 % of the timeout). Never more than "
+            "a quarter of the optimization interval"
+        ),
         help_url="config-optimizer.html#eos",
         validation={"min": 0, "max": 600},
         depends_on={"eos.source": "local_evopt"},
@@ -1180,7 +1246,14 @@ _ALL_FIELDS: list[FieldDef] = [
         description="Source for feed-in (export) prices",
         help_url="config-price.html#price",
         validation={
-            "choices": ["fixed", "elpris_dk", "epex_spot", "evcc", "timeseries"]
+            "choices": [
+                "fixed",
+                "elpris_dk",
+                "epex_spot",
+                "evcc",
+                "timeseries",
+                "stromligning",
+            ]
         },
         hot_reload=True,
         display_group="Feed-In Price",
@@ -1211,6 +1284,21 @@ _ALL_FIELDS: list[FieldDef] = [
         display_group="Feed-In Price",
     ),
     FieldDef(
+        key="price.feed_in_token",
+        field_type="str",
+        default="",
+        section="price",
+        level="standard",
+        description=(
+            "Stromligning grid supplier ID, optionally followed by a production "
+            "agreement's product ID (supplierId or supplierId/productId)"
+        ),
+        help_url="config-price.html#price",
+        depends_on={"price.feed_in_source": ["stromligning"]},
+        hot_reload=True,
+        display_group="Feed-In Price",
+    ),
+    FieldDef(
         key="price.feed_in_static_adder",
         field_type="float",
         default=0.0,
@@ -1226,6 +1314,7 @@ _ALL_FIELDS: list[FieldDef] = [
                 "epex_spot": "Static adjustment to the EPEX Spot price in ct/kWh (e.g., +3.5 for transport costs)",
                 "evcc": "Static adjustment to the EVCC feed-in rate in ct/kWh",
                 "timeseries": "Static adjustment to the sourced feed-in price in ct/kWh",
+                "stromligning": "Static adjustment to the Stromligning sale price in øre/kWh",
             }
         },
         # Every feed-in source applies (price + adder) * multiplier, so the
@@ -1239,6 +1328,7 @@ _ALL_FIELDS: list[FieldDef] = [
                 "epex_spot",
                 "evcc",
                 "timeseries",
+                "stromligning",
             ]
         },
         hot_reload=True,
@@ -1260,6 +1350,7 @@ _ALL_FIELDS: list[FieldDef] = [
                 "epex_spot": "Multiplier on the EPEX Spot price (1.0 = no change, 1.05 = +5%)",
                 "evcc": "Multiplier on the EVCC feed-in rate (1.0 = no change)",
                 "timeseries": "Multiplier on the sourced feed-in price (1.0 = no change)",
+                "stromligning": "Multiplier on the Stromligning sale price (1.0 = no change)",
             }
         },
         depends_on={
@@ -1269,6 +1360,7 @@ _ALL_FIELDS: list[FieldDef] = [
                 "epex_spot",
                 "evcc",
                 "timeseries",
+                "stromligning",
             ]
         },
         hot_reload=True,
@@ -1289,6 +1381,7 @@ _ALL_FIELDS: list[FieldDef] = [
                 "epex_spot": "Clamp to 0 when market price (EPEX Spot) goes negative",
                 "evcc": "Clamp to 0 when the EVCC feed-in rate goes negative",
                 "timeseries": "Clamp to 0 when the sourced feed-in price goes negative",
+                "stromligning": "Clamp to 0 when the Stromligning sale price goes negative",
             }
         },
         depends_on={
@@ -1298,6 +1391,7 @@ _ALL_FIELDS: list[FieldDef] = [
                 "epex_spot",
                 "evcc",
                 "timeseries",
+                "stromligning",
             ]
         },
         hot_reload=True,
@@ -1462,7 +1556,11 @@ _ALL_FIELDS: list[FieldDef] = [
         default=True,
         section="battery",
         level="standard",
-        description="Enable charging curve for controlled charging power according to SOC",
+        description=(
+            "Reduce the charge power as the battery fills, by SOC and battery "
+            "temperature. Always limits real charging; the built-in optimizer "
+            "(local_evopt) also plans with it. Never limits discharging"
+        ),
         labels=["restart_required"],
         help_url="config-battery.html#battery",
         display_group="Charging",
@@ -1599,7 +1697,11 @@ _ALL_FIELDS: list[FieldDef] = [
         default="",
         section="battery",
         level="standard",
-        description="Sensor for load power in W. EVCC supplies its household history",
+        description=(
+            "Sensor for total household load in W, wallbox and managed loads "
+            "included — the same balance point PV and grid are measured at. "
+            "EVCC supplies its household history"
+        ),
         labels=["restart_required", "evcc_managed"],
         help_url="config-battery.html#battery-price",
         depends_on={"battery.price_calculation_enabled": [True]},
@@ -1611,7 +1713,10 @@ _ALL_FIELDS: list[FieldDef] = [
         default="",
         section="battery",
         level="standard",
-        description="Sensor for electricity price. EVCC supplies its persisted tariff slots",
+        description=(
+            "Sensor for the current grid import price, not a forecast. EVCC "
+            "supplies its persisted tariff slots"
+        ),
         labels=["restart_required", "evcc_managed"],
         help_url="config-battery.html#battery-price",
         depends_on={"battery.price_calculation_enabled": [True]},
@@ -2030,7 +2135,7 @@ _ALL_FIELDS: list[FieldDef] = [
         default=7,
         section="pv_autoscaling",
         level="standard",
-        description="How many days of measured PV yield to retain for scaling (1-14 days)",
+        description="How many complete past days of measured PV yield to keep for scaling, in addition to today (1-14 days)",
         help_url="config-solar.html#pv-autoscaling",
         validation={"min": 1, "max": 14},
         depends_on={"pv_autoscaling.enabled": [True]},
@@ -2249,8 +2354,10 @@ _ALL_FIELDS: list[FieldDef] = [
         section="inverter",
         level="standard",
         description=(
-            "Maximum inverter grid charge rate in W — not exposed by EVCC even "
-            "when EVCC controls the battery, so this stays manual"
+            "Maximum inverter grid charge rate in W — caps grid charging in the "
+            "plan (local_evopt, EOS server) and at the inverter; PV can charge on "
+            "top up to the battery limit. Not exposed by EVCC even when EVCC "
+            "controls the battery, so this stays manual"
         ),
         labels=["restart_required"],
         help_url="config-battery.html#inverter",
@@ -2429,6 +2536,21 @@ _ALL_FIELDS: list[FieldDef] = [
         },
         display_group="Home Assistant",
     ),
+    FieldDef(
+        key="mqtt.publish_forecast_series",
+        field_type="bool",
+        default=False,
+        section="mqtt",
+        level="expert",
+        description=(
+            "Publish the plan as time series (SOC, grid, load, PV, control, cost)"
+            " - one retained JSON message per series under eos_connect/forecast/"
+        ),
+        labels=["restart_required"],
+        help_url="config-system.html#mqtt",
+        depends_on={"mqtt.enabled": [True, "enabled"]},
+        display_group="Home Assistant",
+    ),
     # ===== SYSTEM (top-level settings) =====
     FieldDef(
         key="refresh_time",
@@ -2549,12 +2671,14 @@ _ALL_FIELDS: list[FieldDef] = [
         level="getting_started",
         description=(
             "What kind of load this is - it decides which settings apply. "
-            "Pool heat pump, sauna, hot water tank and buffer tank are heated stores "
-            "that EOS Connect schedules and releases itself. "
+            "Pool heat pump, sauna, hot water tank, buffer tank and space heating are "
+            "heated stores that EOS Connect schedules and releases itself - for space "
+            "heating the store is the house. "
             "External energy budget takes a "
             '"needs X Wh by then" push and schedules it. '
             "External load profile takes a ready-made profile and injects it as given, "
-            "with no release signal - use it for space heating or air conditioning"
+            "with no release signal - use it for air conditioning or anything planned "
+            "elsewhere"
         ),
         labels=["restart_required"],
         help_url="config-managed-loads.html#managed-load-profiles",
@@ -2604,6 +2728,24 @@ _ALL_FIELDS: list[FieldDef] = [
             ),
             "link": "data_source",
         },
+    ),
+    FieldDef(
+        key="managed_loads.heat_sensor",
+        field_type="sensor",
+        default="",
+        section="managed_loads",
+        level="standard",
+        description=(
+            "Optional heat meter: entity/item counting the heat the heat pump has "
+            "delivered, in kWh (a running total, as most heat pumps report it). With it "
+            "the efficiency (COP) is measured - heat out over electricity in - instead "
+            "of assumed. Leave empty if you have none; the efficiency then stays at "
+            "its starting value"
+        ),
+        labels=["restart_required"],
+        help_url="config-managed-loads.html#managed-loads-cop",
+        depends_on={"type": MANAGED_LOAD_THERMAL_TYPES},
+        display_group="Identity",
     ),
     FieldDef(
         key="managed_loads.replaces_sensor",
@@ -2658,6 +2800,92 @@ _ALL_FIELDS: list[FieldDef] = [
         help_url="config-managed-loads.html#managed-loads-operation",
         validation={"min": 1, "max": 999},
         display_group="Identity",
+    ),
+    # --- building (space heating) ---
+    FieldDef(
+        key="managed_loads.living_area_m2",
+        field_type="float",
+        default=150.0,
+        section="managed_loads",
+        level="getting_started",
+        description=(
+            "Heated living area in square metres. Together with the settings below it "
+            "gives the house's starting values - how much heat it stores and how fast "
+            "it loses it - which are then measured and corrected automatically"
+        ),
+        labels=["restart_required"],
+        help_url="config-managed-loads.html#managed-loads-building",
+        validation={"min": 10, "max": 2000},
+        depends_on={"type": MANAGED_LOAD_BUILDING_TYPES},
+        display_group="Building",
+    ),
+    FieldDef(
+        key="managed_loads.insulation",
+        field_type="select",
+        default="renovated",
+        section="managed_loads",
+        level="getting_started",
+        description=(
+            "How well the house is insulated: by the year it was built, or "
+            "'renovated' for an older house with insulated walls, roof and new "
+            "windows. Only the starting value of the losses depends on it"
+        ),
+        labels=["restart_required"],
+        help_url="config-managed-loads.html#managed-loads-building",
+        validation={"choices": MANAGED_LOAD_INSULATION},
+        depends_on={"type": MANAGED_LOAD_BUILDING_TYPES},
+        display_group="Building",
+    ),
+    FieldDef(
+        key="managed_loads.emitter",
+        field_type="select",
+        default="floor",
+        section="managed_loads",
+        level="getting_started",
+        description=(
+            "How the heat reaches the rooms: floor heating (low flow temperature, "
+            "efficient, slow) or radiators (higher flow temperature). Sets the starting "
+            "efficiency, and floor heating adds the screed to the stored heat"
+        ),
+        labels=["restart_required"],
+        help_url="config-managed-loads.html#managed-loads-building",
+        validation={"choices": MANAGED_LOAD_EMITTERS},
+        depends_on={"type": MANAGED_LOAD_BUILDING_TYPES},
+        display_group="Building",
+    ),
+    FieldDef(
+        key="managed_loads.construction",
+        field_type="select",
+        default="massive",
+        section="managed_loads",
+        level="standard",
+        description=(
+            "Masonry or concrete ('massive') stores about twice the heat of a timber "
+            "frame ('light'). When in doubt choose massive: guessing the house heavier "
+            "than it is costs far less than guessing it lighter"
+        ),
+        labels=["restart_required"],
+        help_url="config-managed-loads.html#managed-loads-building",
+        validation={"choices": MANAGED_LOAD_CONSTRUCTIONS},
+        depends_on={"type": MANAGED_LOAD_BUILDING_TYPES},
+        display_group="Building",
+    ),
+    FieldDef(
+        key="managed_loads.building_form",
+        field_type="select",
+        default="detached",
+        section="managed_loads",
+        level="standard",
+        description=(
+            "How much of the house faces outside: a detached house on all sides, a "
+            "terraced house on two, a flat often on one. Sets the starting value of "
+            "the surface that loses heat"
+        ),
+        labels=["restart_required"],
+        help_url="config-managed-loads.html#managed-loads-building",
+        validation={"choices": MANAGED_LOAD_BUILDING_FORMS},
+        depends_on={"type": MANAGED_LOAD_BUILDING_TYPES},
+        display_group="Building",
     ),
     # --- thermal ---
     FieldDef(
@@ -2740,7 +2968,9 @@ _ALL_FIELDS: list[FieldDef] = [
         level="standard",
         description=(
             "Stored volume in cubic metres. For a sauna this is a water-equivalent "
-            "that reproduces its heat-up time - the calibration corrects it over time"
+            "that reproduces its heat-up time - the calibration corrects it over time. "
+            "For space heating it is the house's water-equivalent, derived from the "
+            "living area - leave it empty unless you know better"
         ),
         labels=["restart_required"],
         help_url="config-managed-loads.html#managed-load-profiles",
@@ -2754,7 +2984,11 @@ _ALL_FIELDS: list[FieldDef] = [
         default=32.0,
         section="managed_loads",
         level="standard",
-        description="Surface losing heat, in square metres",
+        description=(
+            "Surface losing heat, in square metres. For space heating it is derived "
+            "from the living area and building form - leave it empty unless you know "
+            "the envelope area, e.g. from an energy certificate"
+        ),
         labels=["restart_required"],
         help_url="config-managed-loads.html#managed-load-profiles",
         validation={"min": 0.1, "max": 1000},
@@ -2894,6 +3128,114 @@ _ALL_FIELDS: list[FieldDef] = [
         hot_reload=True,
         help_url="config-managed-loads.html#managed-loads-operation",
         validation={"choices": MANAGED_LOAD_STRATEGIES},
+        depends_on={"type": MANAGED_LOAD_CONTINGENT_TYPES},
+        display_group="Operation",
+    ),
+    FieldDef(
+        key="managed_loads.planning_mode",
+        field_type="select",
+        default="energy",
+        section="managed_loads",
+        level="standard",
+        description=(
+            "How the store is planned. Energy works out an amount for the next two days "
+            "and places it in the cheapest hours. Temperature hands the store itself to "
+            "the built-in optimizer, which follows its temperature hour by hour inside "
+            "the band from target minus deadband to target plus storage headroom - so it "
+            "can heat ahead on cheap power, bank PV surplus and wait for a warmer hour "
+            "on its own. Temperature needs the built-in optimizer; with any other "
+            "backend the store is planned by energy"
+        ),
+        hot_reload=True,
+        help_url="config-managed-loads.html#managed-loads-temperature",
+        validation={"choices": MANAGED_LOAD_PLANNING_MODES},
+        depends_on={"type": MANAGED_LOAD_THERMAL_TYPES},
+        display_group="Operation",
+    ),
+    FieldDef(
+        key="managed_loads.storage_headroom_k",
+        field_type="float",
+        default=1.0,
+        section="managed_loads",
+        level="standard",
+        description=(
+            "When planned by temperature: how far above target the store may be heated "
+            "to bank cheap or free energy, in kelvin"
+        ),
+        hot_reload=True,
+        help_url="config-managed-loads.html#managed-loads-temperature",
+        validation={"min": 0, "max": 30},
+        depends_on={"type": MANAGED_LOAD_THERMAL_TYPES},
+        display_group="Operation",
+    ),
+    FieldDef(
+        key="managed_loads.exclusive_group",
+        field_type="str",
+        default="",
+        section="managed_loads",
+        level="standard",
+        description=(
+            "Loads that share one machine and cannot run at the same time - a heat pump "
+            "that heats the house and makes hot water. Give them the same name here and "
+            "they are never planned into the same slot. Leave empty for a load with an "
+            "appliance of its own"
+        ),
+        hot_reload=True,
+        help_url="config-managed-loads.html#managed-loads-exclusive",
+        validation={"pattern": "^[a-z0-9_]{0,32}$"},
+        depends_on={"type": MANAGED_LOAD_CONTINGENT_TYPES},
+        display_group="Operation",
+    ),
+    FieldDef(
+        key="managed_loads.efficiency_source",
+        field_type="select",
+        default="off",
+        section="managed_loads",
+        level="standard",
+        description=(
+            "Whether some hours do more with the same energy - a heat pump needs less "
+            "electricity when it is warmer outside. Off treats every hour alike. Cop "
+            "uses the load's own efficiency at each hour's air temperature (heated "
+            "stores). Ambient derives it from the outdoor forecast alone, for a load "
+            "with no model of its own. Pushed takes the 'efficiency' array sent with an "
+            "external energy budget"
+        ),
+        hot_reload=True,
+        help_url="config-managed-loads.html#managed-loads-efficiency",
+        validation={"choices": MANAGED_LOAD_EFFICIENCY_SOURCES},
+        depends_on={"type": MANAGED_LOAD_CONTINGENT_TYPES},
+        display_group="Operation",
+    ),
+    FieldDef(
+        key="managed_loads.efficiency_per_k",
+        field_type="float",
+        default=0.02,
+        section="managed_loads",
+        level="expert",
+        description=(
+            "For the ambient source: the share of efficiency lost per kelvin away from "
+            "the best hour. 0.02 is about what an air-source heat pump loses per kelvin "
+            "colder"
+        ),
+        hot_reload=True,
+        help_url="config-managed-loads.html#managed-loads-efficiency",
+        validation={"min": 0, "max": 0.2},
+        depends_on={"type": MANAGED_LOAD_CONTINGENT_TYPES},
+        display_group="Operation",
+    ),
+    FieldDef(
+        key="managed_loads.efficiency_reference",
+        field_type="select",
+        default="warmest",
+        section="managed_loads",
+        level="expert",
+        description=(
+            "For the ambient source: which hour is best. Warmest for heating, coolest "
+            "for cooling"
+        ),
+        hot_reload=True,
+        help_url="config-managed-loads.html#managed-loads-efficiency",
+        validation={"choices": MANAGED_LOAD_EFFICIENCY_REFERENCES},
         depends_on={"type": MANAGED_LOAD_CONTINGENT_TYPES},
         display_group="Operation",
     ),

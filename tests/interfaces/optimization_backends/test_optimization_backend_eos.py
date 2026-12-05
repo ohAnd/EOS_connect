@@ -1237,3 +1237,80 @@ class TestDSTHandling:
                 len(req["ems"][key]) == 192
             ), f"ems['{key}'] must remain 192 elements for EOS >= 0.1.0 in 15-min mode"
         assert len(req["temperature_forecast"]) == 192
+
+
+# ---------------------------------------------------------------------------
+# Plan start: the hour a run is expected to end in
+# ---------------------------------------------------------------------------
+
+
+class TestPlanStart:
+    """A run is planned from the hour it ends in, not the one it starts in."""
+
+    @staticmethod
+    def _backend(base_url, berlin_timezone, avg_runtime=58):
+        backend = TestDSTHandling._backend_no_net(base_url, 3600, berlin_timezone)
+        backend.last_optimization_runtimes = [avg_runtime] * 5
+        return backend
+
+    @pytest.mark.parametrize(
+        "started, expected_hour",
+        [
+            # The quarter-aligned run from the issue: started 03:59:01, ended
+            # 04:00:01. Planned from 03:00 it left nothing for 04:00.
+            ((3, 59, 1), 4),
+            # Ends a few seconds early - still the next hour (margin).
+            ((3, 58, 40), 4),
+            # A gap-fill run well inside the hour keeps its hour.
+            ((3, 55, 53), 3),
+            # start_hour cannot say "the hour after 23:00".
+            ((23, 59, 1), 23),
+        ],
+    )
+    def test_plan_starts_with_the_hour_the_run_ends_in(
+        self, base_url, berlin_timezone, started, expected_hour
+    ):
+        """The plan starts with the hour of the expected end, within the day."""
+        backend = self._backend(base_url, berlin_timezone)
+        now = berlin_timezone.localize(_real_datetime(2026, 11, 23, *started))
+
+        plan_start = backend._plan_start(now)
+
+        assert (plan_start.hour, plan_start.minute, plan_start.second) == (
+            expected_hour,
+            0,
+            0,
+        )
+        assert plan_start.date() == now.date()
+
+    def test_optimize_requests_and_reports_the_plan_start(
+        self, base_url, berlin_timezone
+    ):
+        """start_hour and the plan_start in the response name the same hour."""
+        backend = self._backend(base_url, berlin_timezone)
+        fixed_now = berlin_timezone.localize(_real_datetime(2026, 11, 23, 3, 59, 1))
+
+        class _MockDatetime(_real_datetime):
+            """Datetime subclass that returns a fixed 'now'."""
+
+            @classmethod
+            def now(cls, tz=None):
+                """Return the fixed time, optionally converted to *tz*."""
+                return fixed_now.astimezone(tz) if tz is not None else fixed_now
+
+        response = Mock()
+        response.json.return_value = {"ac_charge": [0.0] * 48}
+        with patch(
+            "src.interfaces.optimization_backends.optimization_backend_eos.datetime",
+            _MockDatetime,
+        ), patch(
+            "src.interfaces.optimization_backends.optimization_backend_eos.requests.post",
+            return_value=response,
+        ) as mock_post:
+            result, _ = backend.optimize({"ems": {}}, timeout=10)
+
+        assert mock_post.call_args.args[0].endswith("/optimize?start_hour=4")
+        assert result["plan_start"] == "2026-11-23T04:00:00+01:00"
+        # The grid the arrays are laid on: the request's midnight, result from 04:00.
+        assert result["plan_anchor"] == "2026-11-23T00:00:00+01:00"
+        assert result["plan_slot"] == 4

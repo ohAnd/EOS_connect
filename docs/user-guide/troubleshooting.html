@@ -254,6 +254,26 @@ KeyError: 0</code></pre>
                             <a href="config-solar.html#pv-forecast-sources">Who supplies the
                                 forecast</a>.</p>
 
+                        <h3 id="tb-forecast-outage">The forecast service is unreachable for hours</h3>
+                        <p><strong>Symptom:</strong> the internet connection or DNS of the host is
+                            down, and the log repeats every cycle:</p>
+                        <pre><code>[PV-IF] OpenMeteo Solar Forecast connection error: Cannot connect to host api.open-meteo.com:443
+[PV-IF] Using cached PV forecast due to API error: ...
+[PV-IF] Temperature forecast API failed - keeping the last fetched forecast (failure 3/24)</code></pre>
+                        <p><strong>What EOS Connect does:</strong> it keeps planning with the last
+                            forecasts it fetched. With several PV installations, each one that fails
+                            falls back to its own last curve, so the total stays what it was
+                            &mdash; also when only some of them fail. The outside-temperature
+                            forecast is held for as many failed attempts as the counter in the
+                            log line allows; after that the 15&nbsp;&deg;C placeholder is used, and
+                            managed loads with an outdoor sensor of their own switch to that
+                            sensor. A held curve is shifted at midnight, so it keeps describing
+                            the right day; one older than a day is replaced by the default.</p>
+                        <p><strong>Fix:</strong> restore the connection. The forecasts recover with
+                            the first successful fetch, and nothing in EOS Connect needs a reset: a
+                            forecast hour far above what the installed power can produce is left
+                            out of the PV auto-scaling factors.</p>
+
                         <h3 id="tb-pv-key">Forecast.Solar rejects the API key</h3>
                         <p><strong>Symptom:</strong> the PV forecast never updates and the log
                             repeats, once per cycle:</p>
@@ -267,6 +287,26 @@ KeyError: 0</code></pre>
                             coordinates: both sit in the request path, so the URL is masked before
                             it is logged. Log excerpts from this message are safe to paste into a
                             bug report.</p>
+
+                        <h3 id="tb-fronius-login">The Fronius inverter rejects the login</h3>
+                        <p><strong>Symptom:</strong> on startup the log shows three rejected
+                            logins in a row, then gives up:</p>
+                        <pre><code>[Inverter] Login -0- failed, Response: &lt;Response [401]&gt; | user=customer auth=SHA256 | challenge=Digest realm="Webinterface area", ...
+[Inverter] Login failed 3 times .. aborting
+[Inverter] Inverter rejects user/password (401). If the credentials are correct: a password
+  set before firmware 1.38.6 may still be stored in the old MD5 format. ...</code></pre>
+                        <p><strong>Fix:</strong> check user and password under <em>Settings
+                                &rsaquo; Inverter</em> first &mdash; EOS Connect uses the password
+                            exactly as entered, a space copied along with it included. If both are
+                            right, set the <code>customer</code> password once more in the
+                            inverter's own web interface under <em>Settings &rsaquo; User
+                                Management</em> and enter the new one in EOS Connect.</p>
+                        <p>From firmware 1.38.6 on, EOS Connect signs the login with SHA256 only.
+                            A password that was last set on older firmware can still be stored in
+                            the MD5 format on the inverter, and then never matches; setting it again
+                            stores it the current way. The challenge in the log line carries realm,
+                            algorithm and a one-time nonce, never the password, so the excerpt is
+                            safe to paste into a bug report.</p>
 
                         <h3 id="tb-evcc-price-partial">EVCC supplies only part of the day</h3>
                         <p><strong>What you see:</strong> with <code>price.source</code> set to
@@ -308,6 +348,29 @@ KeyError: 0</code></pre>
                             against the next one.</p>
                         <p><strong>Fix:</strong> update EOS Connect. After such a run the next one follows
                             at the usual interval.</p>
+
+                        <h3 id="tb-charge-gap-full-hour">Grid charging blinks on the full hour</h3>
+                        <p><strong>Symptom:</strong> with the Akkudoktor EOS server on its older
+                            <code>/optimize</code> endpoint (hourly slots), the AC charge demand drops right
+                            on the full hour and comes back a second or two later:</p>
+                        <pre><code>04:00:00 [BASE-CTRL] AC charge demand (Wh/slot) changed to 0.00
+04:00:01 [CHARGE_DEMAND] Optimizer response extraction: ac_charge[step=4] = 0.500 (50.0%) ...
+04:00:01 [Main] Inverter mode set to MODE CHARGE FROM GRID with 1500 W (_____|||||_____)</code></pre>
+                        <p><strong>Cause:</strong> this endpoint plans whole hours only, and assumes the hour
+                            it starts with is still fully ahead. EOS Connect therefore plans the run that is
+                            timed to end on the full hour from the new hour. That run usually finishes a
+                            moment after the hour; until it arrives, what the previous run planned for the
+                            new hour applies, and that run was still booking the remaining charge into the
+                            hour that was ending. A run that finishes a few seconds early leaves the running
+                            hour as the previous run decided, and logs
+                            <code>Run ended before the slot it was planned from</code>.</p>
+                        <p>The run that ends at midnight is the exception: <code>start_hour</code> cannot name
+                            the first hour of the next day, so it is planned from 23:00, and a charge running
+                            past midnight can pause until the next run.</p>
+                        <p><strong>What to do:</strong> nothing &mdash; the inverter follows the new plan
+                            within seconds. The <code>/v1/optimize</code> endpoint of current EOS builds,
+                            EVopt and the built-in optimizer plan only the part of the running slot that is
+                            left, and do not show this.</p>
 
                         <h3 id="tb-mqtt-stops">MQTT stops right after a start</h3>
                         <p><strong>Symptom:</strong> with managed loads configured, some starts leave

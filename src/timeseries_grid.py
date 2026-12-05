@@ -115,6 +115,38 @@ def local_midnight(tz, now=None):
     return naive.replace(tzinfo=tz, fold=0)
 
 
+def carry_to_anchor(values, from_anchor, to_anchor, slot_seconds):
+    """
+    A midnight-anchored series built at *from_anchor*, read from *to_anchor*.
+
+    Every forecast cache here is built for the local midnight of the moment it
+    was fetched, and handed out unchanged until the next fetch. Right after
+    midnight that is yesterday's grid: yesterday's 00:00 is read as today's,
+    today's real values sit where tomorrow should be, and tomorrow is missing.
+    This drops the slots of the day that ended and fills the end with the last
+    full day the series still holds - persistence, not zeros: a zero price reads
+    as free energy and a zero PV slot as "no sun", and the solver acts on both.
+
+    Returns ``(series, invented_from)``: the series, as long as *values*, and the
+    index from which it repeats rather than knows (None when nothing was
+    invented). *values* is returned as it is, with None, when the anchors agree,
+    when one is missing, or when nothing of it describes today any more.
+    """
+    values = list(values or [])
+    if not values or from_anchor is None or to_anchor is None:
+        return values, None
+    offset = int(round((to_anchor - from_anchor).total_seconds() / slot_seconds))
+    if offset <= 0 or offset >= len(values):
+        return values, None
+    rest = values[offset:]
+    day = int(round(86400 / slot_seconds))
+    pattern = rest[-day:] if len(rest) >= day else rest
+    filled = list(rest)
+    while len(filled) < len(values):
+        filled.extend(pattern[: len(values) - len(filled)])
+    return filled, len(rest)
+
+
 def place_on_grid(entries, anchor, slot_count, slot_seconds, kind):
     """
     Lay timestamped entries onto the slot grid by overlap.

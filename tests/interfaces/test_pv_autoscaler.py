@@ -28,11 +28,11 @@ class InMemoryPvYieldStore:
             "forecast_kwh": forecast_kwh,
         })
 
-    def purge_old_records(self, retention_days):
+    def purge_before(self, _oldest_local_date):
         # naive: keep all for test
         pass
 
-    def get_history_last_n_days(self, n):
+    def get_history_since(self, _oldest_local_date):
         return list(self.rows)
 
 
