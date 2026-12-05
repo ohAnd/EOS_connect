@@ -29,7 +29,7 @@ from log_handler import MemoryLogHandler
 from startup_validator import StartupValidator
 from interface_factory import InterfaceFactory
 from constants import CURRENCY_SYMBOL_MAP, CURRENCY_MINOR_UNIT_MAP
-from timeseries_grid import local_midnight
+from timeseries_grid import horizon_slots, local_midnight
 from interfaces.base_control import (
     BaseControl,
     calculate_tgt_dc_charge_power,
@@ -1167,6 +1167,11 @@ def create_optimize_request(run_now=None):
     def get_ems_data():
 
         pv_prognose_wh = pv_interface.get_current_pv_forecast()
+        if not pv_prognose_wh and not pv_interface.has_forecast_source():
+            # No PV configured: plan with none, rather than send an empty series no
+            # backend accepts. A source that has simply not delivered yet never
+            # gets here - the run loop waits for it (input_readiness).
+            pv_prognose_wh = [0.0] * horizon_slots(time_frame_base)
         strompreis_euro_pro_wh = price_interface.get_current_prices()
         # Use dynamic feed-in prices from FeedInPriceInterface instead of
         # constant PriceInterface value
