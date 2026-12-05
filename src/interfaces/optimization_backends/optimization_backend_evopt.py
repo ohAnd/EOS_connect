@@ -78,12 +78,40 @@ class EVOptBackend:
         self.max_grid_export_w = max_grid_export_w if max_grid_export_w else 10000
         self.last_optimization_runtimes = [0] * 5
         self.last_optimization_runtime_number = 0
+        # The instant the running optimization was asked for; None between runs.
+        self._run_now = None
 
-    def optimize(self, eos_request, timeout=180):
+    def _now(self):
+        """
+        The run's clock: the instant the current optimization was asked for.
+
+        One run reads the clock to rotate the request into solver slots and again,
+        seconds or minutes later, to put the answer back on the midnight grid. The
+        scheduler times a run to finish on a slot boundary, so those two reads
+        regularly fall in different slots - and every array came back one slot
+        late, the new slot planned with what the solver meant for the remainder
+        of the old one. Held for the length of a run, it makes both trips with
+        the same slot. Outside a run it is simply the current time.
+        """
+        run_now = getattr(self, "_run_now", None)
+        return run_now if run_now is not None else datetime.now(self.time_zone)
+
+    def optimize(self, eos_request, timeout=180, *, now=None):
         """
         Accepts EOS-format request, transforms to EVopt format, sends request,
         transforms response back to EOS-format, and returns (response_json, avg_runtime).
+
+        *now* is the instant the run was asked for; see ``_now``.
         """
+        self._run_now = None
+        self._run_now = now or self._now()
+        try:
+            return self._optimize(eos_request, timeout)
+        finally:
+            self._run_now = None
+
+    def _optimize(self, eos_request, timeout):
+        """One run, on the clock ``optimize`` fixed for it."""
         evopt_request, errors = self._transform_request_from_eos_to_evopt(eos_request)
         if errors:
             logger.error("[OPT-EVopt] Request transformation errors: %s", errors)
@@ -316,7 +344,7 @@ class EVOptBackend:
         except (TypeError, ValueError):
             price_accu_wh = 0.0
 
-        now = datetime.now(self.time_zone)
+        now = self._now()
         # Absolute slot since true local midnight - the EMS arrays are
         # midnight-anchored, and the wall clock is one slot off against them
         # for ~21 hours after each DST transition.
@@ -467,7 +495,7 @@ class EVOptBackend:
         # Compute dt series based on time_frame_base
         # Each entry corresponds to the time frame in seconds
         # first entry may be shorter to align with time_frame_base
-        now = datetime.now(self.time_zone)
+        now = self._now()
         # Phase into the current slot. The modulo makes this DST-neutral (the
         # offsets shift by whole hours), but it shares the grid's anchor so
         # there is exactly one definition of "since midnight" here.
@@ -674,7 +702,7 @@ class EVOptBackend:
         n_result is defined from the grid (n_control - current_slot) so pad_past
         and the result window always tile the control array exactly.
         """
-        now = datetime.now(self.time_zone)
+        now = self._now()
         anchor = local_midnight(self.time_zone, now)
         n_control = horizon_slots(self.time_frame_base)
         current_slot = int((now - anchor).total_seconds()) // self.time_frame_base
@@ -684,6 +712,7 @@ class EVOptBackend:
             "n_result": n_control - current_slot,
             "current_slot": current_slot,
             "pad_past": [0.0] * current_slot,
+            "anchor": anchor,
         }
 
     def _extract_battery_parameters(self, evopt, eos_request=None):
@@ -864,6 +893,7 @@ class EVOptBackend:
         charging_power = full_arrays["charging_power"]
         discharging_power = full_arrays["discharging_power"]
         grid_import = full_arrays["grid_import"]
+        grid_export = full_arrays.get("grid_export") or []
 
         # Determine c_max and d_max (fallback to observed max)
         c_max = battery_params["c_max"]
@@ -911,8 +941,13 @@ class EVOptBackend:
 
                 ac_charge.append(max(0.0, min(1.0, frac)))
 
-                # dc_charge: 1 if charging, 0 otherwise
-                dc_charge.append(1.0 if cp > 0.0 else 0.0)
+                # dc_charge: may PV charge the battery? With PV charge control on
+                # this caps the real charge power, so 0 must mean the plan sends
+                # PV to the grid instead - not merely that it expects no surplus.
+                # A slot planned without export has nothing to protect: PV that
+                # turns out higher than forecast belongs in the battery.
+                ge = float(grid_export[i]) if i < len(grid_export) else 0.0
+                dc_charge.append(1.0 if cp > 0.0 or ge <= 1e-6 else 0.0)
             else:
                 ac_charge.append(0.0)
                 dc_charge.append(0.0)
@@ -1099,6 +1134,11 @@ class EVOptBackend:
         # Attach eauto_obj if present
         if "eauto_obj" in resp:
             eos_resp["eauto_obj"] = resp.get("eauto_obj")
+
+        # The grid these arrays are laid on - see OptimizationInterface.rebase_response.
+        if time_params.get("anchor") is not None:
+            eos_resp["plan_anchor"] = time_params["anchor"].isoformat()
+            eos_resp["plan_slot"] = time_params["current_slot"]
 
         # Add timestamp
         try:

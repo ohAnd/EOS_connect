@@ -996,6 +996,172 @@ function closeFullScreenOverlay(waittime = 0) {
     }
 }
 
+/* ---------------------------------------------------------------------------
+ * Dialog: a short question or notice, sized to its content.
+ *
+ * The full-screen overlay above is for material - lists, forms, detail views. A
+ * confirmation in it sits in the top-left corner of an empty screen-sized card.
+ * A dialog is its own layer ON TOP of that overlay rather than a replacement
+ * for it, so asking "restart now?" from inside Settings and then cancelling
+ * leaves Settings exactly where it was.
+ *
+ * Layout lives in style.css (.dialog-*): centred card on a desktop, bottom
+ * sheet on a phone in portrait. See docs/developer/index.html#ui-dialogs.
+ * ------------------------------------------------------------------------- */
+
+/**
+ * Open a dialog. Replaces any dialog already open.
+ *
+ * @param {Object} opts
+ * @param {string} opts.title - Plain text, escaped.
+ * @param {string|Node} opts.body - Trusted HTML string, or a DOM node.
+ * @param {Array<Object>} opts.actions - Buttons in reading order; the LAST one is
+ *   the primary action. Each: { label, icon?, variant?: 'primary'|'secondary'|
+ *   'danger', id?, onClick?: () => (boolean|void) }. A click closes the dialog
+ *   unless onClick returns false - return false to keep it open, e.g. while a
+ *   request runs.
+ * @param {Function} [opts.onClose] - Called once when the dialog closes by
+ *   Escape, the close button or a click on the backdrop.
+ * @returns {HTMLElement} The dialog card.
+ */
+function showDialog({ title, body, actions = [], onClose = null }) {
+    closeDialog();
+
+    const layer = document.createElement('div');
+    layer.id = 'dialog_overlay';
+    layer.className = 'dialog-overlay';
+
+    const card = document.createElement('div');
+    card.className = 'dialog-card';
+    card.setAttribute('role', 'dialog');
+    card.setAttribute('aria-modal', 'true');
+    card.setAttribute('aria-labelledby', 'dialog_title');
+
+    const header = document.createElement('div');
+    header.className = 'dialog-header';
+    const heading = document.createElement('span');
+    heading.id = 'dialog_title';
+    heading.textContent = title || '';
+    const closeBtn = document.createElement('button');
+    closeBtn.className = 'dialog-close';
+    closeBtn.setAttribute('aria-label', 'Close');
+    closeBtn.textContent = '×';
+    header.append(heading, closeBtn);
+
+    const content = document.createElement('div');
+    content.className = 'dialog-body';
+    if (body instanceof Node) {
+        content.appendChild(body);
+    } else {
+        content.innerHTML = body || '';
+    }
+
+    const footer = document.createElement('div');
+    footer.className = 'dialog-actions';
+    actions.forEach((action) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `config-btn config-btn-${action.variant || 'secondary'}`;
+        if (action.id) btn.id = action.id;
+        if (action.icon) {
+            const icon = document.createElement('i');
+            icon.className = action.icon;
+            btn.appendChild(icon);
+        }
+        btn.appendChild(document.createTextNode(` ${action.label}`));
+        btn.addEventListener('click', () => {
+            const keepOpen = action.onClick ? action.onClick() === false : false;
+            if (!keepOpen) closeDialog();
+        });
+        footer.appendChild(btn);
+    });
+
+    card.append(header, content);
+    if (actions.length) card.appendChild(footer);
+    layer.appendChild(card);
+
+    const dismiss = () => {
+        closeDialog();
+        if (onClose) onClose();
+    };
+    closeBtn.addEventListener('click', dismiss);
+    layer.addEventListener('click', (e) => {
+        if (e.target === layer) dismiss();
+    });
+    // Capture phase, and stopped there: the full-screen overlay below listens for
+    // Escape too, and one key press must only close the top layer.
+    const escapeHandler = (e) => {
+        if (e.key === 'Escape') {
+            e.stopImmediatePropagation();
+            e.preventDefault();
+            dismiss();
+        }
+    };
+    document.addEventListener('keydown', escapeHandler, true);
+    layer.escapeHandler = escapeHandler;
+
+    layer.previousBodyOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    document.body.appendChild(layer);
+
+    // Focus the primary action, so Enter confirms and a screen reader lands inside.
+    const primary = footer.lastElementChild;
+    (primary || closeBtn).focus();
+    return card;
+}
+
+/**
+ * Close the open dialog, if any. Does not call its onClose.
+ */
+function closeDialog() {
+    const layer = document.getElementById('dialog_overlay');
+    if (!layer) return;
+    if (layer.escapeHandler) {
+        document.removeEventListener('keydown', layer.escapeHandler, true);
+    }
+    // Hand scrolling back the way it was: still locked while a full-screen
+    // overlay is open underneath.
+    document.body.style.overflow = layer.previousBodyOverflow || '';
+    layer.remove();
+}
+
+/**
+ * Ask a yes/no question. Resolves true on confirm, false on cancel, Escape,
+ * the close button or a backdrop click.
+ *
+ * @param {Object} opts
+ * @param {string} opts.title
+ * @param {string} opts.message - Plain text, escaped.
+ * @param {string} [opts.confirmLabel='OK']
+ * @param {string} [opts.confirmIcon]
+ * @param {string} [opts.variant='primary'] - 'danger' for anything that cannot be undone.
+ * @param {string} [opts.cancelLabel='Cancel']
+ * @returns {Promise<boolean>}
+ */
+function confirmDialog({
+    title,
+    message,
+    confirmLabel = 'OK',
+    confirmIcon = null,
+    variant = 'primary',
+    cancelLabel = 'Cancel',
+}) {
+    return new Promise((resolve) => {
+        const text = document.createElement('p');
+        text.className = 'dialog-text';
+        text.textContent = message || '';
+        showDialog({
+            title,
+            body: text,
+            actions: [
+                { label: cancelLabel, variant: 'secondary', onClick: () => resolve(false) },
+                { label: confirmLabel, icon: confirmIcon, variant, onClick: () => resolve(true) },
+            ],
+            onClose: () => resolve(false),
+        });
+    });
+}
+
 
 
 

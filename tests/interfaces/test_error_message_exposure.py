@@ -153,7 +153,7 @@ def test_autoscaler_status_does_not_echo_the_fetch_exception():
             return None
 
         @staticmethod
-        def get_history_last_n_days(_days):
+        def get_history_since(_oldest_local_date):
             """No history yet."""
             return []
 

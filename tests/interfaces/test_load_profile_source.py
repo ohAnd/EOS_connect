@@ -274,14 +274,14 @@ def test_a_malformed_entry_names_the_keys_it_actually_had():
             {
                 "attributes": {
                     "forecast": [
-                        {"time": "2026-01-15T00:00:00+01:00", "watts": 100},
-                        {"time": "2026-01-15T01:00:00+01:00", "watts": 100},
+                        {"time": "2026-01-15T00:00:00+01:00", "load_kw": 0.1},
+                        {"time": "2026-01-15T01:00:00+01:00", "load_kw": 0.1},
                     ]
                 }
             }
         )
     message = str(excinfo.value)
-    assert "time" in message and "watts" in message
+    assert "time" in message and "load_kw" in message
 
 
 # --- when the source is not there ----------------------------------------------------

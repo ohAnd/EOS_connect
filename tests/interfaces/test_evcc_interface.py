@@ -3,11 +3,18 @@ Unit tests for the EvccInterface class in src.interfaces.evcc_interface.
 
 Focused on the loadpoint mode translation needed to support EVCC >= 0.316.0's
 "smart" + "alwaysCharge" mode scheme alongside the legacy "pv"/"minpv" scheme
-(see GitHub issue #307).
+(see GitHub issue #307), and on the battery mode rename "hold" -> "holddischarge"
+in EVCC 0.320.0 (see GitHub issue #405).
 """
 
+from unittest.mock import MagicMock
 import pytest
-from src.interfaces.evcc_interface import EvccInterface, NEW_MODE_API_MIN_VERSION
+from src.interfaces import evcc_interface as evcc_module
+from src.interfaces.evcc_interface import (
+    EvccInterface,
+    NEW_MODE_API_MIN_VERSION,
+    HOLDDISCHARGE_MIN_VERSION,
+)
 
 # Accessing protected members is fine in white-box tests.
 # pylint: disable=protected-access
@@ -122,3 +129,100 @@ def test_end_to_end_smart_loadpoint_does_not_raise_and_normalizes(evcc_interface
 
     assert evcc_interface.get_charging_mode() == "minpv"
     assert evcc_interface.get_current_detail_data()[0]["mode"] == "minpv"
+
+
+# --- battery mode "hold" -> "holddischarge" (EVCC 0.320.0, issue #405) ---
+
+
+@pytest.mark.parametrize(
+    "version,expected_mode",
+    [
+        ("0.319.1", "hold"),
+        ("0.320.0", "holddischarge"),
+        ("0.321.2", "holddischarge"),
+        (None, "holddischarge"),
+        ("not-a-version", "holddischarge"),
+    ],
+)
+def test_battery_hold_mode_from_version(evcc_interface, version, expected_mode):
+    """The avoid-discharge mode name follows the EVCC version; unknown -> current EVCC."""
+    evcc_interface.evcc_version = version
+    evcc_interface._EvccInterface__update_battery_hold_mode_from_version()
+    assert evcc_interface.battery_hold_mode == expected_mode
+
+
+def test_holddischarge_min_version_constant_is_expected_value():
+    """Guards against accidental changes to the threshold version."""
+    assert HOLDDISCHARGE_MIN_VERSION == "0.320.0"
+
+
+def _fake_post(accepted_modes):
+    """requests.post stand-in: 200 for accepted battery modes, 400 otherwise."""
+
+    def post(url, timeout=None):  # pylint: disable=unused-argument
+        response = MagicMock()
+        response.status_code = 200 if url.rsplit("/", 1)[-1] in accepted_modes else 400
+        response.ok = response.status_code == 200
+        if response.status_code == 400:
+            response.raise_for_status.side_effect = evcc_module.requests.HTTPError(
+                "400 Client Error"
+            )
+        return response
+
+    return MagicMock(side_effect=post)
+
+
+def _avoid_discharge(evcc_interface):
+    evcc_interface._EvccInterface__set_external_battery_mode_avoid_discharge()
+
+
+@pytest.mark.parametrize("start_mode", ["hold", "holddischarge"])
+def test_avoid_discharge_uses_known_mode_with_single_request(
+    evcc_interface, monkeypatch, start_mode
+):
+    """When the mode name already fits the server, exactly one request is sent."""
+    post = _fake_post({start_mode})
+    monkeypatch.setattr(evcc_module.requests, "post", post)
+    evcc_interface.url = "http://evcc:7070"
+    evcc_interface.battery_hold_mode = start_mode
+
+    _avoid_discharge(evcc_interface)
+
+    post.assert_called_once_with("http://evcc:7070/api/batterymode/" + start_mode, timeout=6)
+    assert evcc_interface.battery_hold_mode == start_mode
+
+
+@pytest.mark.parametrize(
+    "start_mode,server_mode", [("hold", "holddischarge"), ("holddischarge", "hold")]
+)
+def test_avoid_discharge_switches_mode_name_on_400(
+    evcc_interface, monkeypatch, start_mode, server_mode
+):
+    """A 400 for one name retries with the other and remembers the one that works."""
+    post = _fake_post({server_mode})
+    monkeypatch.setattr(evcc_module.requests, "post", post)
+    evcc_interface.url = "http://evcc:7070"
+    evcc_interface.battery_hold_mode = start_mode
+
+    _avoid_discharge(evcc_interface)
+    assert [c.args[0].rsplit("/", 1)[-1] for c in post.call_args_list] == [
+        start_mode,
+        server_mode,
+    ]
+    assert evcc_interface.battery_hold_mode == server_mode
+
+    post.reset_mock()
+    _avoid_discharge(evcc_interface)
+    post.assert_called_once_with("http://evcc:7070/api/batterymode/" + server_mode, timeout=6)
+
+
+def test_avoid_discharge_keeps_mode_name_when_both_rejected(evcc_interface, monkeypatch):
+    """If EVCC rejects both names, nothing is switched and no exception escapes."""
+    post = _fake_post(set())
+    monkeypatch.setattr(evcc_module.requests, "post", post)
+    evcc_interface.url = "http://evcc:7070"
+
+    _avoid_discharge(evcc_interface)
+
+    assert post.call_count == 2
+    assert evcc_interface.battery_hold_mode == "holddischarge"

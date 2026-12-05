@@ -47,7 +47,6 @@ from .ccgx_registers_all import Reg, REGISTERS, RegisterDef
 # pylint: disable=duplicate-code
 
 logger = logging.getLogger("__main__").getChild("VictronModbus")
-logger.setLevel(logging.INFO)
 logger.info("[Inverter] Loading Victron Inverter")
 
 # Import ModbusTcpClient - make it available at module level for testing/mocking

@@ -309,6 +309,68 @@ battery_interface = factory.create_battery_interface(
                         <li><code>evopt</code> &mdash; an external EVopt instance.</li>
                         <li><code>eos_server</code> &mdash; an external Akkudoktor EOS server.</li>
                     </ul>
+                    <p>The response contract fixes one unit the backends disagree on: <code>ac_charge</code> times
+                        <code>max_charge_power_w</code> is the slot's AC charge energy in Wh, as the EVopt backends
+                        answer. EOS answers with a fraction of the charge power, so
+                        <code>EOSGeneticPath._normalize</code> scales it by <code>time_frame_base / 3600</code>. The
+                        chart and the control loop (<code>BaseControl.set_current_ac_charge_demand</code>) both read
+                        the energy.</p>
+                    <p>A run never starts on a slot boundary, so every backend has to be told that only part
+                        of the running slot is left. EVopt and <code>local_evopt</code> get it as the first
+                        entry of <code>dt</code>, the seconds to the next boundary. EOS on
+                        <code>/v1/optimize</code> plans the remainder itself and reports it as
+                        <code>first_slot_fraction</code>; builds without that field plan the first slot as a
+                        whole one. The deprecated <code>/optimize</code> takes a whole hour,
+                        <code>start_hour</code>, and treats it as fully ahead. So
+                        <code>EOSBackend._plan_start</code> sends the hour the run is expected to end in
+                        (start + average runtime + <code>PLAN_AHEAD_MARGIN_SECONDS</code>) rather than the
+                        hour it starts in: the run the scheduler times to end on the full hour is planned
+                        from the new hour. Should it end a few seconds early, the response's
+                        <code>plan_start</code> lies after the running slot, and
+                        <code>OptimizationInterface.examine_response_to_control_data</code> keeps the
+                        previous run's values for that slot &mdash; in the control data and in the response
+                        arrays the chart and MQTT read. The hour after 23:00 cannot be expressed as a
+                        <code>start_hour</code>, so the run ending at midnight is planned from 23:00.</p>
+                    <p>A run is asked for at one instant and answered at another, and the scheduler times it to
+                        finish on a slot boundary &mdash; so the two regularly lie in different slots, and once a
+                        night on different days. The run loop therefore fixes one instant, <code>run_now</code>,
+                        builds the request for it and hands it to the backend, which counts every slot of the run
+                        from it and reports the grid it used: <code>plan_anchor</code> (that local midnight) and
+                        <code>plan_slot</code> (where <code>result[0]</code> sits on it). EVopt and
+                        <code>local_evopt</code> hold it for the whole solve (<code>EVOptBackend._now</code>), so
+                        the answer is put back on the midnight grid with the slot the request was rotated by.</p>
+                    <p><code>OptimizationInterface.rebase_response</code> then puts the answer on the grid of the
+                        moment it is applied, before anything reads it. After midnight every midnight-anchored
+                        array moves back by the length of the day that ended &mdash; the control arrays, the
+                        managed-load schedules, <code>washingstart</code> and the request's <code>ems</code>
+                        series. <code>result</code> loses the slots that ended while the run was out, or is padded
+                        at the front for a run that finishes just before the slot it was planned from. It stamps
+                        <code>anchor</code> and <code>current_slot</code>, and from there on a response means the
+                        same thing to every reader: control arrays counted from today's midnight,
+                        <code>result</code> starting at the current slot. The managed-load manager reads a schedule
+                        against the anchor of the cycle that offered it, so <code>adopt_schedules</code> is given
+                        the response's anchor and moves the schedule onto its own.</p>
+                    <p>The inputs keep the same promise. PV, temperature, grid and feed-in prices are fetched on
+                        their own intervals &mdash; 15 minutes, or hours for Solcast and for a price source that is
+                        failing and serving its last good prices &mdash; and each cache is built for the midnight it
+                        was fetched on. Read after midnight but before the next fetch, the getter carries it onto
+                        today's midnight (<code>timeseries_grid.carry_to_anchor</code>, and for PV
+                        <code>PvInterface._reanchor_cached_series</code>): the day that ended drops out and the last
+                        known day stands in for tomorrow. Never zeros &mdash; a zero price reads as free energy and
+                        a zero PV slot as no sun. For prices the repeated day is marked as
+                        <code>simple_repetition</code> in the forecast metadata, so the chart hatches it like any
+                        other invented tail. The load profile rebuilds itself on the first read of a new day, and
+                        managed-load contributions are aligned by their own anchor.</p>
+                    <p>The battery's charging curve reaches only <code>local_evopt</code>. The request carries
+                        the fixed <code>max_charge_power_w</code> for every backend, because EOS and EVopt take one
+                        limit for the whole horizon and also use it to cap discharging. The MILP cannot evaluate
+                        the curve either &mdash; the SOC is one of its unknowns &mdash; so
+                        <code>LocalEVOptBackend</code> applies it around the solver: each run gets a charge limit
+                        per slot (<code>BatteryConfig.c_max_series</code>), lowered to the curve at the SOC the
+                        previous run planned for the start of that slot, until no limit changes or
+                        <code>CHARGE_CURVE_MAX_RUNS</code> is reached. Limits only come down; replaced outright
+                        they never settle, because the plan has many equally cheap ways to place its
+                        charging.</p>
                     <p>Inverter support works the same way: <code>inverters/inverter_factory.py</code> maps
                         <code>inverter.type</code> onto a class, and every class implements the abstract
                         contract in <code>src/interfaces/base_inverter.py</code>. Adding hardware means adding a
@@ -320,7 +382,7 @@ battery_interface = factory.create_battery_interface(
                     <h2 id="config-schema"><i class="fas fa-table-list" aria-hidden="true"></i> The config
                         schema</h2>
                     <p><strong><code>src/config_web/schema.py</code> is the single point of truth for every
-                            configuration field.</strong> It holds 127 <code>FieldDef</code> entries across 12
+                            configuration field.</strong> It holds 200 <code>FieldDef</code> entries across 13
                         sections. The web UI, the REST API, the migration logic and this documentation site all
                         read from it. There is no second place to register a setting.</p>
 
@@ -358,7 +420,7 @@ battery_interface = factory.create_battery_interface(
                                 <tr>
                                     <td><code>help_url</code></td>
                                     <td><code>config-battery.html#battery-price</code> &mdash; a page under
-                                        <code>user-guide/</code> and a fragment. All 173 fields have one.</td>
+                                        <code>user-guide/</code> and a fragment. All 200 fields have one.</td>
                                 </tr>
                                 <tr>
                                     <td><code>validation</code>, <code>depends_on</code></td>
@@ -367,7 +429,7 @@ battery_interface = factory.create_battery_interface(
                                 </tr>
                                 <tr>
                                     <td><code>hot_reload</code></td>
-                                    <td>True for 87 fields. Requires matching logic in
+                                    <td>True for 103 fields. Requires matching logic in
                                         <code>src/config_web/hot_reload.py</code>, which pushes the new value
                                         into the running interface instead of asking for a restart.</td>
                                 </tr>
@@ -399,7 +461,7 @@ battery_interface = factory.create_battery_interface(
                     </ol>
                     <div class="scroll-x">
                         <pre><code>python scripts/export_config_schema.py
-# Exported 173 fields and 6 managed-load presets to docs/assets/data/config_schema.json</code></pre>
+# Exported 200 fields and 7 managed-load presets to docs/assets/data/config_schema.json</code></pre>
                     </div>
                     <p>Nothing regenerates that JSON automatically, so the export is a manual step &mdash; but
                         it is a guarded one.
@@ -474,6 +536,90 @@ battery_interface = factory.create_battery_interface(
                 </div>
 
                 <div class="content-section">
+                    <h2 id="web-ui"><i class="fas fa-window-maximize" aria-hidden="true"></i> Web UI</h2>
+                    <p>The dashboard is plain JavaScript under <code>src/web/js/</code> with two stylesheets,
+                        <code>style.css</code> and <code>config.css</code>. Panels are built as template
+                        strings; layout belongs in a class in a stylesheet, colour that depends on the data
+                        may stay inline next to it.</p>
+
+                    <h3 id="ui-overlays-and-dialogs">Overlays and dialogs</h3>
+                    <p>There are two layers, and each has one job. Both live in <code>src/web/js/ui.js</code>.</p>
+                    <div class="scroll-x">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th></th>
+                                    <th>Full-screen overlay</th>
+                                    <th>Dialog</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <tr>
+                                    <td>Call</td>
+                                    <td><code>showFullScreenOverlay(header, html)</code></td>
+                                    <td><code>showDialog({title, body, actions})</code>,
+                                        <code>await confirmDialog({title, message})</code></td>
+                                </tr>
+                                <tr>
+                                    <td>For</td>
+                                    <td>Material: settings, logs, lists, detail views, the wizard</td>
+                                    <td>A question or a short notice with at most three actions</td>
+                                </tr>
+                                <tr>
+                                    <td>Desktop</td>
+                                    <td>Card filling the window minus a 60px margin</td>
+                                    <td>Centred card, 480px wide at most, as tall as its content</td>
+                                </tr>
+                                <tr>
+                                    <td>Phone, portrait</td>
+                                    <td>Card filling the screen minus 8px</td>
+                                    <td>Bottom sheet across the full width, actions stacked, primary on top</td>
+                                </tr>
+                                <tr>
+                                    <td>Stacking</td>
+                                    <td>One at a time; opening another replaces the content</td>
+                                    <td>On top of the overlay; closing it leaves the overlay as it was</td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+                    <p>The rules that follow from that:</p>
+                    <ul>
+                        <li><strong>A confirmation is a dialog.</strong> Rendering one into the full-screen
+                            overlay puts three lines in the corner of an empty screen and, opened from
+                            inside Settings, throws Settings away on Cancel.</li>
+                        <li><strong>No <code>window.confirm</code> or <code>alert</code>.</strong> They cannot
+                            be styled, block the polling loop and look different in every browser. Use
+                            <code>confirmDialog</code> for a question and <code>showDialog</code> with a
+                            single <em>OK</em> for a notice.</li>
+                        <li><strong>Actions are listed primary-last.</strong> On a desktop that puts the
+                            primary action on the right; on a phone the stylesheet reverses the stack so it
+                            lands on top. Use <code>variant: 'danger'</code> for anything that cannot be
+                            undone.</li>
+                        <li><strong>Return <code>false</code> from an action's <code>onClick</code></strong>
+                            to keep the dialog open while a request runs, and close it with
+                            <code>closeDialog()</code> afterwards.</li>
+                        <li><strong><code>title</code> and <code>message</code> are text.</strong>
+                            <code>body</code> is HTML, so escape anything user- or server-provided that goes
+                            into it.</li>
+                        <li><strong>Escape closes the top layer only.</strong> The dialog stops the key
+                            before the overlay underneath sees it.</li>
+                    </ul>
+
+                    <h3 id="ui-responsive">Phones and turning the device</h3>
+                    <p>Size and arrange things with media queries in the stylesheet, not with
+                        <code>isMobile()</code> in the template. <code>isMobile()</code> is read once, when
+                        the HTML is built, so a panel opened in portrait keeps its phone layout after the
+                        device is turned; a media query is re-evaluated. The breakpoint is
+                        <code>max-width: 768px</code>; add <code>orientation: portrait</code> where a
+                        layout only works on a tall screen, as the dialog's bottom sheet does.</p>
+                    <p>Each panel has a Playwright test under <code>tests/web/</code> that opens it at
+                        phone and desktop sizes and checks that nothing overflows horizontally
+                        &mdash; <code>test_dialog_ui.py</code> and <code>test_pv_autoscaling_ui.py</code>
+                        are the patterns to copy.</p>
+                </div>
+
+                <div class="content-section">
                     <h2 id="dev-setup"><i class="fas fa-wrench" aria-hidden="true"></i> Development setup</h2>
                     <p>Python 3.13 &mdash; that is what the Dockerfile builds on and what CI runs.</p>
                     <div class="scroll-x">
@@ -538,17 +684,19 @@ python src/eos_connect.py</code></pre>
 
                     <h3 id="running-tests">Running the suite</h3>
                     <div class="scroll-x">
-                        <pre><code>python -m pytest                    # the fast lane, 3061 tests
-python -m pytest -m browser         # only the browser tests, 604
-python -m pytest -m ""              # the whole suite, 3665
+                        <pre><code>python -m pytest                    # the fast lane, everything but the browser
+python -m pytest -m browser         # only the browser tests
+python -m pytest -m ""              # the whole suite
 python -m pytest tests/config_web   # one directory
 python -m pytest -k battery_price   # by name
 python -m pytest -m "" -n auto      # the whole suite, in parallel</code></pre>
                     </div>
 
                     <h3 id="test-lanes">Why the default run is not everything</h3>
-                    <p>604 of the 3665 tests drive a real Chromium, and they account for roughly nine
-                        tenths of the wall clock &mdash; the other 3061 finish in about fifteen seconds.
+                    <p>The browser tests drive a real Chromium and account for roughly nine tenths of
+                        the wall clock; everything else finishes in seconds. How many of each there
+                        are at the moment: <code>pytest --collect-only -q</code>, with
+                        <code>-m browser</code> or <code>-m ""</code> for the other two lanes.
                         Running them together meant every change paid for the browser, so they are marked
                         <code>browser</code> and excluded by default:</p>
                     <div class="scroll-x">
@@ -586,61 +734,62 @@ addopts = -m "not browser"</code></pre>
                         own; <code>pythonpath = .</code> does.</p>
 
                     <h3 id="test-layout">Layout</h3>
-                    <p><code>tests/</code> mirrors <code>src/</code>. 128 <code>test_*.py</code> files,
-                        3665 collected tests.</p>
+                    <p><code>tests/</code> mirrors <code>src/</code>. What each directory is for &mdash;
+                        <code>pytest --collect-only -q -m ""</code> says how much is in them:</p>
                     <div class="scroll-x">
                         <table>
                             <thead>
                                 <tr>
                                     <th>Directory</th>
-                                    <th>Files</th>
                                     <th>Covers</th>
                                 </tr>
                             </thead>
                             <tbody>
                                 <tr>
                                     <td><code>tests/</code></td>
-                                    <td>6</td>
                                     <td>Cross-cutting behaviour: control states, fresh-install startup,
                                         degraded interface creation, SSL handling.</td>
                                 </tr>
                                 <tr>
                                     <td><code>tests/config_web/</code></td>
-                                    <td>17</td>
                                     <td>Store, schema, REST API, migration, merger, hot reload, backup, the
                                         schema export guard.</td>
                                 </tr>
                                 <tr>
+                                    <td><code>tests/docs/</code></td>
+                                    <td>The published site: anchors, <code>help_url</code> targets, the
+                                        version badge, editing artefacts.</td>
+                                </tr>
+                                <tr>
                                     <td><code>tests/interfaces/</code></td>
-                                    <td>23</td>
                                     <td>Load, battery, PV, EVCC, MQTT, autoscaler, normalizer, update
                                         checker.</td>
                                 </tr>
                                 <tr>
                                     <td><code>tests/interfaces/inverters/</code></td>
-                                    <td>7</td>
                                     <td>Every inverter implementation against the shared contract.</td>
                                 </tr>
                                 <tr>
                                     <td><code>tests/interfaces/optimization_backends/</code></td>
-                                    <td>4</td>
                                     <td>The three backends plus the local MILP model.</td>
                                 </tr>
                                 <tr>
                                     <td><code>tests/interfaces/price/</code></td>
-                                    <td>10</td>
                                     <td>Split further into <code>sources/</code>, <code>battery/</code>,
                                         <code>feedin/</code> and <code>scenarios/</code>.</td>
                                 </tr>
                                 <tr>
+                                    <td><code>tests/loads/</code></td>
+                                    <td>Managed loads: the models, the release gate, calibration, the
+                                        handover to the optimizer.</td>
+                                </tr>
+                                <tr>
                                     <td><code>tests/persistence/</code></td>
-                                    <td>1</td>
                                     <td><code>PvYieldStore</code> &mdash; the hourly yield history the
                                         autoscaler learns from.</td>
                                 </tr>
                                 <tr>
                                     <td><code>tests/web/</code></td>
-                                    <td>5</td>
                                     <td>Browser tests, see below.</td>
                                 </tr>
                             </tbody>
@@ -669,8 +818,9 @@ scripts/install_playwright_deps_userspace.sh      # the alternative, without roo
                     <div class="alert alert-warning">
                         <p>Without Playwright installed, <code>tests/web/</code> removes itself from collection
                             via <code>collect_ignore_glob</code> rather than failing. <strong>A green run does
-                                not prove the browser tests ran</strong> &mdash; check the count. Excluding
-                            <code>tests/web</code>, the suite is 1628 tests.</p>
+                                not prove the browser tests ran</strong> &mdash; check the count against
+                            <code>pytest --collect-only -q -m ""</code> on a machine that has
+                            Playwright.</p>
                     </div>
                     <p>Two harnesses live in that conftest. <code>server</code>/<code>page</code> open a
                         <em>configured</em> install &mdash; the store has been migrated from a real config, so
@@ -740,6 +890,13 @@ scripts/install_playwright_deps_userspace.sh      # the alternative, without roo
                         and run everything regardless &mdash; those are the gates, and they are never
                         narrowed. A sixth workflow, <code>docker-image.yml</code>, is manual-dispatch
                         only.</p>
+                    <p>Every workflow declares its <code>GITHUB_TOKEN</code> permissions in a top-level
+                        <code>permissions:</code> block, because the repository default is write access. The
+                        default there is <code>contents: read</code>; only the jobs that publish to GHCR add
+                        <code>packages: write</code>, and <code>docker-image.yml</code> takes
+                        <code>contents: write</code> to create its release.
+                        <code>test_every_workflow_pins_its_token_permissions</code> fails on a workflow
+                        without the block.</p>
                 </div>
 
                 <div class="content-section">
@@ -872,9 +1029,8 @@ scripts/install_playwright_deps_userspace.sh      # the alternative, without roo
                     <div class="alert alert-info">
                         <p><strong>Why the publish runs twice.</strong> The build number reaches
                             <code>src/version.py</code> only <em>after</em> the push that started the build,
-                            in the <code>[AUTO]</code> commit the image workflows push with
-                            <code>GITHUB_TOKEN</code> &mdash; and GitHub starts no workflow run from an event
-                            that token created. So the run that the docs push started reads the previous
+                            in the <code>[AUTO]</code> commit the image workflows push &mdash; and that commit
+                            carries <code>[skip ci]</code>, so GitHub starts no workflow run for it. So the run that the docs push started reads the previous
                             build number. <code>pages.yml</code> therefore also listens on
                             <code>workflow_run</code> for those two workflows finishing, and publishes again
                             with the version current. That trigger only fires for the copy of the file on the
@@ -953,6 +1109,11 @@ docs: update MQTT topic table</code></pre>
                     </div>
                     <p>Do not edit <code>src/version.py</code>. Versions are bumped by automation and land as
                         <code>[AUTO] Update version to ...</code> commits.</p>
+                    <p>Only the maintainer merges into <code>main</code> and <code>develop</code>. A ruleset
+                        restricts updates to both branches, so collaborators with write access push their own
+                        branches and open pull requests, but cannot push or merge there. The version bump gets
+                        through with a deploy key that only workflows on <code>main</code> and
+                        <code>develop</code> can read.</p>
 
                     <h3 id="pr-checklist">What a pull request needs</h3>
                     <ul>
@@ -987,7 +1148,7 @@ docs: update MQTT topic table</code></pre>
 ├── src/
 │   ├── eos_connect.py             entry point: wiring, scheduler, Flask routes
 │   ├── config.py                  ConfigManager — yaml + options.json + env bootstrap
-│   ├── interface_factory.py       InterfaceFactory — 10 create_* methods
+│   ├── interface_factory.py       InterfaceFactory — 11 create_* methods
 │   ├── startup_validator.py       startup errors → the __main__ logger → /logs/alerts
 │   ├── log_handler.py             MemoryLogHandler — in-memory log and alert buffers
 │   ├── timeseries_grid.py         shared slot-grid placement (neutral layer: loads + interfaces)
@@ -998,17 +1159,17 @@ docs: update MQTT topic table</code></pre>
 │   │
 │   ├── config_web/                settings: store, schema, API, migration, hot reload
 │   │   ├── __init__.py            ConfigWebModule — registers both blueprints
-│   │   ├── api.py                 config_bp — /api/config, 12 routes
+│   │   ├── api.py                 config_bp — /api/config, 15 routes
 │   │   ├── backup.py              backup_bp — /api/backup, 3 routes
 │   │   ├── entity_probe.py        "test this entity" probe for the UI
 │   │   ├── timeseries_probe.py    "test this URL" probe for the UI
 │   │   ├── hot_reload.py          applies live changes to running interfaces
 │   │   ├── merger.py              merges stored values into the config dict
 │   │   ├── migration.py           config.yaml / options.json → SQLite, one-time
-│   │   ├── schema.py              127 FieldDef entries + SECTION_META
+│   │   ├── schema.py              200 FieldDef entries + SECTION_META
 │   │   └── store.py               SQLite key/value store, WAL mode
 │   │
-│   ├── interfaces/                16 modules
+│   ├── interfaces/                22 modules
 │   │   ├── base_control.py            shared control state
 │   │   ├── base_inverter.py           abstract inverter contract
 │   │   ├── battery_interface.py
@@ -1041,6 +1202,15 @@ docs: update MQTT topic table</code></pre>
 │   │       ├── optimization_backend_local_evopt.py
 │   │       └── local_evopt/optimizer.py    the built-in PuLP MILP model
 │   │
+│   ├── loads/                     managed loads: models, planning, release gate
+│   │   ├── manager.py             the cycle: demand, placement, handover
+│   │   ├── instance.py            one configured load and its state
+│   │   ├── planner.py             places contingents, reads the optimizer's plan
+│   │   ├── gate.py                the release signal the appliance sees
+│   │   ├── efficiency.py          per-slot COP / ambient weighting
+│   │   ├── injection.py           pushed profiles and contingents
+│   │   ├── presets.py             the appliance types and their starting values
+│   │   └── models/                8 modules — the heated store, external pushes
 │   ├── persistence/
 │   │   └── pv_yield_store.py      hourly PV yield history for the autoscaler
 │   ├── web/                       the application UI (not this site)
@@ -1050,17 +1220,18 @@ docs: update MQTT topic table</code></pre>
 │   ├── json/                      request/response samples + test/ fixtures
 │   └── data/eos_connect.db        the settings and yield database
 │
-├── tests/                         73 test_*.py files, 1772 tests
+├── tests/                         mirrors src/, see Testing
 ├── docs/                          this documentation site
 │   ├── assets/data/config_schema.json    generated by the export script
 │   └── assets/js/                 site.js (nav, TOC, footer),
 │                                  config-reference.js (renders the schema)
 ├── scripts/
+│   ├── build_flow_diagram.py
 │   ├── export_config_schema.py
 │   ├── insert_data_to_db.py
 │   ├── install_playwright_deps_userspace.sh
 │   └── timeseries_doctor.py       offline payload diagnosis, probe verdicts
-├── .github/workflows/             pylint.yaml + 4 Docker image workflows
+├── .github/workflows/             pylint, tests, pages + 4 Docker image builds
 ├── requirements.txt               14 runtime dependencies
 ├── requirements-dev.txt           pytest, pytest-xdist, pylint, black, playwright
 ├── pytest.ini
@@ -1071,6 +1242,15 @@ docs: update MQTT topic table</code></pre>
                     <p>Two directories are easy to confuse. <code>src/web/</code> is the application's own
                         dashboard and settings UI, served by Flask from the running process.
                         <code>docs/</code> is this GitHub Pages site. They share no assets and no CSS.</p>
+                    <p>In the dashboard, everything that maps the optimizer's slots to clock time goes through
+                        <code>src/web/js/slots.js</code>: the current slot (<code>payloadSlot</code>), a slot's
+                        start (<code>slotStartTime</code>, from the payload's <code>anchor</code>), the rotation
+                        of a midnight-based array onto the chart's axis (<code>alignToAxis</code>) and the folding
+                        of quarter-hours into clock hours (<code>foldToHours</code>). The chart and the schedule
+                        first build plain per-slot series (<code>ChartManager.buildSlotSeries</code>,
+                        <code>ScheduleManager.buildRows</code>) and only then draw them, so both can be tested
+                        without a canvas or DOM. A view that does this arithmetic itself drifts from the others
+                        by a slot, so new views use these helpers too.</p>
                 </div>
 
                 <div class="content-section">

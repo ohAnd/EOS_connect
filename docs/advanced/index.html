@@ -90,7 +90,10 @@
                                 <tr>
                                     <td><code>GET /json/optimize_response.json</code></td>
                                     <td>The optimizer's answer to it &mdash; the schedule everything else is
-                                        derived from.</td>
+                                        derived from. The control arrays count from the local midnight in
+                                        <code>anchor</code>, the <code>result</code> series start at
+                                        <code>current_slot</code>; <code>plan_anchor</code> and
+                                        <code>plan_slot</code> name the grid the run was planned on.</td>
                                 </tr>
                                 <tr>
                                     <td><code>GET /json/test/&lt;filename&gt;</code></td>
@@ -111,6 +114,11 @@
                         <code>eos_server</code> the response is the Akkudoktor EOS shape instead:
                         <code>ac_charge</code>, <code>dc_charge</code>, <code>discharge_allowed</code>,
                         <code>result</code>.</p>
+
+                    <p>Whatever the backend, <code>ac_charge</code> times <code>battery.max_charge_power_w</code>
+                        is the AC charge energy planned for that slot, in Wh. EOS itself answers with a fraction of
+                        the charge power, which EOS Connect rescales to the slot before the response is stored: on
+                        15-minute slots an EOS value of 1.0 is served as 0.25.</p>
 
                     <p>The one route most integrations need is the control snapshot:</p>
 
@@ -575,7 +583,7 @@ curl -X POST "http://localhost:8081/api/backup/import?dry_run=1" \
                                 <tr>
                                     <td><code>control/eos_dc_charge_demand</code></td>
                                     <td>W</td>
-                                    <td>PV charge power the optimizer is asking for</td>
+                                    <td>PV charge power the battery may take; 0 where the plan sends PV to the grid instead</td>
                                 </tr>
                                 <tr>
                                     <td><code>control/eos_discharge_allowed</code></td>
@@ -644,6 +652,16 @@ curl -X POST "http://localhost:8081/api/backup/import?dry_run=1" \
                                     <td>Charge limit after the SOC curve and temperature protection</td>
                                 </tr>
                                 <tr>
+                                    <td><code>battery/stored_energy_price</code></td>
+                                    <td>ct/kWh</td>
+                                    <td>Price of the energy in the battery, as the optimizer uses it (calculated, sensor or fixed value)</td>
+                                </tr>
+                                <tr>
+                                    <td><code>battery/pv_share</code></td>
+                                    <td>%</td>
+                                    <td>Share of the charged energy that came from PV; only with the dynamic battery price calculation</td>
+                                </tr>
+                                <tr>
                                     <td><code>battery/soc_min</code>, <code>battery/soc_max</code></td>
                                     <td>%</td>
                                     <td>Configured SOC window</td>
@@ -678,6 +696,75 @@ curl -X POST "http://localhost:8081/api/backup/import?dry_run=1" \
                     <p>The <code>inverter/special/</code> topics only carry values when the configured inverter
                         supports extended monitoring; on other hardware they stay empty.</p>
 
+                    <h3 id="mqtt-forecast">The plan as time series</h3>
+                    <p>With <code>mqtt.publish_forecast_series</code> enabled (off by default), each new plan is
+                        also published as time series, one retained topic per series under
+                        <code>eos_connect/forecast/</code>. A topic holds the whole series in one JSON message, in
+                        the shape EVCC uses for its MQTT forecasts: <code>[[start, end, value], &hellip;]</code>,
+                        with <code>start</code> and <code>end</code> in unix seconds. The series begin with the
+                        current slot and run to the end of the planning horizon, one entry per slot (15 minutes or
+                        one hour). A message goes out only when a run produces a new plan.</p>
+                    <div class="scroll-x">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th>Topic</th>
+                                    <th>Unit</th>
+                                    <th>Meaning</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <tr>
+                                    <td><code>forecast/soc</code></td>
+                                    <td>%</td>
+                                    <td>Planned battery state of charge</td>
+                                </tr>
+                                <tr>
+                                    <td><code>forecast/grid_import</code>, <code>forecast/grid_export</code></td>
+                                    <td>Wh per slot</td>
+                                    <td>Planned grid import and feed-in</td>
+                                </tr>
+                                <tr>
+                                    <td><code>forecast/load</code>, <code>forecast/pv</code></td>
+                                    <td>Wh per slot</td>
+                                    <td>Load and PV forecast the plan was made from</td>
+                                </tr>
+                                <tr>
+                                    <td><code>forecast/charge_from_grid</code></td>
+                                    <td>0 / 1</td>
+                                    <td>Battery charges from the grid in that slot</td>
+                                </tr>
+                                <tr>
+                                    <td><code>forecast/discharge_allowed</code></td>
+                                    <td>0 / 1</td>
+                                    <td>Battery may discharge, including the PV&gt;load override when it is on</td>
+                                </tr>
+                                <tr>
+                                    <td><code>forecast/cost</code>, <code>forecast/revenue</code></td>
+                                    <td>price currency per slot</td>
+                                    <td>Planned grid cost and feed-in revenue</td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+                    <p>With auto-discovery, each topic becomes a sensor whose state is the current slot's value
+                        and whose <code>forecast</code> attribute is the whole series. An ApexCharts card reads it
+                        directly:</p>
+                    <pre><code>type: custom:apexcharts-card
+graph_span: 48h
+span:
+  start: hour
+series:
+  - entity: sensor.eos_connect_forecast_soc
+    data_generator: |
+      return entity.attributes.forecast.map(e =&gt; [e[0] * 1000, e[2]]);</code></pre>
+                    <p>The largest series stays below 8&nbsp;KB, well within what Home Assistant's recorder
+                        stores. To keep the series out of the database anyway, exclude them:</p>
+                    <pre><code>recorder:
+  exclude:
+    entity_globs:
+      - sensor.eos_connect_forecast_*</code></pre>
+
                     <h3 id="mqtt-commands">Command topics</h3>
                     <p>Five topics accept commands. Each is the state topic with <code>/set</code> appended.</p>
 
@@ -707,11 +794,13 @@ curl -X POST "http://localhost:8081/api/backup/import?dry_run=1" \
                                 </tr>
                                 <tr>
                                     <td><code>eos_connect/battery/soc_min/set</code></td>
-                                    <td>Percent, 0&ndash;100</td>
+                                    <td>Percent. Not below the configured <code>min_soc_percentage</code>.</td>
                                 </tr>
                                 <tr>
                                     <td><code>eos_connect/battery/soc_max/set</code></td>
-                                    <td>Percent, 0&ndash;100</td>
+                                    <td>Percent. Not above the configured <code>max_soc_percentage</code> &mdash;
+                                        set that to the highest value you want to reach (e.g. 100 for a
+                                        calibration charge) and lower it at runtime.</td>
                                 </tr>
                             </tbody>
                         </table>
@@ -780,10 +869,13 @@ mosquitto_pub -h broker -t eos_connect/control/overall_state/set -m "-2"</code><
                         it rather than fight it.</p>
                     <p>Setting <code>inverter.type</code> to <code>evcc</code> turns on EVCC's external battery
                         control: EOS Connect drives the battery through
-                        <code>/api/batterymode/hold</code>, <code>/normal</code> and <code>/charge</code>, and
-                        releases it with a <code>DELETE</code> when the override ends. Use this when EVCC
-                        already owns your battery &mdash; it keeps both systems from issuing contradictory
-                        commands.</p>
+                        <code>/api/batterymode/holddischarge</code>, <code>/normal</code> and
+                        <code>/charge</code>, and releases it with a <code>DELETE</code> when the override ends.
+                        Use this when EVCC already owns your battery &mdash; it keeps both systems from issuing
+                        contradictory commands.</p>
+                    <p>EVCC before 0.320.0 calls the &ldquo;avoid discharge&rdquo; mode <code>hold</code>
+                        instead of <code>holddischarge</code>. EOS Connect picks the name from the EVCC version
+                        it reads at startup, and if EVCC rejects it, switches to the other name on its own.</p>
                     <p>EOS Connect reads the loadpoint charging mode to decide whether the car may draw down
                         the battery. It supports both EVCC's legacy mode names (<code>pv</code>,
                         <code>minpv</code>) and the scheme introduced in EVCC 0.316.0
@@ -930,18 +1022,27 @@ if soc &lt; 20 and not override_active:
                         </table>
                     </div>
 
-                    <p><strong><code>0</code> does not mean unlimited.</strong> It means "derive it": import
-                        falls back to <code>inverter.max_grid_charge_rate</code> and export to
-                        <code>inverter.max_pv_charge_rate</code>, both of which default to 5000&nbsp;W. There
-                        is no configuration that gives the optimizer an unconstrained grid, so a plausible
-                        ceiling is always in force whether you set one or not.</p>
+                    <p><strong>What <code>0</code> means differs per field.</strong></p>
+                    <ul>
+                        <li><code>eos.local_evopt_max_grid_import_w</code>: no import limit. Set it only for
+                            a real limit of your grid connection. Grid charging has its own limit,
+                            <code>inverter.max_grid_charge_rate</code> (see
+                            <a href="#grid-charge-limit">below</a>), so the house, its load peaks and managed
+                            loads are not held to the inverter's charge rate.</li>
+                        <li><code>eos.local_evopt_max_grid_export_w</code>: falls back to
+                            <code>inverter.max_pv_charge_rate</code> (default 5000&nbsp;W).</li>
+                        <li><code>eos.external_evopt_max_grid_import_w</code> and
+                            <code>&hellip;_export_w</code>: fall back to
+                            <code>inverter.max_grid_charge_rate</code> and
+                            <code>inverter.max_pv_charge_rate</code>. External EVopt has no separate grid
+                            charge limit, so for it the import limit is the only one that holds grid
+                            charging to the inverter.</li>
+                    </ul>
 
                     <div class="alert alert-warning">
-                        <p>The two pairs default differently. <code>local_evopt</code> starts at
-                            <code>0</code> and therefore picks up your inverter limits automatically. External
-                            <code>evopt</code> starts at a flat <strong>10000&nbsp;W</strong>, so it does
-                            <em>not</em> follow your inverter unless you set the value to <code>0</code>
-                            yourself.</p>
+                        <p>External <code>evopt</code> starts at a flat <strong>10000&nbsp;W</strong>, not
+                            <code>0</code>, so it does <em>not</em> follow your inverter unless you set the
+                            value to <code>0</code> yourself.</p>
                     </div>
 
                     <p>The built-in solver enforces these as hard constraints on every slot of the schedule.
@@ -955,6 +1056,33 @@ if soc &lt; 20 and not override_active:
                         all. And because none of these fields hot-reload, changing one through
                         <code>PUT /api/config/</code> stores the value but leaves the running optimizer on the
                         old one until you restart. There is no MQTT topic for them.</p>
+
+                    <h3 id="grid-charge-limit">Grid charging versus battery charging</h3>
+                    <p>The battery and the inverter set two separate charge limits.
+                        <code>battery.max_charge_power_w</code> is what the battery accepts;
+                        <code>inverter.max_grid_charge_rate</code> is what the inverter can convert from the
+                        grid into the battery. In a DC-coupled or hybrid system (Fronius GEN24, Victron with
+                        MPPT chargers) PV charges the battery without passing that converter, so PV and grid
+                        charge add up: the battery can take its full limit while only part of it comes from
+                        the grid.</p>
+
+                    <ul>
+                        <li><code>local_evopt</code> plans every slot with <em>charge &le; PV + grid charge
+                                rate</em>. A slot where the battery cannot exceed that bound anyway &mdash;
+                            every system whose grid charge rate is at least the battery's limit &mdash; gets no
+                            extra constraint.</li>
+                        <li><code>eos_server</code> receives the rate as the inverter's
+                            <code>max_ac_charge_power_w</code>, where the EOS server knows that setting
+                            (builds from 2026-02-27 on, including 0.3.0). Older servers do not get the field.</li>
+                        <li>External <code>evopt</code> has no such setting. It plans grid charging
+                            at the battery's limit, inside its import limit, which falls back to the grid
+                            charge rate at <code>0</code>.</li>
+                    </ul>
+
+                    <p>With AC-coupled PV every watt passes the battery inverter, so the bound is generous;
+                        there both limits are normally the same number anyway. A <code>0</code> leaves the
+                        plan without a grid charge limit. Whatever the plan says, the running control loop
+                        caps every grid charge setpoint at <code>inverter.max_grid_charge_rate</code>.</p>
                 </div>
 
                 <div class="content-section">

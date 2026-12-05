@@ -12,7 +12,7 @@
 * SLOT INDEXING: never derived from a clock. The backend publishes the
 * authoritative "current_slot" and "anchor" in the controls payload and the
 * optimize response; everything that indexes a midnight-anchored array reads
-* them via ChartManager.payloadSlot()/slotStartTime(). getHours() runs in the
+* them via Slots.payloadSlot()/slotStartTime(). getHours() runs in the
 * BROWSER's zone and is one slot off on DST days - labels only.
 *
 * This allows users in different timezones to see when events happen in their local time
@@ -542,9 +542,7 @@ async function init() {
         const { request: data_request, response: data_response, controls: data_controls, priceInfo: data_priceInfo } = allData;
 
         // Extract max_charge_power_w from request data
-        max_charge_power_w = data_request["pv_akku"] && data_request["pv_akku"].hasOwnProperty("max_ladeleistung_w")
-            ? data_request["pv_akku"]["max_ladeleistung_w"]
-            : data_request["pv_akku"] ? data_request["pv_akku"]["max_charge_power_w"] : 0;
+        max_charge_power_w = ChartManager.maxChargePowerW(data_request);
 
         // localization settings from server
         localization["currency"] = data_controls["localization"]["currency"] || "EUR*";
@@ -583,6 +581,10 @@ async function init() {
             checkWizardStatus();
         }
 
+        // Kept so a resolution switch can redraw before the next poll.
+        lastDashboardData = [data_request, data_response, data_controls, data_priceInfo];
+        ViewResolution.sync(data_controls["used_time_frame_base"]);
+
         // Update all displays
         showStatistics(data_request, data_response, data_controls);
         showSchedule(data_request, data_response, data_controls, data_priceInfo);
@@ -607,6 +609,24 @@ async function init() {
         }
     }
 }
+
+// The "15 min | 1 h" switches redraw their view at once from the last poll's data.
+let lastDashboardData = null;
+ViewResolution.bind(view => {
+    if (!lastDashboardData) {
+        return;
+    }
+    ViewResolution.sync(lastDashboardData[2]["used_time_frame_base"]);
+    if (view === "chart") {
+        chartManager.updateChart(...lastDashboardData);
+    } else {
+        const scroller = document.querySelector("#discharge_scheduler").closest(".content");
+        if (scroller) {
+            scroller.scrollTop = 0; // a new view starts at the current row
+        }
+        showSchedule(...lastDashboardData);
+    }
+});
 
 // Initialize and start polling
 init();

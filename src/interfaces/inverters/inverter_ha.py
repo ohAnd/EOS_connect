@@ -13,7 +13,6 @@ import requests
 from ..base_inverter import BaseInverter  # pylint: disable=relative-beyond-top-level
 
 logger = logging.getLogger("__main__").getChild("InverterHA")
-logger.setLevel(logging.INFO)
 
 
 class InverterHA(BaseInverter):

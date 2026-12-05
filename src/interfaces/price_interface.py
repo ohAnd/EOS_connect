@@ -44,6 +44,7 @@ try:  # running from src/ — src/ is on sys.path
     from timeseries_grid import (
         KIND_INTENSIVE,
         TimeseriesGridError,
+        carry_to_anchor,
         clamp_report,
         horizon_slots,
         local_midnight,
@@ -53,6 +54,7 @@ except ImportError:  # imported as src.interfaces (tests)
     from ..timeseries_grid import (
         KIND_INTENSIVE,
         TimeseriesGridError,
+        carry_to_anchor,
         clamp_report,
         horizon_slots,
         local_midnight,
@@ -62,7 +64,11 @@ try:  # running from src/ — src/ is on sys.path
     from interfaces.http_fetch import bearer_request_kwargs, retry_request
 except ImportError:  # imported as src.interfaces (tests)
     from .http_fetch import bearer_request_kwargs, retry_request
-from .forecast_metadata import ForecastMetadataMixin
+try:  # running from src/ — src/ is on sys.path
+    from version import __version__
+except ImportError:  # imported as src.interfaces (tests)
+    from ..version import __version__
+from .forecast_metadata import ForecastMetadataMixin, carried_metadata
 from .timeseries_normalizer import (
     TEMPLATE_DOCS_URL,
     TimeseriesFormatError,
@@ -217,10 +223,79 @@ def fill_price_gaps(values, coverage, slots_per_day):
     return filled, first_data, forecast_start
 
 
+def stromligning_forecast_marker(
+    forecast_from, start_time, slot_count, slot_seconds, gap_start
+):
+    """
+    Where Strømligning's own forecast starts in a served array, and of what kind.
+
+    Its entries carry ``forecast: true`` from the end of the published
+    day-ahead prices on; a gap the fill policy had to close comes after that,
+    if at all, so the earlier of the two is what the chart hatches. Shared by
+    the grid-price and the feed-in Strømligning sources, which read the same
+    API.
+
+    Args:
+        forecast_from: Start of the first ``forecast: true`` entry, or None.
+        start_time: The aware datetime slot 0 starts at.
+        slot_count: Slots in the served array.
+        slot_seconds: Length of one slot (``time_frame_base``).
+        gap_start: First slot of the filled tail, or None when it is covered.
+
+    Returns:
+        (start_index, forecast_type, source) — the arguments of
+        ``_set_forecast_metadata``.
+    """
+    forecast_index = None
+    if forecast_from is not None:
+        offset = (forecast_from.timestamp() - start_time.timestamp()) / slot_seconds
+        if offset < slot_count:
+            forecast_index = max(0, int(offset))
+
+    if forecast_index is not None and (
+        gap_start is None or forecast_index <= gap_start
+    ):
+        return forecast_index, "smart_forecast", "stromligning.dk"
+    if gap_start is not None:
+        return gap_start, "simple_repetition", None
+    return None, "all_real", None
+
+
+def timestamp_key(stamp):
+    """The instant a price timestamp names, so two spellings of it compare equal.
+
+    Matching learning samples by the raw string only works while both sides
+    write a moment the same way: ``2026-11-10T13:00:00.000Z`` and
+    ``2026-11-10T14:00:00+01:00`` are one slot. Returns epoch seconds for an
+    aware datetime or ISO string, else the string itself, so a timestamp that
+    names no instant still matches an identical spelling as before.
+    """
+    if isinstance(stamp, datetime):
+        moment = stamp
+    else:
+        try:
+            moment = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+        except ValueError:
+            return str(stamp)
+    if moment.tzinfo is None:
+        return str(stamp)
+    return moment.timestamp()
+
+
 AKKUDOKTOR_API_PRICES = "https://api.akkudoktor.net/prices"
 TIBBER_API = "https://api.tibber.com/v1-beta/gql"
 SMARTENERGY_API = "https://apis.smartenergy.at/market/v1/price"
 STROMLIGNING_API_BASE = "https://stromligning.dk/api/prices?lean=true"
+# Strømligning is a free, keyless API; naming the client lets its operator tell
+# EOS Connect apart from generic python-requests traffic.
+STROMLIGNING_HEADERS = {
+    "accept": "application/json",
+    "User-Agent": f"EOS_connect/{__version__}",
+}
+# Minutes per entry for each "resolution" Strømligning serves: published prices
+# come as "15m", its price forecast as "1h". Shared by the grid-price and the
+# feed-in source, so a new spelling is added once.
+STROMLIGNING_RESOLUTION_MINUTES = {"15m": 15, "30m": 30, "1h": 60, "60m": 60}
 ENERGYFORECAST_API = "https://www.energyforecast.de/api/v1/predictions/next_48_hours"
 
 # Sources that publish a raw exchange price, i.e. energy alone with no grid fee,
@@ -341,6 +416,7 @@ class PriceInterface(ForecastMetadataMixin):
 
         # Add retry mechanism attributes
         self.last_successful_prices = []
+        self._last_successful_anchor = None
         self.consecutive_failures = 0
         self.max_failures = 24  # Max consecutive failures before using default prices
 
@@ -550,11 +626,14 @@ class PriceInterface(ForecastMetadataMixin):
             # asymmetry is a trap for the next caller.
             start_time = local_midnight(self.time_zone)
         self.current_prices = self.__retrieve_prices(tgt_duration, start_time)
+        # The midnight slot 0 belongs to travels with the snapshot, so a reader after
+        # midnight can tell it is looking at yesterday's grid - see _published_view.
         self._published = (
             list(self.current_prices),
             self.forecast_start_index,
             self.forecast_type,
             self.forecast_source,
+            start_time,
         )
         logger.debug(
             "[PRICE-IF] Prices updated for %d hours starting from %s",
@@ -570,8 +649,30 @@ class PriceInterface(ForecastMetadataMixin):
             list: A list of current prices (EUR/Wh) for the configured time frame.
         """
         if self._published is not None:
-            return self._published[0]
+            return self._published_view()[0]
         return self.current_prices
+
+    def _published_view(self):
+        """
+        The published snapshot, read from today's midnight.
+
+        The snapshot is refreshed every 15 minutes, not at midnight: between the
+        two, slot 0 is yesterday's 00:00. Carried onto today's grid, the day that
+        ended drops out and the last known day stands in for tomorrow, marked as
+        repetition - until the next refresh brings the real prices.
+
+        Returns:
+            tuple: (prices, forecast_start_index, forecast_type, forecast_source)
+        """
+        prices, start_index, forecast_type, forecast_source, anchor = self._published
+        carried, invented_from = carry_to_anchor(
+            prices, anchor, local_midnight(self.time_zone), self.time_frame_base
+        )
+        if invented_from is None:
+            return prices, start_index, forecast_type, forecast_source
+        return (carried,) + carried_metadata(
+            start_index, forecast_type, forecast_source, len(carried), invented_from
+        )
 
     def get_price_currency(self):
         """
@@ -582,13 +683,28 @@ class PriceInterface(ForecastMetadataMixin):
         """
         return self.price_currency
 
+    def refresh_price_currency(self):
+        """
+        Re-derive the currency after ``src`` changed at runtime.
+
+        Set once in ``__init__`` otherwise, so a live switch from Strømligning
+        to another source kept reporting DKK (and the other way round) until
+        the next restart. Tibber starts from the default again and corrects it
+        from the account on its next fetch, exactly as at startup.
+
+        Returns:
+            str: The currency now reported.
+        """
+        self.price_currency = self.__determine_price_currency()
+        return self.price_currency
+
     def get_forecast_metadata(self):
         """
         The mixin's triple, read from the published snapshot when one exists —
         a web-thread reader must never see new metadata next to old prices.
         """
         if self._published is not None:
-            _, start_index, forecast_type, forecast_source = self._published
+            _, start_index, forecast_type, forecast_source = self._published_view()
             return {
                 "forecast_start_index": start_index,
                 "forecast_type": forecast_type,
@@ -607,7 +723,7 @@ class PriceInterface(ForecastMetadataMixin):
         """
         super().clear_forecast_metadata()
         if self._published is not None:
-            self._published = (self._published[0], None, None, None)
+            self._published = (self._published[0], None, None, None, self._published[4])
 
     def drop_fallback_cache(self):
         """
@@ -622,6 +738,7 @@ class PriceInterface(ForecastMetadataMixin):
         the old endpoint say nothing about the new one.
         """
         self.last_successful_prices = []
+        self._last_successful_anchor = None
         self.consecutive_failures = 0
 
     def __retrieve_prices(self, tgt_duration, start_time=None):
@@ -686,12 +803,26 @@ class PriceInterface(ForecastMetadataMixin):
                     self.consecutive_failures,
                     self.max_failures,
                 )
-                prices = self.last_successful_prices[:tgt_duration]
+                # The kept prices are on the grid of the day they were fetched;
+                # after midnight that is yesterday's, and this fallback can last
+                # for hours.
+                kept, invented_from = carry_to_anchor(
+                    self.last_successful_prices,
+                    self._last_successful_anchor,
+                    start_time,
+                    self.time_frame_base,
+                )
+                if invented_from is not None:
+                    self._set_forecast_metadata(*carried_metadata(
+                        self.forecast_start_index, self.forecast_type,
+                        self.forecast_source, len(kept), invented_from,
+                    ))
+                prices = kept[:tgt_duration]
 
                 # Extend if needed
                 if len(prices) < tgt_duration:
                     remaining_slots = tgt_duration - len(prices)
-                    prices.extend(self.last_successful_prices[:remaining_slots])
+                    prices.extend(kept[:remaining_slots])
             else:
                 if len(self.last_successful_prices) == 0:
                     logger.error(
@@ -710,6 +841,7 @@ class PriceInterface(ForecastMetadataMixin):
             # Success - reset failure counter and store successful prices
             self.consecutive_failures = 0
             self.last_successful_prices = prices.copy()
+            self._last_successful_anchor = start_time
             logger.debug("[PRICE-IF] Prices retrieved successfully. Stored as backup.")
 
         return prices
@@ -1170,8 +1302,6 @@ class PriceInterface(ForecastMetadataMixin):
         if start_time.tzinfo is None and hasattr(self.time_zone, "localize"):
             start_time = self.time_zone.localize(start_time)
 
-        headers = {"accept": "application/json"}
-
         request_url = self._stromligning_url
         to_param = (
             start_time + timedelta(seconds=tgt_duration * self.time_frame_base)
@@ -1181,7 +1311,9 @@ class PriceInterface(ForecastMetadataMixin):
         logger.debug("[PRICE-IF] Requesting prices from STROMLIGNING: %s", request_url)
 
         try:
-            response = requests.get(request_url, headers=headers, timeout=10)
+            response = requests.get(
+                request_url, headers=STROMLIGNING_HEADERS, timeout=10
+            )
             response.raise_for_status()
             data = response.json()
         except requests.exceptions.Timeout:
@@ -1212,6 +1344,7 @@ class PriceInterface(ForecastMetadataMixin):
         )
 
         processed_entries = []
+        forecast_from = None
         for entry in data:
             try:
                 price_value = float(entry["price"])
@@ -1237,8 +1370,7 @@ class PriceInterface(ForecastMetadataMixin):
             if tzinfo is not None:
                 entry_start_dt = entry_start_dt.astimezone(tzinfo)
 
-            resolution_map = {"15m": 15, "30m": 30, "60m": 60}
-            minutes = resolution_map.get(resolution_value, 15)
+            minutes = STROMLIGNING_RESOLUTION_MINUTES.get(resolution_value, 15)
             entry_end_dt = entry_start_dt + timedelta(minutes=minutes)
 
             if entry_end_dt <= start_time or entry_start_dt >= horizon_end:
@@ -1247,6 +1379,10 @@ class PriceInterface(ForecastMetadataMixin):
             processed_entries.append(
                 (entry_start_dt, entry_end_dt, price_value / 1000.0)
             )
+            if entry.get("forecast") and (
+                forecast_from is None or entry_start_dt < forecast_from
+            ):
+                forecast_from = entry_start_dt
 
         if not processed_entries:
             logger.error(
@@ -1292,8 +1428,9 @@ class PriceInterface(ForecastMetadataMixin):
             prices = []
             current_slot_start = start_time
             coverage_warning = False
+            last_covered = None
 
-            for _ in range(num_slots):
+            for slot_index in range(num_slots):
                 price = entry_map.get(current_slot_start)
                 if price is None:
                     coverage_warning = True
@@ -1307,6 +1444,7 @@ class PriceInterface(ForecastMetadataMixin):
                             prices.append(0.0)
                 else:
                     prices.append(round(price, 9))
+                    last_covered = slot_index
                 current_slot_start += interval
 
             if coverage_warning:
@@ -1315,6 +1453,15 @@ class PriceInterface(ForecastMetadataMixin):
                     "missing intervals reused the prior value."
                 )
 
+            self._set_forecast_metadata(
+                *stromligning_forecast_marker(
+                    forecast_from,
+                    start_time,
+                    num_slots,
+                    self.time_frame_base,
+                    self._stromligning_tail_gap(last_covered, num_slots),
+                )
+            )
             logger.debug("[PRICE-IF] Prices from STROMLIGNING fetched successfully.")
             return prices
 
@@ -1326,8 +1473,9 @@ class PriceInterface(ForecastMetadataMixin):
             prices = []
             current_slot_start = start_time
             coverage_warning = False
+            last_covered = None
 
-            for _ in range(num_slots):
+            for slot_index in range(num_slots):
                 current_slot_end = current_slot_start + interval
                 # Collect all 15min slots in this hour
                 slot_prices = []
@@ -1346,6 +1494,7 @@ class PriceInterface(ForecastMetadataMixin):
                 if slot_prices:
                     avg_price = round(sum(slot_prices) / len(slot_prices), 9)
                     prices.append(avg_price)
+                    last_covered = slot_index
                 else:
                     coverage_warning = True
                     if prices:
@@ -1360,8 +1509,24 @@ class PriceInterface(ForecastMetadataMixin):
                     "missing intervals reused the prior value."
                 )
 
+            self._set_forecast_metadata(
+                *stromligning_forecast_marker(
+                    forecast_from,
+                    start_time,
+                    num_slots,
+                    self.time_frame_base,
+                    self._stromligning_tail_gap(last_covered, num_slots),
+                )
+            )
             logger.debug("[PRICE-IF] Prices from STROMLIGNING fetched successfully.")
             return prices
+
+    @staticmethod
+    def _stromligning_tail_gap(last_covered, num_slots):
+        """First slot of the uncovered tail that was filled with the last price."""
+        if last_covered is None:
+            return 0
+        return last_covered + 1 if last_covered + 1 < num_slots else None
 
     def __retrieve_prices_from_smartenergy_at(self, tgt_duration, start_time=None):
         """
@@ -1569,6 +1734,15 @@ class PriceInterface(ForecastMetadataMixin):
         )
         return False
 
+    def _can_learn_a_forecast(self):
+        """Whether asking energyforecast.de is worth a try at all.
+
+        The first two conditions the fallback itself checks, read here as well
+        so a source that cannot use it does not open the fallback chain on
+        every cycle only to be turned away with a log line.
+        """
+        return self.energyforecast_enabled and self.price_currency == "EUR"
+
     def _fetch_adaptive_energyforecast_fallback(
         self, known_prices_with_ts=None, known_prices=None, num_missing_hours=None
     ):
@@ -1718,16 +1892,18 @@ class PriceInterface(ForecastMetadataMixin):
 
         # Align by timestamps if available, otherwise use simple index matching
         if use_timestamps:
-            # Create timestamp -> price mappings
+            # Create timestamp -> price mappings, keyed by the instant
             known_map = {
-                entry["timestamp"]: entry["price"] for entry in known_prices_with_ts
+                timestamp_key(entry["timestamp"]): entry["price"]
+                for entry in known_prices_with_ts
             }
             epex_map = {
-                entry["timestamp"]: entry["price"] for entry in energyforecast_data
+                timestamp_key(entry["timestamp"]): entry["price"]
+                for entry in energyforecast_data
             }
 
-            # Find overlapping timestamps
-            common_timestamps = sorted(set(known_map.keys()) & set(epex_map.keys()))
+            # Find overlapping timestamps, in the order the source sent them
+            common_timestamps = [key for key in known_map if key in epex_map]
 
             if len(common_timestamps) == 0:
                 logger.warning(
@@ -1832,14 +2008,19 @@ class PriceInterface(ForecastMetadataMixin):
         # Extract future prices from energyforecast (timestamps after known data)
         if use_timestamps:
             # Get last timestamp from known prices
-            last_known_ts = known_prices_with_ts[-1]["timestamp"]
+            last_known_ts = timestamp_key(known_prices_with_ts[-1]["timestamp"])
 
-            # Filter energyforecast for future timestamps
-            future_epex = [
-                entry["price"]
-                for entry in energyforecast_data
-                if entry["timestamp"] > last_known_ts
-            ][:num_missing_hours]
+            # Filter energyforecast for future timestamps. Only like compares
+            # with like: an unparseable string is never "later" than an instant.
+            future_epex = []
+            for entry in energyforecast_data:
+                entry_ts = timestamp_key(entry["timestamp"])
+                if (
+                    isinstance(entry_ts, type(last_known_ts))
+                    and entry_ts > last_known_ts
+                ):
+                    future_epex.append(entry["price"])
+            future_epex = future_epex[:num_missing_hours]
 
         else:
             # Simple index-based extraction
@@ -2197,15 +2378,43 @@ class PriceInterface(ForecastMetadataMixin):
             )
             is_valid_complete_data = 0 < complete_days <= 2
 
+            # A whole day is data worth trusting, and repeating it is a sound
+            # guess for tomorrow - while there is nothing better. With
+            # energyforecast configured there is: it learns what today's rates
+            # make of the spot price and prices tomorrow from the prediction.
+            # So that chain gets its turn, and the repetition stays as the
+            # thing it falls back to.
+            #
+            # Short-circuiting here instead meant tomorrow was a bit-exact copy
+            # of today for everyone whose EVCC serves whole days, however the
+            # smart forecast was configured - and the copy looks plausible
+            # enough on the chart that nobody could tell.
+            cyclic_fill_is_sound = is_valid_complete_data
+            learned_forecast_possible = (
+                is_valid_complete_data
+                and self._can_learn_a_forecast()
+                and window.real_slots < expected_slots
+            )
+
             if is_incomplete and is_valid_complete_data:
-                logger.debug(
-                    "[PRICE-IF] EVCC provided %d complete day(s) in %d entries — "
-                    "treating as valid complete data and using cyclic pattern "
-                    "for gap-filling",
-                    complete_days,
-                    actual_timeseries_count,
-                )
-                is_incomplete = False
+                if learned_forecast_possible:
+                    logger.debug(
+                        "[PRICE-IF] EVCC provided %d complete day(s) in %d "
+                        "entries - asking energyforecast.de for the %d slots it "
+                        "does not cover, today's pattern stays as the fallback",
+                        complete_days,
+                        actual_timeseries_count,
+                        expected_slots - window.real_slots,
+                    )
+                else:
+                    logger.debug(
+                        "[PRICE-IF] EVCC provided %d complete day(s) in %d entries — "
+                        "treating as valid complete data and using cyclic pattern "
+                        "for gap-filling",
+                        complete_days,
+                        actual_timeseries_count,
+                    )
+                    is_incomplete = False
             elif is_incomplete and not is_valid_complete_data:
                 # Two very different shapes land here, and only one is a fault.
                 #
@@ -2284,10 +2493,31 @@ class PriceInterface(ForecastMetadataMixin):
                         combined.extend(filler)
                     return combined
 
+                # What the forecast learns from: only the slots EVCC actually
+                # covered, each with its own timestamp. EVCC publishes from the
+                # current period on, so everything before window.first_covered
+                # is the first price copied back to midnight - learning from
+                # that pulled the factor down and got it rejected (#376).
+                anchor_epoch = (
+                    start_time
+                    if start_time is not None
+                    else local_midnight(self.time_zone)
+                ).timestamp()
+                learning_prices = [
+                    {
+                        "price": prices[slot],
+                        "timestamp": datetime.fromtimestamp(
+                            anchor_epoch + slot * self.time_frame_base,
+                            tz=dt_timezone.utc,
+                        ).isoformat(),
+                    }
+                    for slot in range(window.first_covered, num_real_slots)
+                ]
+
                 if real_prices and num_missing_slots > 0:
                     # Fallback 1: Try energyforecast.de smart price prediction
                     forecast_prices = self._fetch_adaptive_energyforecast_fallback(
-                        known_prices=real_prices,
+                        known_prices_with_ts=learning_prices,
                         num_missing_hours=num_forecast_prices_needed,
                     )
 
@@ -2304,9 +2534,14 @@ class PriceInterface(ForecastMetadataMixin):
                             forecast_type="smart_forecast",
                             source="energyforecast.de",
                         )
-                    # Fallback 2: Try yesterday's prices from history
+                    # Fallback 2: Try yesterday's prices from history.
+                    # Not when the placement's own repetition is sound: a whole
+                    # day repeated is today's curve, while this array still
+                    # holds what the run before midnight filled in, which is
+                    # yesterday's. Today is the better guess for tomorrow.
                     elif (
-                        len(self.last_successful_prices) > 0
+                        not cyclic_fill_is_sound
+                        and len(self.last_successful_prices) > 0
                         and len(self.last_successful_prices) == expected_slots
                     ):
                         logger.info(
@@ -2329,12 +2564,26 @@ class PriceInterface(ForecastMetadataMixin):
                         # last_successful_prices is populated and fallback 2
                         # takes over, which leaves cold start and a
                         # horizon-length mismatch.
-                        logger.warning(
-                            "[PRICE-IF] EVCC incomplete and no fallback available "
-                            "(energyforecast unreachable, no cached prices) - "
-                            "repeating today's prices for the %d remaining slots",
-                            num_missing_slots,
-                        )
+                        #
+                        # Unless a whole day was served: repeating that is this
+                        # shape's own policy, not a last resort, and a run
+                        # where the learning did not hold up is an ordinary
+                        # day. Alerting on it would put a warning on the UI
+                        # every few minutes for the rest of the day.
+                        if cyclic_fill_is_sound:
+                            logger.debug(
+                                "[PRICE-IF] No learned forecast this run - "
+                                "tomorrow keeps today's pattern for the %d "
+                                "remaining slots",
+                                num_missing_slots,
+                            )
+                        else:
+                            logger.warning(
+                                "[PRICE-IF] EVCC incomplete and no fallback available "
+                                "(energyforecast unreachable, no cached prices) - "
+                                "repeating today's prices for the %d remaining slots",
+                                num_missing_slots,
+                            )
                         # fill_price_gaps already repeated today's pattern into
                         # tomorrow's uncovered slots, so `prices` IS the
                         # repetition and is already horizon-length. Rebuilding

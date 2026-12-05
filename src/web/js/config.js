@@ -143,6 +143,8 @@ class ConfigurationManager {
         if (Array.isArray(schemaData.location_based_pv_sources)) {
             LOCATION_BASED_PV_SOURCES = schemaData.location_based_pv_sources;
         }
+        // Per-type starting values for managed loads; see _applyTypeDefaults.
+        this.managedLoadPresets = schemaData.managed_load_presets || {};
         const raw = await valuesRes.json();
 
         // Flatten export to dot-notation
@@ -603,7 +605,11 @@ class ConfigurationManager {
      * @returns {string} Field HTML
      */
     _renderField(f, entryValues = null) {
-        const val = this.values[f.key] ?? f.default;
+        // A managed-load field set to null on purpose - one its type derives, or "no
+        // limit" - shows empty, not the schema default: that default is the pool's.
+        const explicitNull = f.key.startsWith("managed_loads.")
+            && f.key in this.values && this.values[f.key] === null;
+        const val = explicitNull ? null : (this.values[f.key] ?? f.default);
         const isHidden = this._isDependencyHidden(f, entryValues) ? " hidden" : "";
 
         // A field EVCC manages (labels: "evcc_managed") reads out instead of
@@ -1255,8 +1261,41 @@ class ConfigurationManager {
             // Deliberately not added to originalValues, so every field counts as
             // changed and is sent on save.
         }
+        if (section === "managed_loads") {
+            this._applyTypeDefaults(newIdx, this.values[`${section}.${newIdx}.type`]);
+        }
 
         this._selectSection(section);
+    }
+
+    /**
+     * Seed a managed-load entry with what its type starts from.
+     *
+     * The schema holds one default per field, and for the heated stores it is the
+     * pool's - so an entry seeded from the schema alone saved a sauna aiming at 28 C
+     * and a house with a pool's volume. The preset values replace them; the fields a
+     * type derives for itself (a house's volume from its living area) are left empty
+     * so the runtime fills them from the entry's own inputs.
+     * @param {number|string} idx - Entry index
+     * @param {string} type - The entry's type
+     * @returns {boolean} True if a preset was applied
+     */
+    _applyTypeDefaults(idx, type) {
+        const preset = (this.managedLoadPresets || {})[type];
+        if (!preset) {
+            return false;
+        }
+        const prefix = `managed_loads.${idx}.`;
+        for (const [subKey, value] of Object.entries(preset.defaults || {})) {
+            if (subKey === "id" || subKey === "type") {
+                continue;
+            }
+            this.values[prefix + subKey] = value;
+        }
+        for (const subKey of preset.derived_keys || []) {
+            this.values[prefix + subKey] = null;
+        }
+        return true;
     }
 
     /**
@@ -1474,6 +1513,12 @@ class ConfigurationManager {
 
         // Special handling for managed_loads type changes: clear season fields if the new type doesn't support seasons
         const managedLoadTypeMatch = key.match(/^managed_loads\.(\d+)\.type$/);
+        if (managedLoadTypeMatch && this._applyTypeDefaults(managedLoadTypeMatch[1], value)) {
+            // A new type starts from its own values, not from the last type's: redraw
+            // the entry so the form shows them, and send them on save.
+            this._selectSection("managed_loads");
+            return;
+        }
         if (managedLoadTypeMatch) {
             const idx = managedLoadTypeMatch[1];
             const seasonStartKey = `managed_loads.${idx}.season_start`;
@@ -2316,40 +2361,43 @@ class ConfigurationManager {
     /**
      * Ask, then restart EOS Connect.
      *
-     * Confirmation goes through the overlay the rest of the UI uses; there is
-     * no window.confirm anywhere in this project.
+     * A dialog on top of whatever is open, never window.confirm and never the
+     * full-screen overlay: asked from inside Settings, Cancel has to leave
+     * Settings where they were.
      * @param {string} reason Recorded in the log, so it is clear what triggered it
      */
     restartNow(reason = "requested from the web interface") {
-        // Held on the manager rather than interpolated into the button's
-        // onclick: the reason is free text, and any quote in it would close the
-        // attribute early and take the rest of the markup with it.
+        // Held on the manager rather than interpolated into markup: the reason is
+        // free text.
         this._pendingRestartReason = reason;
 
         const pending = this.restartFields.length
-            ? `<p style="color:#ccc;font-size:0.9em;margin:0 0 14px 0;">
-                 Waiting to be applied: <strong>${this.restartFields.join(", ")}</strong>
-               </p>`
+            ? `<p>Waiting to be applied: <strong>${this.restartFields
+                .map(f => this._escapeHtml(String(f))).join(", ")}</strong></p>`
             : "";
 
-        showFullScreenOverlay("Restart EOS Connect", `
-            <div style="padding:8px 4px;max-width:520px;">
+        showDialog({
+            title: "Restart EOS Connect",
+            body: `
                 ${pending}
-                <p style="color:#ccc;font-size:0.9em;margin:0 0 14px 0;">
-                    EOS Connect restarts in place and comes back on this address.
+                <p>EOS Connect restarts in place and comes back on this address.
                     Optimization and inverter control pause for a few seconds;
-                    your settings and history are not touched.
-                </p>
-                <div style="display:flex;gap:10px;justify-content:flex-end;">
-                    <button class="config-btn config-btn-secondary"
-                            onclick="closeFullScreenOverlay()">Cancel</button>
-                    <button class="config-btn config-btn-primary"
-                            id="cfg-restart-confirm"
-                            onclick="configurationManager._doRestart()">
-                        <i class="fas fa-rotate"></i> Restart now
-                    </button>
-                </div>
-            </div>`);
+                    your settings and history are not touched.</p>`,
+            actions: [
+                { label: "Cancel", variant: "secondary" },
+                {
+                    label: "Restart now",
+                    icon: "fas fa-rotate",
+                    variant: "primary",
+                    id: "cfg-restart-confirm",
+                    onClick: () => {
+                        this._doRestart();
+                        // _doRestart closes the dialog itself once the request is out.
+                        return false;
+                    },
+                },
+            ],
+        });
     }
 
     /**
@@ -2374,7 +2422,7 @@ class ConfigurationManager {
 
             if (res.status === 409) {
                 this._showToast("A restart is already under way.", "warning");
-                closeFullScreenOverlay();
+                closeDialog();
                 return;
             }
             if (!res.ok) {
@@ -2389,6 +2437,7 @@ class ConfigurationManager {
             console.warn("[EOS Connect] Restart request did not complete cleanly:", err);
         }
 
+        closeDialog();
         closeFullScreenOverlay();
         this._showRestartProgress();
     }
