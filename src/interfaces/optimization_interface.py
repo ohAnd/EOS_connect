@@ -189,7 +189,7 @@ class OptimizationInterface:
                 "dc_charge_demand": 0,
                 "discharge_allowed": False,
                 "dyn_override_active": False,
-                "error": 0,
+                "error": False,
                 "hour": -1,
                 "slot": -1,
                 # None until the first optimization response; the control loop
@@ -202,7 +202,7 @@ class OptimizationInterface:
                 "dc_charge_demand": 0,
                 "discharge_allowed": False,
                 "dyn_override_active": False,
-                "error": 0,
+                "error": False,
                 "hour": -1,
                 "slot": -1,
                 # None until the first optimization response; the control loop
@@ -686,8 +686,10 @@ class OptimizationInterface:
             logger.error("[OPTIMIZATION] No control data in optimized response")
             response_error = True
 
-        self.last_control_data[0]["error"] = int(response_error)
-        self.last_control_data[1]["error"] = int(response_error)
+        # A bool, as the control loop tests it: stored as int(True) it read 1, which
+        # `is not True` let through, and a failed run was applied as 0/0/False.
+        self.last_control_data[0]["error"] = bool(response_error)
+        self.last_control_data[1]["error"] = bool(response_error)
         # The slot label is what the fast control loop matches against; "hour"
         # stays as a wall-clock mirror for anything external still reading it.
         next_step_time = (

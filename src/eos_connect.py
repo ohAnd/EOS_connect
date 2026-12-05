@@ -1961,7 +1961,7 @@ class OptimizationScheduler:
             )
             return
 
-        if error is not True:
+        if not error:
             # logger.debug(
             #     "[Main] Optimization fast control loop - current state: %s (Num: %s) "+
             #     "-> ac_charge_demand: %s, dc_charge_demand: %s, discharge_allowed: %s",
