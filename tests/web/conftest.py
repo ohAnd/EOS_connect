@@ -75,6 +75,10 @@ BOOTSTRAP_ONLY_CONFIG = {
 }
 
 
+#: What the stand-in renders as the version, as register_static_routes does.
+TEMPLATE_VERSION = "0.3.99-test"
+
+
 def _build_app(store, schema, module, docs_base=DOCS_BASE_RELEASE):
     """A minimal stand-in for the real server: the same blueprints and the same assets."""
     app = Flask(__name__)
@@ -88,7 +92,10 @@ def _build_app(store, schema, module, docs_base=DOCS_BASE_RELEASE):
         with open(os.path.join(WEB_DIR, "index.html"), encoding="utf-8") as fh:
             return make_response(
                 render_template_string(
-                    fh.read(), asset_version="test", docs_base_url=docs_base
+                    fh.read(),
+                    asset_version="test",
+                    docs_base_url=docs_base,
+                    eos_connect_version=TEMPLATE_VERSION,
                 )
             )
 

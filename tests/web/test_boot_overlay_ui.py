@@ -26,6 +26,7 @@ from src.config_web.backup import backup_bp, init_backup
 from src.config_web.migration import migrate_yaml_to_store
 from src.config_web.schema import ConfigSchema
 from src.config_web.store import ConfigStore
+from src.version import __version__
 
 from tests.config_web.test_api import _FakeModule, _sample_config
 from tests.web.conftest import WEB_DIR, _open_page
@@ -100,6 +101,25 @@ def test_the_overlay_reports_which_step_is_running(browser, boot_server):
         # The denominator is the whole catalogue, so the bar never grows its own scale.
         assert "of 21" in label
         assert page.text_content("#waiting_text").strip() == "Starting up ..."
+    finally:
+        page.context.close()
+
+
+@pytest.mark.browser
+def test_the_overlay_shows_the_running_version_during_boot(browser, boot_server):
+    # The version only reached the page through /json/current_controls.json,
+    # which the boot server answers without one: the overlay showed its
+    # placeholder for the whole start, and for good in rescue mode.
+    url, state = boot_server
+    state.begin("mqtt")
+
+    page = _open_page(browser, url)
+    try:
+        page.wait_for_selector("#boot-progress", state="visible")
+        assert (
+            page.text_content("#version_overlay").strip()
+            == f"EOS connect version: {__version__}"
+        )
     finally:
         page.context.close()
 
