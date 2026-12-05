@@ -2730,12 +2730,12 @@
       "type": "bool",
       "default": false,
       "section": "inverter",
-      "level": "standard",
+      "level": "expert",
       "description": "Block all Victron Modbus register writes, including VE.Bus setpoints, ESS mode and shutdown restoration. Monitoring stays available.",
       "labels": [
         "restart_required"
       ],
-      "help_url": "",
+      "help_url": "config-battery.html#victron-write-lock",
       "validation": {},
       "depends_on": {
         "inverter.type": [
@@ -2776,12 +2776,12 @@
       "type": "bool",
       "default": false,
       "section": "inverter",
-      "level": "standard",
+      "level": "expert",
       "description": "Run Victron PV priority continuously for testing with live DC PV from GX register 850. Log live load, measured PV, and calculated phase setpoints. Disable all Victron register writes while this option is enabled.",
       "labels": [
         "restart_required"
       ],
-      "help_url": "",
+      "help_url": "config-battery.html#victron-pv-priority",
       "validation": {},
       "depends_on": {
         "inverter.type": [
@@ -2804,7 +2804,7 @@
       "labels": [
         "restart_required"
       ],
-      "help_url": "",
+      "help_url": "config-battery.html#victron-pv-priority",
       "validation": {
         "min": 0
       },
@@ -2829,7 +2829,7 @@
       "labels": [
         "restart_required"
       ],
-      "help_url": "",
+      "help_url": "config-battery.html#victron-pv-priority",
       "validation": {
         "min": 1
       },

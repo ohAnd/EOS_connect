@@ -59,10 +59,13 @@ _TENS = {
 def spelled_number(word):
     """``"Ninety-five"`` -> 95, so the prose may keep writing numbers as words.
 
-    Only what the docs actually use: units, teens, tens, and a tens-unit pair.
-    Anything else raises rather than guessing, because a silently wrong parse
-    would turn this whole module into a test that always passes.
+    Only what the docs actually use: units, teens, tens, and a tens-unit pair,
+    or digits once a count passes ninety-nine. Anything else raises rather than
+    guessing, because a silently wrong parse would turn this whole module into a
+    test that always passes.
     """
+    if word.strip().isdigit():
+        return int(word)
     parts = word.strip().lower().replace("–", "-").split("-")
     if len(parts) == 1:
         single = parts[0]
@@ -155,10 +158,10 @@ def test_the_restart_count_matches_the_labelled_fields(schema):
         if "restart_required" in (entry.get("labels") or [])
     )
     in_guide = _claim(
-        "docs/user-guide/configuration.html", r"([A-Za-z-]+) settings need a restart"
+        "docs/user-guide/configuration.html", r"([A-Za-z0-9-]+) settings need a restart"
     )
     in_module = _claim(
-        "src/restart.py", r"([A-Za-z-]+) settings are marked ``restart_required``"
+        "src/restart.py", r"([A-Za-z0-9-]+) settings are marked ``restart_required``"
     )
     assert spelled_number(in_guide) == expected
     assert spelled_number(in_module) == expected

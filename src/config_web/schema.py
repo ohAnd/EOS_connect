@@ -2243,12 +2243,13 @@ _ALL_FIELDS: list[FieldDef] = [
         field_type="bool",
         default=False,
         section="inverter",
-        level="standard",
+        level="expert",
         description=(
             "Block all Victron Modbus register writes, including VE.Bus setpoints, "
             "ESS mode and shutdown restoration. Monitoring stays available."
         ),
         labels=["restart_required"],
+        help_url="config-battery.html#victron-write-lock",
         depends_on={"inverter.type": ["victron"]},
         display_group="Hardware",
     ),
@@ -2276,7 +2277,7 @@ _ALL_FIELDS: list[FieldDef] = [
         field_type="bool",
         default=False,
         section="inverter",
-        level="standard",
+        level="expert",
         description=(
             "Run Victron PV priority continuously for testing with live DC PV "
             "from GX register 850. Log live load, measured PV, "
@@ -2284,6 +2285,7 @@ _ALL_FIELDS: list[FieldDef] = [
             "register writes while this option is enabled."
         ),
         labels=["restart_required"],
+        help_url="config-battery.html#victron-pv-priority",
         depends_on={
             "inverter.type": ["victron"],
             "inverter.victron_avoid_discharge_method": ["pv_priority"],
@@ -2298,6 +2300,7 @@ _ALL_FIELDS: list[FieldDef] = [
         level="standard",
         description="Minimum plausible live household load in watts for Victron PV priority.",
         labels=["restart_required"],
+        help_url="config-battery.html#victron-pv-priority",
         validation={"min": 0},
         depends_on={
             "inverter.type": ["victron"],
@@ -2316,6 +2319,7 @@ _ALL_FIELDS: list[FieldDef] = [
             "Must be greater than the minimum. Out-of-range samples are discarded."
         ),
         labels=["restart_required"],
+        help_url="config-battery.html#victron-pv-priority",
         validation={"min": 1},
         depends_on={
             "inverter.type": ["victron"],

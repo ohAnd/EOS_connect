@@ -134,7 +134,7 @@
                         <a href="../advanced/index.html#control">Controlling the battery</a>.</p>
 
                     <h3 id="victron-avoid-discharge">Victron: how "avoid discharge" holds the battery</h3>
-                    <p>A Victron ESS can hold the battery in two ways, chosen with
+                    <p>A Victron ESS can hold the battery in three ways, chosen with
                         <code>inverter.victron_avoid_discharge_method</code>:</p>
                     <ul>
                         <li><strong><code>external_control</code></strong> (default) switches ESS to external
@@ -155,8 +155,51 @@
                             lasts, once a minute: DC-coupled PV would otherwise lift the SoC clear of the
                             minimum written when the hold began, and ESS would allow discharge again. It
                             never follows the SoC back down.</li>
+                        <li><strong><code>pv_priority</code></strong> is for a GX that is already in External
+                            Control (ESS mode 3), set on the GX or by another controller. During the hold,
+                            EOS Connect writes the AC setpoints of all three phases once a second so that the
+                            MultiPlus inverts DC-coupled PV for the house &mdash; up to the household load and
+                            up to the DC PV the GX measures &mdash; and the grid supplies the rest. If the
+                            battery starts to discharge anyway, the inverted share is lowered until it stops.
+                            Outside the hold EOS Connect writes nothing and leaves the GX to whatever controls
+                            it otherwise. See <a href="#victron-pv-priority">PV priority</a> for what it
+                            needs.</li>
                     </ul>
-                    <p>Charging from the grid uses external control with either setting.</p>
+                    <p>Charging from the grid uses external control with every setting.</p>
+
+                    <h4 id="victron-pv-priority">Victron: PV priority</h4>
+                    <p><code>pv_priority</code> only holds while the GX is in External Control. In any other
+                        ESS mode the GX runs as usual and the battery can discharge; the log then warns on
+                        every hold (<em>PV priority cannot hold</em>).</p>
+                    <p>It needs the household load as live power. EOS Connect reads it from the load sensor
+                        configured under <a href="config-data.html#load">Household load</a>, once a second during the hold,
+                        and the sensor has to report W or kW. A reading outside
+                        <code>inverter.victron_house_load_min_w</code> &hellip;
+                        <code>inverter.victron_house_load_max_w</code> is treated as implausible: that
+                        sample is skipped and nothing is written for it. The minimum has to be smaller than
+                        the maximum; otherwise PV priority stays off and the log says why at startup and on
+                        every hold. DC PV power and the load on each AC-Out phase come from the GX.</p>
+                    <p>To see what it would do before it writes anything, turn on
+                        <code>inverter.victron_pv_priority_dry_run</code>. From startup, every ten seconds,
+                        the log shows a <em>DRY RUN</em> line with live DC PV, household load, battery power,
+                        the AC balance of the MultiPlus, the GX ESS mode and minimum SoC, and the setpoints it
+                        would send. The dry run blocks every Victron register write, like the write lock
+                        below.</p>
+
+                    <h3 id="victron-write-lock">Victron: write lock</h3>
+                    <p><code>inverter.victron_write_lock</code> blocks every Victron register write: AC
+                        setpoints, ESS mode, the ESS minimum SoC, and the restore on shutdown. EOS Connect
+                        keeps reading from the GX, but holds and grid charging have no effect on the
+                        system.</p>
+
+                    <h3 id="victron-planning-min-soc">Victron: minimum SoC for planning</h3>
+                    <p>With a Victron inverter, the optimization plans with the higher of
+                        <code>battery.min_soc_percentage</code> and the ESS minimum SoC set on the GX, read
+                        before each run &mdash; the GX does not discharge below its own minimum, so energy
+                        below it is not counted as usable. During a <code>min_soc</code> hold, the raised
+                        value on the GX is EOS Connect's own, so planning uses
+                        <code>battery.min_soc_percentage</code>, the value the hold goes back to. If the GX
+                        cannot be read, the last value read is used.</p>
                     <div data-schema-section="inverter"></div>
                 </div>
 
