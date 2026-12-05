@@ -1118,6 +1118,27 @@ class PvInterface:
         values = self.pv_forcast_array if scale else self.pv_forcast_array_raw
         return self._as_of_today(values, self._pv_forecast_day)
 
+    def has_forecast_source(self):
+        """
+        Whether this configuration can produce a PV forecast at all.
+
+        Mirrors the dispatch in `get_summarized_pv_forecast`: evcc (with its
+        connection), timeseries and the built-in default need no installation,
+        every other source sums its installations. With none configured that sum
+        is empty for good, which is "no PV" rather than "not loaded yet" - the
+        optimizer then plans with zero PV instead of waiting for it.
+        """
+        source = (
+            self.config_source.get("source", "akkudoktor")
+            if isinstance(self.config_source, dict)
+            else None
+        )
+        if source in ("timeseries", "default"):
+            return True
+        if source == "evcc" and self.config_special:
+            return True
+        return bool(self.config)
+
     def _as_of_today(self, values, day):
         """
         A published array, read from today's midnight.

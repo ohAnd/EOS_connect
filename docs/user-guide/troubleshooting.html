@@ -337,6 +337,32 @@ KeyError: 0</code></pre>
                             successful run has stored a price curve. If it persists, check that
                             energyforecast.de is reachable from the container.</p>
 
+                        <h3 id="tb-waiting-for-input">"Waiting for input data" after a start</h3>
+                        <p><strong>Symptom:</strong> right after a start the dashboard shows
+                            <em>Waiting for input data</em> instead of the chart: a list of the
+                            input series, each marked <em>ready</em> or <em>loading</em>, and a
+                            bar that runs down to the next check. Once everything is there it
+                            reads <em>Calculating the first plan</em> until the chart appears. The
+                            log reports:</p>
+                        <pre><code>[OPTIMIZATION] Waiting for input data (PV forecast) - next check in 15 s</code></pre>
+                        <p><strong>Cause:</strong> the PV forecast, the electricity prices and the
+                            feed-in prices are fetched in the background once EOS Connect is up. The
+                            optimization needs all of them and does not run on an empty series: no
+                            optimizer can plan with it, and a PV forecast taken as zero would be a
+                            plan for a day without sun. Until each source has delivered once, the
+                            optimization checks again every 15&nbsp;seconds and leaves the inverter
+                            as it is. MQTT publishes <code>waiting for input data</code> on
+                            <code>optimization/state</code> meanwhile.</p>
+                        <p><strong>What to do:</strong> usually nothing &mdash; the first optimization
+                            follows within seconds of the last missing source, typically well under a
+                            minute after the start. If the wait lasts five minutes, the dashboard
+                            names the missing series with a link to the configuration, and the log
+                            says so once:</p>
+                        <pre><code>[OPTIMIZATION] Still no PV forecast after 5 min - no optimization until it is there; check the source's configuration and the log</code></pre>
+                        <p>Then that source is not answering at all: look further up in the log for
+                            its own error messages, and check its settings. Without PV configured,
+                            nothing is waited for &mdash; the optimization plans with no PV.</p>
+
                         <h3 id="tb-optimization-pause">The optimization pauses for a whole quarter hour</h3>
                         <p><strong>Symptom:</strong> in quarter-hourly mode the optimization usually runs
                             several times per slot, but now and then the log shows a pause of a full

@@ -1458,3 +1458,173 @@ input[type="number"] {
         overflow-wrap: anywhere;
     }
 }
+
+/* ===== First optimization: waiting for input data / calculating =====
+   Continues the startup progress in the overlay: same track, same accent. */
+.first-run {
+    max-width: 480px;
+    margin: 0 auto 20px auto;
+}
+
+.first-run[hidden] {
+    display: none;
+}
+
+.first-run__inputs {
+    list-style: none;
+    margin: 0 auto 18px auto;
+    padding: 0;
+    max-width: 320px;
+    text-align: left;
+}
+
+.first-run__input {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 7px 0;
+    font-size: 1em;
+    color: #fff;
+    transition: color 0.4s ease;
+}
+
+.first-run__input + .first-run__input {
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.first-run__input-state {
+    margin-left: auto;
+    font-size: 0.85em;
+    color: #9a9a9a;
+}
+
+.first-run__icon {
+    position: relative;
+    flex: 0 0 18px;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+}
+
+/* still loading: a ring that turns */
+.first-run__input--pending .first-run__icon {
+    border: 2px solid rgba(74, 158, 255, 0.25);
+    border-top-color: #4a9eff;
+    animation: first-run-spin 0.9s linear infinite;
+}
+
+/* arrived: a filled disc with a tick, popping in once */
+.first-run__input--ready {
+    color: #ccc;
+}
+
+.first-run__input--ready .first-run__icon {
+    background: #4a9eff;
+    animation: first-run-pop 0.35s ease-out;
+}
+
+.first-run__input--ready .first-run__icon::after {
+    content: "";
+    position: absolute;
+    left: 6px;
+    top: 3px;
+    width: 4px;
+    height: 8px;
+    border: solid #fff;
+    border-width: 0 2px 2px 0;
+    transform: rotate(45deg);
+}
+
+.first-run__input--ready .first-run__input-state {
+    color: #4a9eff;
+}
+
+.first-run__track {
+    position: relative;
+    height: 6px;
+    background: rgba(255, 255, 255, 0.15);
+    border-radius: 3px;
+    overflow: hidden;
+}
+
+.first-run__bar {
+    height: 100%;
+    width: 0%;
+    background: #4a9eff;
+    border-radius: 3px;
+}
+
+/* no known end - the check is running, or the first plan is calculating */
+.first-run__track--busy .first-run__bar {
+    position: absolute;
+    width: 35%;
+    animation: first-run-sweep 1.4s ease-in-out infinite;
+}
+
+.first-run__label {
+    font-size: 0.95em;
+    color: #ccc;
+    margin: 10px 0 0 0;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+}
+
+.first-run__hint {
+    margin: 18px auto 0 auto;
+    max-width: 420px;
+    padding: 12px 16px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.15);
+    font-size: 0.9em;
+    color: #ccc;
+}
+
+.first-run__hint[hidden] {
+    display: none;
+}
+
+.first-run__hint p {
+    margin: 0 0 10px 0;
+}
+
+.first-run__btn {
+    background-color: rgba(255, 255, 255, 0.1);
+    color: white;
+    border: 2px solid rgba(255, 255, 255, 0.3);
+    border-radius: 8px;
+    padding: 8px 16px;
+    font-size: 0.9em;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+}
+
+@keyframes first-run-spin {
+    to { transform: rotate(360deg); }
+}
+
+@keyframes first-run-pop {
+    0% { transform: scale(0.4); opacity: 0; }
+    70% { transform: scale(1.15); opacity: 1; }
+    100% { transform: scale(1); }
+}
+
+@keyframes first-run-sweep {
+    0% { left: -35%; }
+    100% { left: 100%; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .first-run__input--pending .first-run__icon,
+    .first-run__input--ready .first-run__icon,
+    .first-run__track--busy .first-run__bar {
+        animation: none;
+    }
+    .first-run__track--busy .first-run__bar {
+        left: 0;
+        width: 100%;
+        opacity: 0.5;
+    }
+}

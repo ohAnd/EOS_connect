@@ -245,6 +245,10 @@ function escapeHtml(text) {
 // Use handlingErrorInResponse from data.js
 function handlingErrorInResponse(data_response) {
     if (dataManager.hasErrorInResponse(data_response)) {
+        // Waiting for input data / calculating the first plan: shown like the startup.
+        if (firstRunView.render(data_response)) {
+            return true;
+        }
         const errorInfo = dataManager.getErrorInfo(data_response);
 
         const overlay = document.getElementById('overlay');
@@ -257,6 +261,7 @@ function handlingErrorInResponse(data_response) {
 
         return true;
     }
+    firstRunView.hide();
     return false;
 }
 
@@ -439,6 +444,8 @@ const bootProgress = {
 
         if (overlay) overlay.style.display = "flex";
         if (errorText) errorText.innerText = "";
+        // A restart brings the startup back over whatever the last run showed.
+        if (window.firstRunView) window.firstRunView.hide();
 
         if (status.fatal) {
             if (waiting) waiting.innerText = "Startup stopped";
@@ -483,14 +490,226 @@ const bootProgress = {
 // window property is a plain lookup that cannot.
 window.bootProgress = bootProgress;
 
+/**
+ * The overlay between the end of the startup and the first plan.
+ *
+ * The scheduler's placeholder response says which phase that is:
+ * "Waiting for input data" carries the series it checked, which have arrived,
+ * and when it looks again (input_readiness.waiting_response); "starting up"
+ * means the request is out and the optimizer is calculating. Both continue the
+ * startup's look - title, bar, grey label - instead of a yellow error line.
+ *
+ * The countdown ends at the server's next check time; when the browser's clock
+ * plainly disagrees with the server's it runs the full interval from the moment
+ * the response is seen instead. The elapsed time is counted from the start of
+ * that countdown plus what the server reports as waited before it.
+ */
+const firstRunView = {
+    _check: null,
+    _seenAt: 0,
+    _deadline: 0,
+    _waitedBase: 0,
+    _timer: null,
+    _inputs: null,
+    _inputsKey: "",
+    _phase: null,
+
+    _el(id) {
+        return document.getElementById(id);
+    },
+
+    /** Renders *response* if it is one of the two phases; false otherwise. */
+    render(response) {
+        const status = String((response && response.status) || "").toLowerCase();
+        if (status === "waiting for input data") {
+            this._showWaiting(response);
+            return true;
+        }
+        if (status === "starting up") {
+            this._showCalculating();
+            return true;
+        }
+        this.hide();
+        return false;
+    },
+
+    hide() {
+        const box = this._el("first-run");
+        if (box) box.hidden = true;
+        this._stopTimer();
+        this._check = null;
+        this._inputs = null;
+        this._inputsKey = "";
+        this._phase = null;
+    },
+
+    _frame(title) {
+        const overlay = this._el("overlay");
+        const waiting = this._el("waiting_text");
+        const errorText = this._el("waiting_error_text");
+        const box = this._el("first-run");
+        if (overlay) overlay.style.display = "flex";
+        if (waiting) waiting.innerText = title;
+        if (errorText) errorText.innerText = "";
+        if (box) box.hidden = false;
+    },
+
+    _showWaiting(response) {
+        this._frame("Waiting for input data");
+        this._phase = "waiting";
+
+        const inputs = Array.isArray(response.inputs)
+            ? response.inputs
+            : (response.waiting_for || []).map(key => ({ key, label: key, ready: false }));
+        this._renderInputs(inputs);
+        this._renderHint(response.overdue ? inputs.filter(i => !i.ready) : []);
+
+        const check = response.next_check_at || response.message || "";
+        if (check !== this._check) {
+            this._check = check;
+            const retryMs = (Number(response.retry_seconds) || 15) * 1000;
+            const now = Date.now();
+            const since = Date.parse(response.waiting_since);
+            const next = Date.parse(response.next_check_at);
+            // The response can reach the page a few seconds late (data.js caches
+            // it), so the server's check time sets the countdown - unless the two
+            // clocks plainly disagree, then the full interval from now.
+            const left = next - now;
+            this._deadline = Number.isFinite(left) && left >= 0 && left <= retryMs + 2000
+                ? next
+                : now + retryMs;
+            // Waited until the check that sent this response, from server times only.
+            this._waitedBase = Number.isFinite(since) && Number.isFinite(next)
+                ? Math.max(0, next - since - retryMs)
+                : 0;
+            this._seenAt = this._deadline - retryMs;
+            this._runDown(Math.max(0, this._deadline - now), retryMs);
+        }
+        this._startTimer();
+        this._tick();
+    },
+
+    _showCalculating() {
+        this._frame("Calculating the first plan ...");
+        this._phase = "calculating";
+        this._stopTimer();
+        this._check = null;
+        this._renderHint([]);
+        if (this._inputs) {
+            // Coming from the wait: everything it listed has arrived.
+            this._renderInputs(this._inputs.map(i => ({ ...i, ready: true })));
+        }
+        this._busy(true);
+        const label = this._el("first-run-label");
+        if (label) {
+            label.innerText = this._inputs
+                ? "All input data is there \u2014 the optimizer is at work."
+                : "The optimizer is at work.";
+        }
+    },
+
+    _renderInputs(inputs) {
+        const list = this._el("first-run-inputs");
+        if (!list) return;
+        const key = JSON.stringify(inputs.map(i => [i.key, !!i.ready]));
+        this._inputs = inputs;
+        if (key === this._inputsKey) return; // unchanged: keep the running animations
+        this._inputsKey = key;
+        list.hidden = inputs.length === 0;
+        list.replaceChildren(...inputs.map(input => {
+            const item = document.createElement("li");
+            item.className = "first-run__input first-run__input--"
+                + (input.ready ? "ready" : "pending");
+            item.dataset.key = input.key;
+            const icon = document.createElement("span");
+            icon.className = "first-run__icon";
+            icon.setAttribute("aria-hidden", "true");
+            const name = document.createElement("span");
+            const label = String(input.label || input.key);
+            name.textContent = label.charAt(0).toUpperCase() + label.slice(1);
+            const state = document.createElement("span");
+            state.className = "first-run__input-state";
+            state.textContent = input.ready ? "ready" : "loading \u2026";
+            item.append(icon, name, state);
+            return item;
+        }));
+    },
+
+    _renderHint(stillMissing) {
+        const hint = this._el("first-run-hint");
+        const text = this._el("first-run-hint-text");
+        if (!hint) return;
+        hint.hidden = stillMissing.length === 0;
+        if (text && stillMissing.length) {
+            const names = stillMissing.map(i => i.label).join(", ");
+            text.textContent = "Still no " + names + " after 5 minutes. Check the source in the "
+                + "configuration and the log \u2014 the optimization keeps waiting and never "
+                + "plans with missing data.";
+        }
+    },
+
+    /** The bar empties over the *ms* left of a *totalMs* wait. */
+    _runDown(ms, totalMs) {
+        const bar = this._el("first-run-bar");
+        this._busy(false);
+        if (!bar) return;
+        bar.style.transition = "none";
+        bar.style.width = (100 * Math.min(1, ms / totalMs)).toFixed(1) + "%";
+        void bar.offsetWidth; // commit the full bar before the transition starts
+        bar.style.transition = "width " + ms + "ms linear";
+        bar.style.width = "0%";
+    },
+
+    _busy(on) {
+        const bar = this._el("first-run-bar");
+        const track = bar && bar.parentElement;
+        if (!track) return;
+        track.classList.toggle("first-run__track--busy", on);
+        if (on) {
+            bar.style.transition = "none";
+            bar.style.width = "";
+        }
+    },
+
+    _tick() {
+        if (this._phase !== "waiting") return;
+        const label = this._el("first-run-label");
+        const now = Date.now();
+        const left = Math.ceil((this._deadline - now) / 1000);
+        const waited = Math.round((this._waitedBase + now - this._seenAt) / 1000);
+        const minutes = Math.floor(waited / 60);
+        const seconds = String(waited % 60).padStart(2, "0");
+        const since = "waiting for " + minutes + ":" + seconds;
+        if (left > 0) {
+            if (label) label.innerText = "Next check in " + left + " s \u00b7 " + since;
+        } else {
+            this._busy(true);
+            if (label) label.innerText = "Checking now \u2026 \u00b7 " + since;
+        }
+    },
+
+    _startTimer() {
+        if (!this._timer) this._timer = setInterval(() => this._tick(), 250);
+    },
+
+    _stopTimer() {
+        if (this._timer) clearInterval(this._timer);
+        this._timer = null;
+    },
+};
+
+window.firstRunView = firstRunView;
+
 // Wired here rather than inline in the HTML so the overlay markup stays free of
 // behaviour; showConfigurationMenu is defined in ui.js.
 document.addEventListener("DOMContentLoaded", () => {
-    const btn = document.getElementById("boot-fatal-config-btn");
-    if (btn) {
-        btn.addEventListener("click", () => {
-            if (typeof showConfigurationMenu === "function") showConfigurationMenu();
-        });
+    for (const id of ["boot-fatal-config-btn", "first-run-config-btn"]) {
+        const btn = document.getElementById(id);
+        if (btn) {
+            btn.addEventListener("click", () => {
+                if (typeof showConfigurationMenu === "function") showConfigurationMenu();
+            });
+        }
     }
 });
 
@@ -600,6 +819,7 @@ async function init() {
         const errorText = document.getElementById('waiting_error_text');
 
         if (overlay) overlay.style.display = 'flex';
+        firstRunView.hide();
         if (waitingText) waitingText.innerText = "Connection Error";
         if (errorText) errorText.innerText = error.message;
 

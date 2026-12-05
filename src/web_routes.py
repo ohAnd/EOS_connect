@@ -90,6 +90,7 @@ def register_static_routes(flask_app, base_path):
                 html_file.read(),
                 asset_version=f"{__version__}-{int(time.time())}",
                 docs_base_url=docs_base_url(__version__),
+                eos_connect_version=__version__,
             )
         return _no_store(make_response(rendered_html))
 
