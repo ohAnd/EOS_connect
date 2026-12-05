@@ -411,7 +411,9 @@ class PriceInterface(ForecastMetadataMixin):
         self.time_frame_base = time_frame_base
         self.time_zone = timezone
         self.current_prices = []
-        self.default_prices = [0.0001] * 48  # if external data are not available
+        # The 10 ct/kWh placeholder if external data are not available, one value per
+        # slot - see _default_prices for the length served.
+        self.default_prices = [0.0001] * 48
         self.price_currency = self.__determine_price_currency()
 
         # Add retry mechanism attributes
@@ -641,6 +643,17 @@ class PriceInterface(ForecastMetadataMixin):
             start_time.strftime("%Y-%m-%d %H:%M"),
         )
 
+    def _default_prices(self, tgt_duration):
+        """
+        The placeholder for *tgt_duration* slots.
+
+        Cut from the 48-entry list it served only 48 values in quarter-hour mode,
+        where the horizon is 192 slots: every other series of the request had 192,
+        and the EOS server rejects lists of different lengths.
+        """
+        value = self.default_prices[0] if self.default_prices else 0.0001
+        return [value] * int(tgt_duration)
+
     def get_current_prices(self):
         """
         Returns the current prices.
@@ -776,14 +789,13 @@ class PriceInterface(ForecastMetadataMixin):
         elif self.src == "default":
             prices = self.__retrieve_prices_from_akkudoktor(tgt_duration, start_time)
         else:
-            prices = self.default_prices
             logger.error(
                 "[PRICE-IF] Price source currently not supported."
                 + " Using default prices (0,10 ct/kWh)."
             )
             # Nothing below may adjust this: the placeholder is not an exchange
             # price, and an unsupported source must not silently grow a grid fee.
-            return prices[:tgt_duration]
+            return self._default_prices(tgt_duration)
 
         if prices and self.src in EXCHANGE_PRICE_SOURCES:
             # Exchange prices only — see EXCHANGE_PRICE_SOURCES. The cache below
@@ -836,7 +848,7 @@ class PriceInterface(ForecastMetadataMixin):
                         + " Using default prices (0.10 ct/kWh).",
                         self.consecutive_failures,
                     )
-                prices = self.default_prices[:tgt_duration]
+                prices = self._default_prices(tgt_duration)
         else:
             # Success - reset failure counter and store successful prices
             self.consecutive_failures = 0
