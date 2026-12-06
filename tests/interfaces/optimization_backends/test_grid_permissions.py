@@ -200,3 +200,11 @@ def test_without_grid_charging_the_plan_never_charges_from_the_grid():
 def test_grid_charging_is_still_planned_by_default_when_it_pays():
     # No sun, a nearly empty battery, noon import at 12 ct against 34 ct at night.
     assert max(_solve(soc=10, pv=[0] * 24)["ac_charge"]) > 0
+
+
+def test_a_plan_that_sells_says_so_to_the_control_layer():
+    # Without the signal the inverter would only be told "discharge allowed".
+    selling = _solve(discharge_to_grid=True)
+    night = [selling["discharge_to_grid"][h] for h in range(24) if DAY_PV[h] == 0]
+    assert max(night) > 0
+    assert max(_solve(discharge_to_grid=False)["discharge_to_grid"]) == 0

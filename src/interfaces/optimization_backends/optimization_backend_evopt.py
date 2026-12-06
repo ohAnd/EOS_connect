@@ -899,7 +899,8 @@ class EVOptBackend:
         to create the full n_control-length arrays.
 
         Returns:
-            dict with keys: ac_charge, dc_charge, discharge_allowed
+            dict with keys: ac_charge, dc_charge, discharge_allowed,
+            discharge_to_grid, discharge_to_grid_export, c_max, d_max
         """
         charging_power = full_arrays["charging_power"]
         discharging_power = full_arrays["discharging_power"]
@@ -971,10 +972,37 @@ class EVOptBackend:
             else:
                 discharge_allowed.append(0)
 
+        # discharge_to_grid: where the plan discharges the battery while it feeds
+        # in, the battery is meant to deliver more than the house takes - and
+        # "discharge allowed" alone would only ever cover the house. Two values in
+        # the ac_charge convention - the slot's energy against d_max for an hour:
+        # - discharge_to_grid: the battery's whole planned power (house + export),
+        #   for an inverter that takes a minimum discharge power (Fronius);
+        # - discharge_to_grid_export: the part of it that goes to the grid, for one
+        #   that takes a setpoint at the grid connection (Victron).
+        # In a slot that exports PV the battery does not discharge, so a slot with
+        # both is battery feed-in - which the plan only contains where it may
+        # (battery_discharge_to_grid).
+        discharge_to_grid = []
+        discharge_to_grid_export = []
+        for i in range(n_result):
+            dp = float(discharging_power[i]) if i < len(discharging_power) else 0.0
+            ge = float(grid_export[i]) if i < len(grid_export) else 0.0
+            if dp > 1e-9 and ge > 1e-6:
+                discharge_to_grid.append(max(0.0, min(1.0, dp / float(d_max))))
+                discharge_to_grid_export.append(
+                    max(0.0, min(1.0, min(dp, ge) / float(d_max)))
+                )
+            else:
+                discharge_to_grid.append(0.0)
+                discharge_to_grid_export.append(0.0)
+
         return {
             "ac_charge": ac_charge,
             "dc_charge": dc_charge,
             "discharge_allowed": discharge_allowed,
+            "discharge_to_grid": discharge_to_grid,
+            "discharge_to_grid_export": discharge_to_grid_export,
             "c_max": c_max,
             "d_max": d_max,
         }
@@ -1120,6 +1148,10 @@ class EVOptBackend:
             + [float(x) for x in control_arrays["dc_charge"]],
             "discharge_allowed": time_params["pad_past"]
             + [int(x) for x in control_arrays["discharge_allowed"]],
+            "discharge_to_grid": time_params["pad_past"]
+            + [float(x) for x in control_arrays.get("discharge_to_grid", [])],
+            "discharge_to_grid_export": time_params["pad_past"]
+            + [float(x) for x in control_arrays.get("discharge_to_grid_export", [])],
             "eautocharge_hours_float": None,
             "result": result_data,
         }
