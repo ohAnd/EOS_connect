@@ -19,6 +19,7 @@ try:  # running from src/ as a script - src/ is on sys.path
         AC_CHARGE_LIMIT_KEY,
         EOSGeneticPath,
         supports_ac_charge_limit,
+        supports_battery_feed_in,
         supports_device_profiles,
         supports_genetic_optimize,
     )
@@ -27,6 +28,7 @@ except ImportError:  # imported as src.interfaces... (tests)
         AC_CHARGE_LIMIT_KEY,
         EOSGeneticPath,
         supports_ac_charge_limit,
+        supports_battery_feed_in,
         supports_device_profiles,
         supports_genetic_optimize,
     )
@@ -75,6 +77,11 @@ class EOSBackend:
         self.last_optimization_runtime_number = 0
         self.eos_version = "0.0.2"  # default
         self._genetic_path = None
+        # What the plan may do with the grid, set before every run by
+        # OptimizationInterface.apply_grid_permissions. Only the GENETIC path
+        # can plan battery feed-in; grid charging has no switch on EOS.
+        self.battery_charge_from_grid = True
+        self.battery_discharge_to_grid = False
         # Whether the server reads inverter.max_ac_charge_power_w; asked once below.
         self._ac_charge_limit_supported = False
         try:
@@ -162,6 +169,7 @@ class EOSBackend:
                         self.__get_config_path,
                         self.__set_config_path,
                         device_profiles=device_profiles,
+                        battery_feed_in=supports_battery_feed_in(self.base_url),
                     )
                     logger.info(
                         "[OPT-EOS] EOS server offers /v1/optimize - using it "
@@ -419,6 +427,7 @@ class EOSBackend:
         now = now or datetime.now(self.time_zone)
         eos_request = self._drop_unsupported_inverter_keys(eos_request)
         if self._genetic_path is not None:
+            self._genetic_path.discharge_to_grid = self.battery_discharge_to_grid
             return self._genetic_path.optimize(eos_request, timeout, now=now)
         # Adjust all arrays for DST before sending to EOS server.
         # Sources always produce 48 (hourly) or 192 (15-min) slots.

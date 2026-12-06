@@ -326,8 +326,9 @@ class OptimizationInterface:
         """
         Hand the backend what its plan may do with the grid.
 
-        Only the EVopt backends plan grid charging and battery feed-in as separate
-        decisions; the EOS server has no such switch, so it is left alone.
+        The EVopt backends plan grid charging and battery feed-in as separate
+        decisions; the EOS server plans battery feed-in on builds that can (see
+        ``supports_battery_feed_in``) and has no grid-charging switch.
         Discharging into the grid reaches the plan only where the inverter can
         force a discharge - elsewhere the plan would sell energy the battery never
         delivers. A setting that cannot take effect is reported once.

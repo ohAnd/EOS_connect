@@ -366,11 +366,14 @@ KeyError: 0</code></pre>
                         <h3 id="tb-no-battery-feed-in">The plan no longer sells battery energy at night</h3>
                         <p><strong>Symptom:</strong> with a dynamic feed-in tariff the built-in optimizer or
                             EVopt used to plan feeding the battery into the grid when that paid, and now it
-                            only discharges for the house.</p>
+                            only discharges for the house. On the EOS server, direct marketing turned on in
+                            EOSdash is off again after the next run.</p>
                         <p><strong>Cause:</strong> discharging into the grid is a setting of its own,
                             <code>eos.battery_discharge_to_grid</code>, and off by default. The plan only
                             contains it where the inverter can be made to deliver it &mdash; otherwise it
-                            would count feed-in revenue for energy the inverter keeps for the house.</p>
+                            would count feed-in revenue for energy the inverter keeps for the house. On the
+                            EOS server, EOS Connect sets <code>feedintariff.direct_marketing_enabled</code>
+                            from this setting on every run.</p>
                         <p><strong>What to do:</strong> if you want the battery to feed in, turn the setting
                             on &mdash; it needs Fronius GEN24, Victron, or Home Assistant with a
                             <code>discharge_to_grid</code> sequence. See

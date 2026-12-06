@@ -898,11 +898,12 @@ _ALL_FIELDS: list[FieldDef] = [
         level="standard",
         description=(
             "Let the plan discharge the battery into the grid when feeding in pays."
-            " Needs an inverter that can force a discharge"
+            " Needs an inverter that can force a discharge - and with the EOS"
+            " server a build that plans battery feed-in"
         ),
         labels=[],
         help_url="config-optimizer.html#grid-permissions",
-        depends_on={"eos.source": ["evopt", "local_evopt"]},
+        depends_on={"eos.source": ["eos_server", "evopt", "local_evopt"]},
         display_group="Optimization",
         hot_reload=True,
         notice_when={
