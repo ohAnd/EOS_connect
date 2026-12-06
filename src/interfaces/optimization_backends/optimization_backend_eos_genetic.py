@@ -218,6 +218,75 @@ def supports_ac_charge_limit(base_url, timeout=10):
     )
 
 
+#: The EOS setting that lets GENETIC plan battery feed-in ("direct marketing").
+DIRECT_MARKETING_KEY = "direct_marketing_enabled"
+
+
+def supports_battery_feed_in(base_url, timeout=10):
+    """
+    Whether this EOS server can plan discharging the battery into the grid.
+
+    GENETIC plans battery feed-in only with ``feedintariff.direct_marketing_enabled``
+    on, and answers it as ``battery_grid_export_allowed`` and
+    ``battery_grid_export_factor``. 0.4.0rc3 already lists those answer fields
+    but never fills them; the setting arrived with the planning itself, so the
+    setting is what is asked for.
+
+    Returns:
+        bool: True when some schema of the server has the setting. An
+        unreachable server returns False - the plan then keeps the battery for
+        the house, as every older server does.
+    """
+    try:
+        schemas = (
+            _fetch_openapi(base_url, timeout).get("components", {}).get("schemas", {})
+        )
+    except (requests.exceptions.RequestException, ValueError, AttributeError) as err:
+        logger.warning(
+            "[OPT-EOS] Could not ask the EOS server at %s whether it plans battery "
+            "feed-in (%s: %s) - planning without it",
+            base_url,
+            type(err).__name__,
+            err,
+        )
+        return False
+    if not isinstance(schemas, dict):
+        return False
+    return any(
+        isinstance(schema, dict)
+        and DIRECT_MARKETING_KEY in (schema.get("properties") or {})
+        for schema in schemas.values()
+    )
+
+
+def _export_shares(solution):
+    """
+    The planned battery feed-in per slot, as a share of the rated discharge power.
+
+    ``battery_grid_export_factor`` is the export level where
+    ``battery_grid_export_allowed`` is 1; EOS documents an empty factor array as
+    "exports at full power wherever allowed".
+    """
+    allowed = solution.get("battery_grid_export_allowed")
+    if not isinstance(allowed, list) or not allowed:
+        return []
+    factors = solution.get("battery_grid_export_factor")
+    if not isinstance(factors, list):
+        factors = []
+    shares = []
+    for index, flag in enumerate(allowed):
+        if not flag:
+            shares.append(0.0)
+            continue
+        factor = factors[index] if index < len(factors) else 1.0
+        try:
+            factor = float(factor)
+        except (TypeError, ValueError):
+            factor = 0.0
+        shares.append(min(max(factor, 0.0), 1.0))
+    return shares
+
+
 def _to_profile_settings(group, settings):
     """
     Rewrite flat device settings into the shape of a server with profiles.
@@ -299,6 +368,7 @@ class EOSGeneticPath:  # pylint: disable=too-many-instance-attributes
         get_config,
         set_config,
         device_profiles=False,
+        battery_feed_in=False,
     ):
         """
         Args:
@@ -309,6 +379,8 @@ class EOSGeneticPath:  # pylint: disable=too-many-instance-attributes
             set_config (callable): ``path, value -> bool``, from the owning backend.
             device_profiles (bool): Whether the server describes devices by
                 profile, see ``supports_device_profiles``.
+            battery_feed_in (bool): Whether the server can plan battery feed-in,
+                see ``supports_battery_feed_in``.
         """
         self.base_url = base_url
         self.time_frame_base = time_frame_base
@@ -316,6 +388,11 @@ class EOSGeneticPath:  # pylint: disable=too-many-instance-attributes
         self._get_config = get_config
         self._set_config = set_config
         self.device_profiles = device_profiles
+        self.battery_feed_in = battery_feed_in
+        #: Whether this run's plan may feed the battery into the grid - the
+        #: setting and the inverter's ability, set by the owning backend.
+        self.discharge_to_grid = False
+        self._feed_in_gap_reported = False
         #: What was last written to devices/*, so an unchanged cycle writes nothing.
         self._mirrored_devices = {}
         #: Groups whose dropped efficiencies were already reported.
@@ -468,6 +545,8 @@ class EOSGeneticPath:  # pylint: disable=too-many-instance-attributes
         self._set_config("optimization/genetic/interval_sec", self.time_frame_base)
         self._set_config("optimization/genetic/horizon_hours", horizon_hours)
 
+        self._apply_feed_in_permission()
+
         battery_price = (eos_request.get("ems") or {}).get("preis_euro_pro_wh_akku")
         if battery_price is not None:
             self._set_config("optimization/genetic/terminal_value_mode", "FIXED")
@@ -477,6 +556,28 @@ class EOSGeneticPath:  # pylint: disable=too-many-instance-attributes
                 float(battery_price) * 1000,
             )
         return horizon_hours
+
+    def _apply_feed_in_permission(self):
+        """
+        Tell the server whether its plan may feed the battery into the grid.
+
+        Written every run, like the slot width: the setting and the inverter
+        can change between runs, and a plan that sells what the inverter never
+        delivers shows revenue that does not happen. That overrides a value set
+        in EOSdash - EOS Connect's setting decides.
+        """
+        if self.battery_feed_in:
+            self._set_config(
+                "feedintariff/" + DIRECT_MARKETING_KEY, bool(self.discharge_to_grid)
+            )
+            return
+        if self.discharge_to_grid and not self._feed_in_gap_reported:
+            logger.warning(
+                "[OPT-EOS] 'Discharge battery to grid' is on, but this EOS server"
+                " cannot plan battery feed-in - the plan keeps the battery for the"
+                " house"
+            )
+            self._feed_in_gap_reported = True
 
     # ------------------------------------------------------------------
     # Request and response translation
@@ -545,7 +646,7 @@ class EOSGeneticPath:  # pylint: disable=too-many-instance-attributes
             return anchored[:total_slots]
         return anchored + [anchored[-1]] * (total_slots - len(anchored))
 
-    def _normalize(self, solution, first_slot, total_slots):
+    def _normalize(self, solution, first_slot, total_slots, eos_request=None):
         """
         Turn a GENETIC solution into the shape the rest of EOS Connect reads.
 
@@ -583,8 +684,12 @@ class EOSGeneticPath:  # pylint: disable=too-many-instance-attributes
         counted as a full slot, the energy was delivered four times over in that
         quarter hour - the #371 pattern again, on every run off a slot boundary.
         Servers that do not send the field plan whole slots, hence 1.0.
+
+        Planned battery feed-in becomes ``discharge_to_grid`` and
+        ``discharge_to_grid_export``, see ``_feed_in_arrays``.
         """
         normalized = dict(solution)
+        normalized.update(self._feed_in_arrays(solution, first_slot, eos_request))
         if isinstance(normalized.get("ac_charge"), list):
             slot_hours = self.time_frame_base / 3600.0
             normalized["ac_charge"] = [
@@ -592,7 +697,13 @@ class EOSGeneticPath:  # pylint: disable=too-many-instance-attributes
             ]
             if normalized["ac_charge"]:
                 normalized["ac_charge"][0] *= _first_slot_fraction(solution)
-        for key in ("ac_charge", "dc_charge", "discharge_allowed"):
+        for key in (
+            "ac_charge",
+            "dc_charge",
+            "discharge_allowed",
+            "discharge_to_grid",
+            "discharge_to_grid_export",
+        ):
             if key in normalized:
                 normalized[key] = self._to_midnight_anchored(
                     normalized[key], first_slot, total_slots
@@ -603,6 +714,82 @@ class EOSGeneticPath:  # pylint: disable=too-many-instance-attributes
         if isinstance(start, int) and not isinstance(start, bool):
             normalized["washingstart"] = start + first_slot
         return normalized
+
+    def _feed_in_arrays(self, solution, first_slot, eos_request):
+        """
+        GENETIC's planned battery feed-in in the shape the control layer reads.
+
+        Both arrays use the ``ac_charge`` convention - a share of
+        ``max_charge_power_w`` that, times that power, is the slot's energy in
+        Wh - and still start at *now*; ``_normalize`` anchors them with the rest.
+
+        ``battery_grid_export_factor`` is the part of the rated discharge power
+        that goes into the grid. EOS covers the house from the battery first and
+        exports from what power is left, so the export is
+        ``min(factor, 1 - house)`` and the battery's own discharge is the house's
+        share plus the export:
+
+        - ``discharge_to_grid_export`` - the grid side, what Victron's setpoint
+          wants;
+        - ``discharge_to_grid`` - the battery side, what Fronius' DISCHARGE_MIN
+          wants. The house's share is the load PV does not cover, from the
+          forecasts sent with the request.
+
+        The rated discharge power is ``max_charge_power_w``: EOS Connect writes
+        the battery's discharge limit equal to it.
+
+        Nothing is planned for the grid unless this run allowed it - a server
+        whose own setting still has feed-in on would otherwise sell energy the
+        inverter never delivers.
+        """
+        shares = _export_shares(solution)
+        if not shares:
+            return {}
+        if not self.discharge_to_grid:
+            zeros = [0.0] * len(shares)
+            return {"discharge_to_grid": zeros, "discharge_to_grid_export": list(zeros)}
+
+        house_share = self._house_share(solution, first_slot, eos_request)
+        slot_hours = self.time_frame_base / 3600.0
+        battery_side, grid_side = [], []
+        for index, share in enumerate(shares):
+            # A full slot at the rated power, in the ac_charge convention.
+            full = slot_hours * (_first_slot_fraction(solution) if index == 0 else 1.0)
+            house = min(house_share(index), full)
+            export = min(share * full, full - house) if share > 0.0 else 0.0
+            battery_side.append(house + export if export > 0.0 else 0.0)
+            grid_side.append(max(export, 0.0))
+        return {"discharge_to_grid": battery_side, "discharge_to_grid_export": grid_side}
+
+    @staticmethod
+    def _house_share(solution, first_slot, eos_request):
+        """
+        The load PV leaves to the battery, per slot from *now*, as a share of
+        ``max_charge_power_w`` - the ac_charge convention again.
+
+        Read from the forecasts sent with the request, which count from
+        midnight. Without them, or without a battery power, the house counts as
+        covered: the battery side is then the export alone.
+        """
+        request = eos_request or {}
+        ems = request.get("ems") or {}
+        load = ems.get("gesamtlast") or []
+        pv = ems.get("pv_prognose_wh") or []
+        try:
+            max_power = float((request.get("pv_akku") or {}).get("max_charge_power_w") or 0)
+        except (TypeError, ValueError):
+            max_power = 0.0
+
+        def share(index):
+            slot = first_slot + index
+            if max_power <= 0.0 or slot >= len(load) or slot >= len(pv):
+                return 0.0
+            deficit_wh = max(float(load[slot] or 0.0) - float(pv[slot] or 0.0), 0.0)
+            if index == 0:
+                deficit_wh *= _first_slot_fraction(solution)
+            return deficit_wh / max_power
+
+        return share
 
     # ------------------------------------------------------------------
     # Entry point
@@ -684,7 +871,7 @@ class EOSGeneticPath:  # pylint: disable=too-many-instance-attributes
         # Plus the grid these arrays are laid on - see
         # OptimizationInterface.rebase_response.
         return {
-            **self._normalize(response.json(), first_slot, total_slots),
+            **self._normalize(response.json(), first_slot, total_slots, eos_request),
             "plan_anchor": local_midnight(self.time_zone, now).isoformat(),
             "plan_slot": first_slot,
         }, elapsed

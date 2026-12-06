@@ -49,7 +49,9 @@
                         battery is being told to do and why. Change any setting behind the gear icon.</p>
                     <ul>
                         <li><strong>Override the battery by hand</strong> when you know something the
-                            optimizer does not &mdash; a set duration, then it hands control back.</li>
+                            optimizer does not &mdash; a set duration, then it hands control back. With an
+                            inverter that can force a discharge, <em>Discharge To Grid</em> is offered too,
+                            at a power you choose.</li>
                         <li><strong>Settings apply live</strong> where they safely can; the ones that need
                             a restart are marked with a <span class="badge badge-restart"><i
                                     class="fas fa-rotate" aria-hidden="true"></i>restart</span> badge.</li>
@@ -62,7 +64,9 @@
                         <p>The chart draws every slot the optimizer works in &mdash; quarter-hours on a
                             15-minute setup. The schedule beside it lists the next 24 hours one clock hour
                             per row: a row labelled 05:00 covers 05:00 to 05:59, and the AC charge it
-                            shows is the energy of that hour's slots added up, in kWh.</p>
+                            shows is the energy of that hour's slots added up, in kWh. Where the plan
+                            <a href="config-battery.html#force-discharge">discharges the battery into the
+                            grid</a>, the row shows that mode and the battery's energy for the hour.</p>
                         <p>On a <a href="config-optimizer.html#time-slot-config">15-minute setup</a>
                             both have a <strong>15 min | 1 h</strong> switch in their header, and each
                             keeps its own choice in your browser. With <strong>1 h</strong> the chart

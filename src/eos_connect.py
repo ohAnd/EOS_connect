@@ -36,6 +36,7 @@ from interfaces.base_control import (
     calculate_tgt_dc_charge_power,
     mode_uses_dc_charge_limit,
 )
+from interfaces.override_request import validate_mode_override
 from interfaces.optimization_backends.optimization_backend_eos_genetic import (
     supports_genetic_optimize,
 )
@@ -928,6 +929,17 @@ def mqtt_control_callback(mqtt_cmd):
             "[MAIN] MQTT Event - charge_power command to: %s", mqtt_cmd["charge_power"]
         )
 
+    if "discharge_power" in mqtt_cmd:
+        discharge_power = int(mqtt_cmd.get("discharge_power", 0) or 0) / 1000  # kW
+        base_control.set_override_discharge_rate(discharge_power)
+        mqtt_interface.update_publish_topics(
+            {"control/override_discharge_power": {"value": discharge_power * 1000}}
+        )
+        logger.info(
+            "[MAIN] MQTT Event - discharge_power command to: %s",
+            mqtt_cmd["discharge_power"],
+        )
+
     if "duration" in mqtt_cmd:
         # Default to "02:00" if empty or None
         duration_string = mqtt_cmd.get("duration", "02:00") or "02:00"
@@ -956,6 +968,19 @@ def mqtt_control_callback(mqtt_cmd):
         mode_value = mqtt_cmd.get("mode")
         if mode_value is None:
             mode_value = base_control.get_current_overall_state_number()
+        if int(mode_value) == 7 and not getattr(
+            inverter_interface, "supports_force_discharge", False
+        ):
+            logger.warning(
+                "[MAIN] MQTT Event - discharge to grid ignored: this inverter cannot"
+                " force a discharge"
+            )
+            return
+        if int(mode_value) == 7 and base_control.get_override_discharge_rate() <= 0:
+            # No power chosen yet: the battery's own limit, as the dialog offers.
+            base_control.set_override_discharge_rate(
+                config_manager.config["battery"]["max_charge_power_w"] / 1000
+            )
         # update the base control with the new charging state
         base_control.set_mode_override(int(mode_value))
         # update mqtt topics
@@ -1402,6 +1427,7 @@ def setting_control_data(
     dc_charge_demand_rel,
     discharge_allowed,
     dyn_override_active=None,
+    control_entry=None,
 ):
     """
     Process the optimized response from EOS and update the load interface.
@@ -1413,6 +1439,9 @@ def setting_control_data(
         dyn_override_active (bool | None): Dynamic PV>Load override state of the
             control entry the values were taken from. None falls back to the
             current slot's entry.
+        control_entry (dict | None): The control entry the values were taken from,
+            for the battery feed-in it carries. None falls back to the current
+            slot's entry.
     """
     # Safety check: Prevent AC charging if battery SoC exceeds maximum
     current_soc = battery_interface.get_current_soc()
@@ -1437,9 +1466,19 @@ def setting_control_data(
             )
             ac_charge_demand_rel = 0  # Override EOS decision for safety
 
+    # The state of charge and its floor first: whether the battery may feed in
+    # is decided from them as soon as the feed-in demand is set.
+    base_control.set_current_battery_soc(current_soc)
+    base_control.set_min_soc_floor(battery_interface.get_min_soc())
+    if control_entry is None:
+        control_entry = eos_interface.get_last_control_data()[0]
     base_control.set_current_ac_charge_demand(ac_charge_demand_rel)
     base_control.set_current_dc_charge_demand(dc_charge_demand_rel)
     base_control.set_current_discharge_allowed(bool(discharge_allowed))
+    base_control.set_current_discharge_to_grid_demand(
+        control_entry.get("discharge_to_grid_demand", 0),
+        control_entry.get("discharge_to_grid_export_demand", 0),
+    )
 
     # Set the dynamic override discharge allowed active flag from latest optimization data
     if dyn_override_active is None:
@@ -1465,6 +1504,9 @@ def setting_control_data(
             },
             "control/eos_discharge_allowed": {
                 "value": base_control.get_effective_discharge_allowed()
+            },
+            "control/eos_discharge_to_grid_demand": {
+                "value": base_control.get_current_discharge_to_grid_power()
             },
         }
     )
@@ -1852,6 +1894,10 @@ class OptimizationScheduler:
         # The charging curve at today's battery temperature; None when it is disabled.
         # Only the built-in optimizer uses it - see get_pv_akku_data for the others.
         charge_curve = battery_interface.charge_curve_for_planning()
+        # Asked on every run: the display-only fallback can replace the inverter.
+        eos_interface.inverter_supports_force_discharge = bool(
+            getattr(inverter_interface, "supports_force_discharge", False)
+        )
         if managed_records is not None:
             optimized_response, avg_runtime = eos_interface.optimize(
                 json_optimize_input,
@@ -2088,6 +2134,7 @@ class OptimizationScheduler:
                 eos_interface.get_last_control_data()[last_control_selected_entry].get(
                     "dyn_override_active", False
                 ),
+                eos_interface.get_last_control_data()[last_control_selected_entry],
             )
             # get recent evcc states
             base_control.set_current_evcc_charging_state(
@@ -2235,6 +2282,9 @@ def change_control_state():
       with the specified AC charge demand.
     - MODE_AVOID_DISCHARGE (state 1): Sets the inverter to avoid discharge.
     - MODE_DISCHARGE_ALLOWED (state 2): Sets the inverter to allow discharge.
+    - MODE_DISCHARGE_TO_GRID (state 7): Makes the inverter discharge the battery at
+      the planned power, feeding what the house does not use into the grid. EVCC's
+      battery API has no such mode; there it allows discharge.
     - Uninitialized state (state < 0): Logs a warning indicating that the inverter
       mode is not initialized yet.
 
@@ -2424,6 +2474,28 @@ def change_control_state():
                 current_overall_state_text,
                 tgt_ac_charge_power,
             )
+        # MODE_DISCHARGE_TO_GRID
+        elif current_overall_state == 7:
+            battery_max_w = config_manager.config["battery"]["max_charge_power_w"]
+            tgt_discharge_power = min(
+                base_control.get_current_discharge_to_grid_power(), battery_max_w
+            )
+            tgt_grid_export_power = min(
+                base_control.get_current_grid_export_power(), tgt_discharge_power
+            )
+            if inverter_fronius_en:
+                inverter_interface.set_mode_force_discharge(
+                    tgt_discharge_power, tgt_grid_export_power
+                )
+            elif inverter_evcc_en:
+                evcc_interface.set_external_battery_mode("discharge_allowed")
+            logger.info(
+                "[Main] Inverter mode set to %s with %s W, %s W of it to the grid"
+                " (_____vvvvv_____)",
+                current_overall_state_text,
+                tgt_discharge_power,
+                tgt_grid_export_power,
+            )
         elif current_overall_state < 0:
             # Only warn if we have an active inverter that needs initialization
             # Display-only mode (NullInverter) doesn't require initialization
@@ -2609,6 +2681,17 @@ def get_controls():
             "override_end_time": base_control.get_override_active_and_endtime()[1],
             "dyn_override_discharge_allowed_enabled": eos_interface.dyn_override_discharge_allowed,
             "pv_battery_charge_control_enabled": eos_interface.pv_battery_charge_control_enabled,
+            # Battery feed-in (#249): the planned power now, whether it is switched
+            # on, and whether this inverter can deliver it.
+            "current_discharge_to_grid_power": (
+                base_control.get_current_discharge_to_grid_power()
+            ),
+            "battery_discharge_to_grid_enabled": bool(
+                getattr(eos_interface, "battery_discharge_to_grid", False)
+            ),
+            "inverter_supports_force_discharge": bool(
+                getattr(inverter_interface, "supports_force_discharge", False)
+            ),
             "dyn_override_discharge_allowed_active": eos_interface.get_last_control_data()[
                 0
             ].get(
@@ -2809,75 +2892,46 @@ def handle_mode_override():
     {
         "mode": <int>,             # -2 clears the override and returns control to the
                                    # optimizer; 0 = charge from grid, 1 = avoid
-                                   # discharge, 2 = discharge allowed
-        "duration": "<HH:MM>",     # how long the override holds, max 12:00
-        "grid_charge_power": <float>  # kW, capped at inverter.max_grid_charge_rate
+                                   # discharge, 2 = discharge allowed (4/5: the EVCC
+                                   # discharge modes, as the MQTT state select offers;
+                                   # 7 = discharge to grid, with discharge_power)
+        "duration": "<HH:MM>",     # how long the override holds, 00:01 to 12:00
+        "grid_charge_power": <float>, # kW, > 0 for mode 0; capped at the inverter's
+                                      # and the battery's limits when applied
+        "discharge_power": <float>    # optional; kW, > 0 for mode 7, capped at the
+                                      # battery's limit; mode 7 needs an inverter
+                                      # that can force a discharge
     }
+    The rules live in interfaces/override_request.py.
 
     Returns:
         {"status": "success", "message": "Mode override applied"} on success,
         {"error": <reason>} with status 400 otherwise.
     """
     try:
-        data = request.get_json()
-        if (
-            not data
-            or "mode" not in data
-            or "duration" not in data
-            or "grid_charge_power" not in data
-        ):
+        override, error = validate_mode_override(
+            request.get_json(silent=True),
+            supports_force_discharge=bool(
+                getattr(inverter_interface, "supports_force_discharge", False)
+            ),
+        )
+        if error:
             return Response(
-                json.dumps({"error": "Invalid payload"}),
+                json.dumps({"error": error}),
                 status=400,
                 content_type="application/json",
             )
-
-        mode = int(data["mode"])
-        duration_string = data["duration"]  # 00:00, 00:30, 01:00 ...
-        duration_hh = duration_string.split(":")[0]
-        duration_mm = duration_string.split(":")[1]
-        duration = int(duration_hh) * 60 + int(duration_mm)
-        grid_charge_power = float(data["grid_charge_power"])
-
-        # Validate mode and duration
-        if mode < -2 or mode > 2:
-            return Response(
-                json.dumps({"error": "Invalid mode value"}),
-                status=400,
-                content_type="application/json",
-            )
-        if duration <= 0 and duration <= 12 * 60:
-            return Response(
-                json.dumps(
-                    {
-                        "error": "Duration must be greater than 0 and less/ equal than 12 hours"
-                    }
-                ),
-                status=400,
-                content_type="application/json",
-            )
-        if (
-            grid_charge_power < 0.5
-            and grid_charge_power
-            <= config_manager.config["inverter"]["max_grid_charge_rate"] / 1000
-        ):
-            return Response(
-                json.dumps(
-                    {
-                        "error": "Grid charge power must be greater than 0"
-                        + " and less / equal than max grid charge rate"
-                    }
-                ),
-                status=400,
-                content_type="application/json",
-            )
+        mode = override["mode"]
+        duration = override["duration"]
+        grid_charge_power = override["grid_charge_power"]
 
         # Apply the override
+        base_control.set_override_discharge_rate(override["discharge_power"])
         base_control.set_override_charge_rate(grid_charge_power)
         base_control.set_override_duration(duration)
         base_control.set_mode_override(mode)
         change_control_state()
-        if mode == -1:
+        if mode == -2:
             logger.info("[Main] Mode override deactivated")
         else:
             logger.info(

@@ -872,6 +872,59 @@ _ALL_FIELDS: list[FieldDef] = [
         display_group="Optimization",
         hot_reload=True,
     ),
+    # --- What the EVopt plans may do with the grid (#249) ---
+    FieldDef(
+        key="eos.battery_charge_from_grid",
+        field_type="bool",
+        default=True,
+        section="eos",
+        level="standard",
+        description=(
+            "Let the plan charge the battery from the grid when power is cheap."
+            " Off keeps the battery on PV only, for example to keep battery"
+            " feed-in eligible for the feed-in tariff"
+        ),
+        labels=[],
+        help_url="config-optimizer.html#grid-permissions",
+        depends_on={"eos.source": ["evopt", "local_evopt"]},
+        display_group="Optimization",
+        hot_reload=True,
+    ),
+    FieldDef(
+        key="eos.battery_discharge_to_grid",
+        field_type="bool",
+        default=False,
+        section="eos",
+        level="standard",
+        description=(
+            "Let the plan discharge the battery into the grid when feeding in pays."
+            " Needs an inverter that can force a discharge - and with the EOS"
+            " server a build that plans battery feed-in"
+        ),
+        labels=[],
+        help_url="config-optimizer.html#grid-permissions",
+        depends_on={"eos.source": ["eos_server", "evopt", "local_evopt"]},
+        display_group="Optimization",
+        hot_reload=True,
+        notice_when={
+            # The plan only sells battery energy where the inverter can be made to
+            # deliver it (OptimizationInterface.apply_grid_permissions).
+            "when": {
+                "eos.battery_discharge_to_grid": [True],
+                "inverter.type": [
+                    "fronius_gen24_legacy",
+                    "evcc",
+                    "default",
+                ],
+            },
+            "text": (
+                "This inverter cannot force a discharge, so the setting has no"
+                " effect: the plan keeps the battery for the house. With Home"
+                " Assistant it needs a discharge_to_grid sequence."
+            ),
+            "link": "inverter",
+        },
+    ),
     FieldDef(
         key="eos.dyn_override_discharge_allowed_pv_greater_load",
         field_type="bool",
@@ -2343,6 +2396,23 @@ _ALL_FIELDS: list[FieldDef] = [
         section="inverter",
         level="standard",
         description="Array of Home Assistant service calls for discharge-allowed mode",
+        labels=["restart_required"],
+        help_url="config-battery.html#inverter",
+        depends_on={"inverter.type": ["homeassistant"]},
+        display_group="Home Assistant Service Calls",
+    ),
+    FieldDef(
+        key="inverter.discharge_to_grid",
+        field_type="json",
+        default=[],
+        section="inverter",
+        level="standard",
+        description=(
+            "Optional array of Home Assistant service calls that make the inverter"
+            " discharge the battery into the grid; {{ power }} is the battery's"
+            " planned discharge power in W, {{ export_power }} the part of it for"
+            " the grid. Needed for 'discharge battery to grid'"
+        ),
         labels=["restart_required"],
         help_url="config-battery.html#inverter",
         depends_on={"inverter.type": ["homeassistant"]},

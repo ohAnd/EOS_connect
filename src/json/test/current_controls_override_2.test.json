@@ -6,7 +6,10 @@
         "inverter_mode": "MODE_DISCHARGE_ALLOWED",
         "inverter_mode_num": 2,
         "override_active": true,
-        "override_end_time": 1759743659
+        "override_end_time": 1759743659,
+        "current_discharge_to_grid_power": 0,
+        "battery_discharge_to_grid_enabled": false,
+        "inverter_supports_force_discharge": false
     },
     "evcc": {
         "charging_state": false,

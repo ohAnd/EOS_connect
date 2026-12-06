@@ -167,3 +167,8 @@ class TestFroniusLegacyTimeOfUseModes(FroniusTimeOfUseTestSuite):
             instance = FroniusLegacy(config)
         instance.set_time_of_use = MagicMock(return_value=True)
         return instance
+
+
+def test_the_legacy_gen24_interface_cannot_force_a_discharge():
+    # Deprecated; discharging into the grid is built on the current interface only.
+    assert FroniusLegacy.supports_force_discharge is False

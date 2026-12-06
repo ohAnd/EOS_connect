@@ -253,6 +253,36 @@
 
                     <div data-schema-section="eos" data-schema-anchor="time-slot-config"></div>
 
+                    <h3 id="grid-permissions">Charging from and discharging into the grid</h3>
+                    <p>Two switches decide what the plan may do with the grid. Both apply to EVopt
+                        &mdash; external EVopt or the built-in optimizer. The Akkudoktor EOS server
+                        has only the second one, and only on builds that can plan battery feed-in.</p>
+                    <ul>
+                        <li><code>eos.battery_charge_from_grid</code> (on by default) lets the plan charge
+                            the battery from the grid when power is cheap. Turned off, the battery charges
+                            from PV only.</li>
+                        <li><code>eos.battery_discharge_to_grid</code> (off by default) lets the plan
+                            discharge the battery into the grid when the feed-in price pays more than the
+                            energy is worth to you later &mdash; typically at night with a dynamic feed-in
+                            tariff. It takes effect only with an inverter that EOS Connect can make
+                            discharge at a set power &mdash; Fronius GEN24, Victron, or Home Assistant with a
+                            discharge sequence, see <a href="config-battery.html#force-discharge">Discharging
+                            into the grid</a>. With any other inverter the plan keeps the battery for the
+                            house, the settings page says so, and the log notes it once.</li>
+                    </ul>
+                    <p>On the EOS server, EOS Connect sets EOS's own
+                        <code>feedintariff.direct_marketing_enabled</code> on every run: on while this
+                        switch is on and the inverter can force a discharge, off otherwise. A value set
+                        in EOSdash is overwritten. EOS builds before battery feed-in (0.4.0rc3 and
+                        earlier, and any server reached through the old <code>/optimize</code> endpoint)
+                        keep the battery for the house; the log notes it once. With direct marketing on,
+                        EOS also books PV fed in at a negative price as curtailed.</p>
+                    <p>Whether battery feed-in earns the feed-in tariff is a question of your contract
+                        and, in Germany, of &sect;19(3) EEG: one of its options treats stored energy as
+                        green only while the battery is never charged from the grid. If that is the option
+                        you use, turn grid charging off before you turn discharging into the grid on.</p>
+                    <div data-schema-section="eos" data-schema-anchor="grid-permissions"></div>
+
                     <h3 id="dyn-override">Dynamic PV override</h3>
                     <p>Set <code>eos.dyn_override_discharge_allowed_pv_greater_load</code> to allow
                         discharging in any slot where forecast solar exceeds forecast load, even if the

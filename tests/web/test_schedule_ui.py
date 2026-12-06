@@ -138,3 +138,74 @@ def test_under_either_evopt_the_first_row_shows_the_time_of_the_run(page, source
 
 def test_under_eos_the_first_row_is_the_full_hour(page):
     assert _rows(page, [0.0] * 192)[0]["label"] == "17:00"
+
+
+# --- discharging into the grid (#249) ----------------------------------------------------
+
+def test_a_feed_in_row_shows_mode_7_and_its_energy(page):
+    # discharge_to_grid follows ac_charge's convention: slot energy against an hour
+    # at the battery limit, so four full quarter-hours at 1000 W are 1 kWh.
+    payload_rows = page.evaluate(
+        """() => {
+            const slots = 192, current = 70, remaining = slots - current;
+            const toGrid = new Array(slots).fill(0);
+            for (let i = 96 + 8; i < 96 + 12; i++) toGrid[i] = 0.25;   // tomorrow 02:00
+            const response = {
+                timestamp: "2026-11-08T17:39:00+00:00", current_slot: current,
+                anchor: "2026-11-08T00:00:00+00:00",
+                ac_charge: new Array(slots).fill(0), dc_charge: new Array(slots).fill(0),
+                discharge_allowed: new Array(slots).fill(1), discharge_to_grid: toGrid,
+                result: {
+                    Electricity_price: new Array(remaining).fill(0.0004),
+                    akku_soc_pro_stunde: new Array(remaining).fill(50),
+                    Kosten_Euro_pro_Stunde: new Array(remaining).fill(0),
+                    Einnahmen_Euro_pro_Stunde: new Array(remaining).fill(0),
+                },
+            };
+            return ScheduleManager.buildRows(
+                {pv_akku: {max_charge_power_w: 1000}}, response,
+                {used_time_frame_base: 900, used_optimization_source: "evopt"},
+            ).map(row => ({label: row.label, mode: row.mode, wh: row.dischargeToGridWh}));
+        }"""
+    )
+    row = next(r for r in payload_rows if r["label"] == "02:00")
+    assert row["mode"] == 7
+    assert row["wh"] == pytest.approx(1000.0)
+    assert next(r for r in payload_rows if r["label"] == "03:00")["mode"] == 2
+
+
+def test_an_eos_response_without_feed_in_keeps_its_modes(page):
+    rows = _rows(page, [0.0] * 192)
+    assert {row["mode"] for row in rows} == {2}
+    assert all(row["dischargeToGridWh"] == 0 for row in rows)
+
+
+def test_mode_7_in_the_first_row_is_not_taken_for_an_evcc_mode(page):
+    # The first row shows EVCC's two icons for modes 3-6; 7 has its own icon.
+    html = page.evaluate(
+        """() => {
+            const slots = 48, current = 17, remaining = slots - current;
+            const response = {
+                timestamp: "2026-11-08T17:10:00+00:00", current_slot: current,
+                anchor: "2026-11-08T00:00:00+00:00",
+                ac_charge: new Array(slots).fill(0), dc_charge: new Array(slots).fill(0),
+                discharge_allowed: new Array(slots).fill(1),
+                discharge_to_grid: new Array(slots).fill(0.5),
+                result: {
+                    Electricity_price: new Array(remaining).fill(0.0004),
+                    akku_soc_pro_stunde: new Array(remaining).fill(50),
+                    Kosten_Euro_pro_Stunde: new Array(remaining).fill(0),
+                    Einnahmen_Euro_pro_Stunde: new Array(remaining).fill(0),
+                },
+            };
+            new ScheduleManager().showSchedule(
+                {pv_akku: {max_charge_power_w: 1000}}, response,
+                {used_time_frame_base: 3600, used_optimization_source: "evopt",
+                 current_states: {inverter_mode_num: 7, override_active: false}},
+            );
+            const first = document.querySelector('#discharge_scheduler .table-body .table-row');
+            return first.querySelectorAll('.table-cell')[1].innerHTML;
+        }"""
+    )
+    assert html.count("fa-arrow-right-from-bracket") == 1
+    assert "fa-charging-station" not in html

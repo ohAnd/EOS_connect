@@ -198,6 +198,12 @@ class ControlsManager {
         if (!maxChargePower) {
             maxChargePower = 5.0; // Default fallback
         }
+        // Discharging is limited by the battery's configured power, not by today's
+        // SOC- and temperature-dependent charge limit.
+        const maxDischargePower = (typeof data_controls !== 'undefined' && data_controls
+            && data_controls.battery?.max_charge_power_fix)
+            ? data_controls.battery.max_charge_power_fix / 1000
+            : maxChargePower;
 
         // Also check global variable as fallback for mode number
         if ((currentModeNum === -1 || currentModeNum === null || currentModeNum === undefined) && typeof inverter_mode_num !== 'undefined') {
@@ -317,6 +323,29 @@ class ControlsManager {
                 <div style="margin-top: auto;">
                 </div>
 
+                ${this.overrideModes().includes(MODE_DISCHARGE_TO_GRID) ? `
+                <!-- Discharge Power Section (Only for Mode 7) -->
+                <div id="discharge-power-section" style="background-color: rgba(0,0,0,0.3); border-radius: 8px; padding: 25px; border-left: 4px solid ${EOS_CONNECT_ICONS[MODE_DISCHARGE_TO_GRID].color}; margin-bottom: 15px;">
+                    <div style="font-size: 1.1em; color: ${EOS_CONNECT_ICONS[MODE_DISCHARGE_TO_GRID].color}; margin-bottom: 15px; font-weight: bold;">
+                        <i class="fas fa-arrow-right-from-bracket" style="margin-right: 10px;"></i>Discharge Power (kW)<br> <span style="font-size: 0.75em; color: #888; font-weight: normal;">Mode '${EOS_CONNECT_ICONS[MODE_DISCHARGE_TO_GRID].title}' Only - the house is covered first, the rest goes to the grid</span>
+                    </div>
+                    <input id="discharge_power" type="number" step="0.25" min="0.5" max="${maxDischargePower.toFixed(1)}" value="${maxDischargePower.toFixed(1)}"
+                        style="
+                            padding: 12px 20px;
+                            font-size: 1.2em;
+                            width: 120px;
+                            text-align: center;
+                            border-radius: 8px;
+                            border: 2px solid ${EOS_CONNECT_ICONS[MODE_DISCHARGE_TO_GRID].color};
+                            background-color: rgba(58, 58, 58, 0.8);
+                            color: white;
+                        ">
+                    <div style="margin-top: 10px; font-size: 0.75em; color: #888;">
+                        Range: 0.5 - ${maxDischargePower.toFixed(1)} kW &middot; stops at the battery's minimum state of charge
+                    </div>
+                </div>
+                ` : ''}
+
                 <!-- Mode Selection Section -->
                 <div style="background-color: rgba(0,0,0,0.3); border-radius: 8px; padding: 25px; margin-bottom: 20px; border-left: 4px solid lightgray;">
                     <div style="font-size: 1.2em; margin-bottom: 20px; font-weight: bold;">
@@ -324,7 +353,8 @@ class ControlsManager {
                     </div>
                     
                     <div style="display: flex; justify-content: center; gap: 15px; flex-wrap: wrap; margin-bottom: 20px;">
-                        ${EOS_CONNECT_ICONS.slice(0, 3).map((icon, index) => {
+                        ${this.overrideModes().map((index) => {
+            const icon = EOS_CONNECT_ICONS[index];
             // Identify if this is the currently active mode
             const isCurrentMode = (currentModeNum === (index));
             // All buttons are now enabled - users can select any mode including the current one
@@ -424,7 +454,7 @@ class ControlsManager {
         // Add mode-specific control logic and touch event listeners
         setTimeout(() => {
             // Add click handlers for mode buttons to show/hide relevant controls
-            EOS_CONNECT_ICONS.slice(0, 3).forEach((icon, index) => {
+            this.overrideModes().forEach((index) => {
                 const button = document.getElementById(`mode_${index}`);
                 if (button && !button.disabled) {
                     const originalOnClick = button.getAttribute('onclick');
@@ -457,7 +487,8 @@ class ControlsManager {
      */
     selectModeForOverride(mode) {
         // Highlight selected mode button
-        EOS_CONNECT_ICONS.slice(0, 3).forEach((icon, index) => {
+        this.overrideModes().forEach((index) => {
+            const icon = EOS_CONNECT_ICONS[index];
             const button = document.getElementById(`mode_${index}`);
             if (button) {
                 if (index === mode) {
@@ -484,6 +515,10 @@ class ControlsManager {
                 // Mode 1 & 2 (Avoid Discharge, Allow Discharge) - hide power controls
                 gridPowerSection.style.display = 'none';
             }
+        }
+        const dischargePowerSection = document.getElementById('discharge-power-section');
+        if (dischargePowerSection) {
+            dischargePowerSection.style.display = mode === MODE_DISCHARGE_TO_GRID ? 'block' : 'none';
         }
 
         // Store selected mode for later use
@@ -516,6 +551,10 @@ class ControlsManager {
         // Only add grid_charge_power for mode 0
         if (gridChargePowerElement) {
             controlData.grid_charge_power = parseFloat(gridChargePowerElement.value);
+        }
+        const dischargePowerElement = document.getElementById('discharge_power');
+        if (parseInt(mode) === MODE_DISCHARGE_TO_GRID && dischargePowerElement) {
+            controlData.discharge_power = parseFloat(dischargePowerElement.value);
         }
 
         // Check if user is selecting the same mode that's currently active
@@ -572,6 +611,19 @@ class ControlsManager {
 
         const newValue = Math.max(minValue, Math.min(maxValue, currentValue + delta));
         input.value = newValue.toFixed(1);
+    }
+
+    /**
+     * The modes the override dialog offers: discharging into the grid only where
+     * the inverter can force a discharge.
+     */
+    overrideModes() {
+        const states = (typeof data_controls !== 'undefined' && data_controls)
+            ? data_controls.current_states || {}
+            : {};
+        return states.inverter_supports_force_discharge
+            ? [...OVERRIDE_MODES, MODE_DISCHARGE_TO_GRID]
+            : [...OVERRIDE_MODES];
     }
 
     /**
@@ -1960,6 +2012,11 @@ class ControlsManager {
 
         document.getElementById('control_discharge_allowed_desc').innerText = "Discharge allowed";
         document.getElementById('control_discharge_allowed').innerText = states.current_discharge_allowed ? "Yes" : "No";
+        if (states.inverter_mode_num === MODE_DISCHARGE_TO_GRID) {
+            document.getElementById('control_discharge_allowed_desc').innerText = "Discharge to grid";
+            document.getElementById('control_discharge_allowed').innerText =
+                ((states.current_discharge_to_grid_power || 0) / 1000).toFixed(2) + " kW";
+        }
 
         document.getElementById('current_controls_box').style.border = "";
 

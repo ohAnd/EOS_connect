@@ -89,6 +89,13 @@ class OptimizationInterface:
         self.pv_battery_charge_control_enabled = config.get(
             "pv_battery_charge_control_enabled", False
         )
+        # What the EVopt plans may do with the grid (see apply_grid_permissions).
+        self.battery_charge_from_grid = config.get("battery_charge_from_grid", True)
+        self.battery_discharge_to_grid = config.get("battery_discharge_to_grid", False)
+        # Set by the scheduler before each run: the inverter can be replaced while
+        # the application runs (the display-only fallback), so it is asked anew.
+        self.inverter_supports_force_discharge = False
+        self._discharge_gate_warned = False
 
         # Store inverter limits for smart defaults (used if grid limits are 0/not set)
         self.inverter_max_grid_charge_rate_w = inverter_max_grid_charge_rate_w or 5000
@@ -190,6 +197,11 @@ class OptimizationInterface:
                 "ac_charge_demand": 0,
                 "dc_charge_demand": 0,
                 "discharge_allowed": False,
+                # The ac_charge convention (slot energy against the battery limit
+                # for an hour); 0 where the plan does not feed battery energy into
+                # the grid, and for the EOS backends.
+                "discharge_to_grid_demand": 0,
+                "discharge_to_grid_export_demand": 0,
                 "dyn_override_active": False,
                 "error": False,
                 "hour": -1,
@@ -203,6 +215,11 @@ class OptimizationInterface:
                 "ac_charge_demand": 0,
                 "dc_charge_demand": 0,
                 "discharge_allowed": False,
+                # The ac_charge convention (slot energy against the battery limit
+                # for an hour); 0 where the plan does not feed battery energy into
+                # the grid, and for the EOS backends.
+                "discharge_to_grid_demand": 0,
+                "discharge_to_grid_export_demand": 0,
                 "dyn_override_active": False,
                 "error": False,
                 "hour": -1,
@@ -301,8 +318,39 @@ class OptimizationInterface:
             extra["charge_power_limit"] = charge_power_limit
         if run_now is not None:
             extra["now"] = run_now
+        self.apply_grid_permissions()
         eos_response, avg_runtime = self.backend.optimize(eos_request, timeout, **extra)
         return eos_response, avg_runtime
+
+    def apply_grid_permissions(self):
+        """
+        Hand the backend what its plan may do with the grid.
+
+        The EVopt backends plan grid charging and battery feed-in as separate
+        decisions; the EOS server plans battery feed-in on builds that can (see
+        ``supports_battery_feed_in``) and has no grid-charging switch.
+        Discharging into the grid reaches the plan only where the inverter can
+        force a discharge - elsewhere the plan would sell energy the battery never
+        delivers. A setting that cannot take effect is reported once.
+        """
+        if not hasattr(self.backend, "battery_discharge_to_grid"):
+            return
+        wanted = bool(getattr(self, "battery_discharge_to_grid", False))
+        supported = bool(getattr(self, "inverter_supports_force_discharge", False))
+        self.backend.battery_charge_from_grid = bool(
+            getattr(self, "battery_charge_from_grid", True)
+        )
+        self.backend.battery_discharge_to_grid = wanted and supported
+        if wanted and not supported:
+            if not getattr(self, "_discharge_gate_warned", False):
+                logger.warning(
+                    "[OPTIMIZATION] 'Discharge battery to grid' is on, but this"
+                    " inverter cannot force a discharge - the plan keeps the"
+                    " battery for the house"
+                )
+                self._discharge_gate_warned = True
+        else:
+            self._discharge_gate_warned = False
 
     def rebase_response(self, response, now=None):
         """
@@ -368,7 +416,16 @@ class OptimizationInterface:
         24 (or 25 after an autumn transition) is today's slot 0.
         """
         for container, keys in (
-            (response, ("ac_charge", "dc_charge", "discharge_allowed")),
+            (
+                response,
+                (
+                    "ac_charge",
+                    "dc_charge",
+                    "discharge_allowed",
+                    "discharge_to_grid",
+                    "discharge_to_grid_export",
+                ),
+            ),
             (response.get("eauto_obj"), ("charge_array", "discharge_array")),
             (response.get("managed_loads"), None),
             ((self.last_eos_request or {}).get("ems"), None),
@@ -423,6 +480,8 @@ class OptimizationInterface:
             ("ac_charge", previous["ac_charge_demand"]),
             ("dc_charge", previous["dc_charge_demand"]),
             ("discharge_allowed", int(bool(previous["discharge_allowed"]))),
+            ("discharge_to_grid", previous["discharge_to_grid_demand"]),
+            ("discharge_to_grid_export", previous["discharge_to_grid_export_demand"]),
         ):
             series = optimized_response_in.get(key)
             if isinstance(series, list) and 0 <= slot < len(series):
@@ -568,6 +627,28 @@ class OptimizationInterface:
                 current_step,
                 current_step_time.strftime("%Y-%m-%d %H:%M"),
                 dc_charge_demand_relative * 100,
+            )
+        # Battery feed-in (EVopt backends only): read like the others, 0 where the
+        # response has no such series.
+        for key, field in (
+            ("discharge_to_grid", "discharge_to_grid_demand"),
+            ("discharge_to_grid_export", "discharge_to_grid_export_demand"),
+        ):
+            series = optimized_response_in.get(key)
+            if not isinstance(series, list):
+                series = []
+            for entry, step in ((0, current_step), (1, next_step)):
+                self.last_control_data[entry][field] = (
+                    float(series[step]) if 0 <= step < len(series) else 0
+                )
+        if self.last_control_data[0]["discharge_to_grid_demand"]:
+            logger.info(
+                "[OPTIMIZATION] Discharge to grid for current step %s (%s): %.1f%%"
+                " of the discharge limit (export %.1f%%)",
+                current_step,
+                current_step_time.strftime("%Y-%m-%d %H:%M"),
+                self.last_control_data[0]["discharge_to_grid_demand"] * 100,
+                self.last_control_data[0]["discharge_to_grid_export_demand"] * 100,
             )
         if "discharge_allowed" in optimized_response_in:
             discharge_allowed_arr = optimized_response_in["discharge_allowed"]
