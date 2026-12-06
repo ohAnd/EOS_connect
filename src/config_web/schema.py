@@ -157,6 +157,18 @@ MANAGED_LOAD_VALUE_UNITS = ["W", "kW", "Wh", "kWh"]
 # Types for which a cover, and a swimming season, mean anything.
 MANAGED_LOAD_COVER_TYPES = ["pool_heatpump"]
 
+# One quarter's module 3 windows, e.g. "NT 00:00-06:00, HT 17:00-20:00", or empty.
+# Same as interfaces.grid_fees.WINDOWS_PATTERN (pinned by test_grid_fee_settings).
+GRID_FEE_WINDOWS_PATTERN = (
+    r"^\s*$|^\s*(?:[HhNn][Tt]\s+\d{1,2}:\d{2}\s*-\s*\d{1,2}:\d{2})"
+    r"(?:\s*,\s*[HhNn][Tt]\s+\d{1,2}:\d{2}\s*-\s*\d{1,2}:\d{2})*\s*$"
+)
+
+GRID_FEE_WINDOWS_MESSAGE = (
+    "Windows like 'NT 00:00-06:00, HT 17:00-20:00' (HT or NT, start-end, comma-separated)"
+    " - or empty"
+)
+
 # Placement strategies offered to the user.
 MANAGED_LOAD_STRATEGIES = ["combined", "cheapest_slots", "pv_surplus"]
 
@@ -1220,6 +1232,161 @@ _ALL_FIELDS: list[FieldDef] = [
         help_url="config-price.html#price",
         hot_reload=True,
         display_group="Grid Price - Adjustments",
+    ),
+    # --- Time-variable grid fees, §14a EnWG module 3 (#51) ---
+    FieldDef(
+        key="price.grid_fee_schedule_enabled",
+        field_type="bool",
+        default=False,
+        section="price",
+        level="standard",
+        description=(
+            "Apply your grid operator's module 3 windows (§14a EnWG) to the price:"
+            " in an HT or NT window the standard grid fee is swapped for the window's."
+            " Leave off if your price already includes them"
+        ),
+        labels=[],
+        help_url="config-price.html#grid-fees",
+        hot_reload=True,
+        display_group="Grid Fees (§14a Module 3)",
+    ),
+    FieldDef(
+        key="price.grid_fee_standard_ct",
+        field_type="float",
+        default=0.0,
+        section="price",
+        level="standard",
+        description="Standard grid fee (ST) in ct/kWh, net as on the price sheet",
+        labels=[],
+        help_url="config-price.html#grid-fees",
+        validation={"min": 0},
+        depends_on={"price.grid_fee_schedule_enabled": [True]},
+        hot_reload=True,
+        display_group="Grid Fees (§14a Module 3)",
+    ),
+    FieldDef(
+        key="price.grid_fee_high_ct",
+        field_type="float",
+        default=0.0,
+        section="price",
+        level="standard",
+        description="High-load grid fee (HT) in ct/kWh, net as on the price sheet",
+        labels=[],
+        help_url="config-price.html#grid-fees",
+        validation={"min": 0},
+        depends_on={"price.grid_fee_schedule_enabled": [True]},
+        hot_reload=True,
+        display_group="Grid Fees (§14a Module 3)",
+    ),
+    FieldDef(
+        key="price.grid_fee_low_ct",
+        field_type="float",
+        default=0.0,
+        section="price",
+        level="standard",
+        description="Low-load grid fee (NT) in ct/kWh, net as on the price sheet",
+        labels=[],
+        help_url="config-price.html#grid-fees",
+        validation={"min": 0},
+        depends_on={"price.grid_fee_schedule_enabled": [True]},
+        hot_reload=True,
+        display_group="Grid Fees (§14a Module 3)",
+    ),
+    FieldDef(
+        key="price.grid_fee_vat_pct",
+        field_type="float",
+        default=19.0,
+        section="price",
+        level="standard",
+        description="VAT in percent, applied to the difference between the fees",
+        labels=[],
+        help_url="config-price.html#grid-fees",
+        validation={"min": 0, "max": 100},
+        depends_on={"price.grid_fee_schedule_enabled": [True]},
+        hot_reload=True,
+        display_group="Grid Fees (§14a Module 3)",
+    ),
+    # The pattern is grid_fees.WINDOWS_PATTERN - copied, as this module imports
+    # nothing cross-package; test_grid_fee_settings pins the two equal.
+    FieldDef(
+        key="price.grid_fee_windows_q1",
+        field_type="str",
+        default="",
+        section="price",
+        level="standard",
+        description=(
+            "Q1 windows, e.g. 'NT 00:00-06:00, HT 17:00-20:00'. Empty: no module 3"
+            " in this quarter"
+        ),
+        labels=[],
+        help_url="config-price.html#grid-fees",
+        validation={
+            "pattern": GRID_FEE_WINDOWS_PATTERN,
+            "pattern_message": GRID_FEE_WINDOWS_MESSAGE,
+        },
+        depends_on={"price.grid_fee_schedule_enabled": [True]},
+        hot_reload=True,
+        display_group="Grid Fees (§14a Module 3)",
+    ),
+    FieldDef(
+        key="price.grid_fee_windows_q2",
+        field_type="str",
+        default="",
+        section="price",
+        level="standard",
+        description=(
+            "Q2 windows, e.g. 'NT 00:00-06:00, HT 17:00-20:00'. Empty: no module 3"
+            " in this quarter"
+        ),
+        labels=[],
+        help_url="config-price.html#grid-fees",
+        validation={
+            "pattern": GRID_FEE_WINDOWS_PATTERN,
+            "pattern_message": GRID_FEE_WINDOWS_MESSAGE,
+        },
+        depends_on={"price.grid_fee_schedule_enabled": [True]},
+        hot_reload=True,
+        display_group="Grid Fees (§14a Module 3)",
+    ),
+    FieldDef(
+        key="price.grid_fee_windows_q3",
+        field_type="str",
+        default="",
+        section="price",
+        level="standard",
+        description=(
+            "Q3 windows, e.g. 'NT 00:00-06:00, HT 17:00-20:00'. Empty: no module 3"
+            " in this quarter"
+        ),
+        labels=[],
+        help_url="config-price.html#grid-fees",
+        validation={
+            "pattern": GRID_FEE_WINDOWS_PATTERN,
+            "pattern_message": GRID_FEE_WINDOWS_MESSAGE,
+        },
+        depends_on={"price.grid_fee_schedule_enabled": [True]},
+        hot_reload=True,
+        display_group="Grid Fees (§14a Module 3)",
+    ),
+    FieldDef(
+        key="price.grid_fee_windows_q4",
+        field_type="str",
+        default="",
+        section="price",
+        level="standard",
+        description=(
+            "Q4 windows, e.g. 'NT 00:00-06:00, HT 17:00-20:00'. Empty: no module 3"
+            " in this quarter"
+        ),
+        labels=[],
+        help_url="config-price.html#grid-fees",
+        validation={
+            "pattern": GRID_FEE_WINDOWS_PATTERN,
+            "pattern_message": GRID_FEE_WINDOWS_MESSAGE,
+        },
+        depends_on={"price.grid_fee_schedule_enabled": [True]},
+        hot_reload=True,
+        display_group="Grid Fees (§14a Module 3)",
     ),
     FieldDef(
         key="price.fixed_24h_array",

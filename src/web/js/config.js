@@ -47,6 +47,7 @@ const DISPLAY_GROUP_TO_SUBSECTION = {
     // Price section - map directly to display_group names (no subsection layer)
     "Grid Price Provider": "Grid Price Provider",
     "Grid Price - Adjustments": "Grid Price - Adjustments",
+    "Grid Fees (§14a Module 3)": "Grid Fees (§14a Module 3)",
     "Grid Price - Forecast (Advanced)": "Grid Price - Forecast (Advanced)",
     "Feed-In Price": "Feed-In Price",
 

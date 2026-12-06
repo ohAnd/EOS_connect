@@ -970,6 +970,185 @@
       "display_group": "Grid Price - Adjustments"
     },
     {
+      "key": "price.grid_fee_schedule_enabled",
+      "type": "bool",
+      "default": false,
+      "section": "price",
+      "level": "standard",
+      "description": "Apply your grid operator's module 3 windows (§14a EnWG) to the price: in an HT or NT window the standard grid fee is swapped for the window's. Leave off if your price already includes them",
+      "labels": [],
+      "help_url": "config-price.html#grid-fees",
+      "validation": {},
+      "depends_on": null,
+      "hot_reload": true,
+      "display_group": "Grid Fees (§14a Module 3)"
+    },
+    {
+      "key": "price.grid_fee_standard_ct",
+      "type": "float",
+      "default": 0.0,
+      "section": "price",
+      "level": "standard",
+      "description": "Standard grid fee (ST) in ct/kWh, net as on the price sheet",
+      "labels": [],
+      "help_url": "config-price.html#grid-fees",
+      "validation": {
+        "min": 0
+      },
+      "depends_on": {
+        "price.grid_fee_schedule_enabled": [
+          true
+        ]
+      },
+      "hot_reload": true,
+      "display_group": "Grid Fees (§14a Module 3)"
+    },
+    {
+      "key": "price.grid_fee_high_ct",
+      "type": "float",
+      "default": 0.0,
+      "section": "price",
+      "level": "standard",
+      "description": "High-load grid fee (HT) in ct/kWh, net as on the price sheet",
+      "labels": [],
+      "help_url": "config-price.html#grid-fees",
+      "validation": {
+        "min": 0
+      },
+      "depends_on": {
+        "price.grid_fee_schedule_enabled": [
+          true
+        ]
+      },
+      "hot_reload": true,
+      "display_group": "Grid Fees (§14a Module 3)"
+    },
+    {
+      "key": "price.grid_fee_low_ct",
+      "type": "float",
+      "default": 0.0,
+      "section": "price",
+      "level": "standard",
+      "description": "Low-load grid fee (NT) in ct/kWh, net as on the price sheet",
+      "labels": [],
+      "help_url": "config-price.html#grid-fees",
+      "validation": {
+        "min": 0
+      },
+      "depends_on": {
+        "price.grid_fee_schedule_enabled": [
+          true
+        ]
+      },
+      "hot_reload": true,
+      "display_group": "Grid Fees (§14a Module 3)"
+    },
+    {
+      "key": "price.grid_fee_vat_pct",
+      "type": "float",
+      "default": 19.0,
+      "section": "price",
+      "level": "standard",
+      "description": "VAT in percent, applied to the difference between the fees",
+      "labels": [],
+      "help_url": "config-price.html#grid-fees",
+      "validation": {
+        "min": 0,
+        "max": 100
+      },
+      "depends_on": {
+        "price.grid_fee_schedule_enabled": [
+          true
+        ]
+      },
+      "hot_reload": true,
+      "display_group": "Grid Fees (§14a Module 3)"
+    },
+    {
+      "key": "price.grid_fee_windows_q1",
+      "type": "str",
+      "default": "",
+      "section": "price",
+      "level": "standard",
+      "description": "Q1 windows, e.g. 'NT 00:00-06:00, HT 17:00-20:00'. Empty: no module 3 in this quarter",
+      "labels": [],
+      "help_url": "config-price.html#grid-fees",
+      "validation": {
+        "pattern": "^\\s*$|^\\s*(?:[HhNn][Tt]\\s+\\d{1,2}:\\d{2}\\s*-\\s*\\d{1,2}:\\d{2})(?:\\s*,\\s*[HhNn][Tt]\\s+\\d{1,2}:\\d{2}\\s*-\\s*\\d{1,2}:\\d{2})*\\s*$",
+        "pattern_message": "Windows like 'NT 00:00-06:00, HT 17:00-20:00' (HT or NT, start-end, comma-separated) - or empty"
+      },
+      "depends_on": {
+        "price.grid_fee_schedule_enabled": [
+          true
+        ]
+      },
+      "hot_reload": true,
+      "display_group": "Grid Fees (§14a Module 3)"
+    },
+    {
+      "key": "price.grid_fee_windows_q2",
+      "type": "str",
+      "default": "",
+      "section": "price",
+      "level": "standard",
+      "description": "Q2 windows, e.g. 'NT 00:00-06:00, HT 17:00-20:00'. Empty: no module 3 in this quarter",
+      "labels": [],
+      "help_url": "config-price.html#grid-fees",
+      "validation": {
+        "pattern": "^\\s*$|^\\s*(?:[HhNn][Tt]\\s+\\d{1,2}:\\d{2}\\s*-\\s*\\d{1,2}:\\d{2})(?:\\s*,\\s*[HhNn][Tt]\\s+\\d{1,2}:\\d{2}\\s*-\\s*\\d{1,2}:\\d{2})*\\s*$",
+        "pattern_message": "Windows like 'NT 00:00-06:00, HT 17:00-20:00' (HT or NT, start-end, comma-separated) - or empty"
+      },
+      "depends_on": {
+        "price.grid_fee_schedule_enabled": [
+          true
+        ]
+      },
+      "hot_reload": true,
+      "display_group": "Grid Fees (§14a Module 3)"
+    },
+    {
+      "key": "price.grid_fee_windows_q3",
+      "type": "str",
+      "default": "",
+      "section": "price",
+      "level": "standard",
+      "description": "Q3 windows, e.g. 'NT 00:00-06:00, HT 17:00-20:00'. Empty: no module 3 in this quarter",
+      "labels": [],
+      "help_url": "config-price.html#grid-fees",
+      "validation": {
+        "pattern": "^\\s*$|^\\s*(?:[HhNn][Tt]\\s+\\d{1,2}:\\d{2}\\s*-\\s*\\d{1,2}:\\d{2})(?:\\s*,\\s*[HhNn][Tt]\\s+\\d{1,2}:\\d{2}\\s*-\\s*\\d{1,2}:\\d{2})*\\s*$",
+        "pattern_message": "Windows like 'NT 00:00-06:00, HT 17:00-20:00' (HT or NT, start-end, comma-separated) - or empty"
+      },
+      "depends_on": {
+        "price.grid_fee_schedule_enabled": [
+          true
+        ]
+      },
+      "hot_reload": true,
+      "display_group": "Grid Fees (§14a Module 3)"
+    },
+    {
+      "key": "price.grid_fee_windows_q4",
+      "type": "str",
+      "default": "",
+      "section": "price",
+      "level": "standard",
+      "description": "Q4 windows, e.g. 'NT 00:00-06:00, HT 17:00-20:00'. Empty: no module 3 in this quarter",
+      "labels": [],
+      "help_url": "config-price.html#grid-fees",
+      "validation": {
+        "pattern": "^\\s*$|^\\s*(?:[HhNn][Tt]\\s+\\d{1,2}:\\d{2}\\s*-\\s*\\d{1,2}:\\d{2})(?:\\s*,\\s*[HhNn][Tt]\\s+\\d{1,2}:\\d{2}\\s*-\\s*\\d{1,2}:\\d{2})*\\s*$",
+        "pattern_message": "Windows like 'NT 00:00-06:00, HT 17:00-20:00' (HT or NT, start-end, comma-separated) - or empty"
+      },
+      "depends_on": {
+        "price.grid_fee_schedule_enabled": [
+          true
+        ]
+      },
+      "hot_reload": true,
+      "display_group": "Grid Fees (§14a Module 3)"
+    },
+    {
       "key": "price.fixed_24h_array",
       "type": "str",
       "default": "10.1,10.1,10.1,10.1,10.1,23,28.23,28.23,28.23,28.23,28.23,23.52,23.52,23.52,23.52,28.17,28.17,34.28,34.28,34.28,34.28,34.28,28,23",

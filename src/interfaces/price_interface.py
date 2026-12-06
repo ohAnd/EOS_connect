@@ -61,6 +61,10 @@ except ImportError:  # imported as src.interfaces (tests)
         place_on_grid,
     )
 try:  # running from src/ — src/ is on sys.path
+    from interfaces.grid_fees import GridFeeSchedule
+except ImportError:  # imported as src.interfaces (tests)
+    from .grid_fees import GridFeeSchedule
+try:  # running from src/ — src/ is on sys.path
     from interfaces.http_fetch import bearer_request_kwargs, retry_request
 except ImportError:  # imported as src.interfaces (tests)
     from .http_fetch import bearer_request_kwargs, retry_request
@@ -389,6 +393,12 @@ class PriceInterface(ForecastMetadataMixin):
         elif not isinstance(self.fixed_24h_array, list):
             self.fixed_24h_array = False
         self.feed_in_tariff_price = config.get("feed_in_price", 0.0)
+        # Time-variable grid fees (module 3), None while off - see grid_fees.py.
+        self.grid_fee_schedule = GridFeeSchedule.from_config(config)
+        # What the source delivered before the grid fees, with the midnight it
+        # counts from - so a changed schedule is applied without fetching again.
+        self._raw_prices = []
+        self._raw_anchor = None
 
         # Energyforecast.de smart price prediction configuration
         self.energyforecast_enabled = config.get("energyforecast_enabled", False)
@@ -627,7 +637,39 @@ class PriceInterface(ForecastMetadataMixin):
             # but the feed-in interface already defaults this way and the
             # asymmetry is a trap for the next caller.
             start_time = local_midnight(self.time_zone)
-        self.current_prices = self.__retrieve_prices(tgt_duration, start_time)
+        self._raw_prices = self.__retrieve_prices(tgt_duration, start_time)
+        self._raw_anchor = start_time
+        self.__publish_with_grid_fees()
+        logger.debug(
+            "[PRICE-IF] Prices updated for %d hours starting from %s",
+            tgt_duration,
+            start_time.strftime("%Y-%m-%d %H:%M"),
+        )
+
+    def __publish_with_grid_fees(self):
+        """
+        Serve the source's prices with the module 3 grid fees on top.
+
+        The fees are applied here, after the fallback logic, and never stored in
+        it: a day carried over after a failed fetch then gets the windows of the
+        time it now stands for, and the energyforecast learning keeps comparing
+        what the source itself sent.
+        """
+        prices = list(self._raw_prices)
+        schedule = self.grid_fee_schedule
+        if schedule is not None and prices and self._raw_anchor is not None:
+            prices = schedule.adjust(
+                prices, self._raw_anchor, self.time_frame_base, self.time_zone
+            )
+            prices, clamped, worst = clamp_report(prices, -0.5, 1.0)
+            if clamped:
+                logger.warning(
+                    "[PRICE-IF] %d price value(s) outside the EUR/Wh range after the"
+                    " grid fees, clamping (worst: %.9f) - check the module 3 fees",
+                    clamped,
+                    worst,
+                )
+        self.current_prices = prices
         # The midnight slot 0 belongs to travels with the snapshot, so a reader after
         # midnight can tell it is looking at yesterday's grid - see _published_view.
         self._published = (
@@ -635,13 +677,24 @@ class PriceInterface(ForecastMetadataMixin):
             self.forecast_start_index,
             self.forecast_type,
             self.forecast_source,
-            start_time,
+            self._raw_anchor,
         )
-        logger.debug(
-            "[PRICE-IF] Prices updated for %d hours starting from %s",
-            tgt_duration,
-            start_time.strftime("%Y-%m-%d %H:%M"),
-        )
+
+    def reapply_grid_fees(self, schedule):
+        """
+        Swap the module 3 schedule and serve the last prices with it.
+
+        Nothing is fetched: the source's prices do not change with the fees.
+        Before the first fetch there is nothing to serve yet, so only the
+        schedule is kept.
+        """
+        self.grid_fee_schedule = schedule
+        if self._raw_anchor is not None:
+            self.__publish_with_grid_fees()
+
+    def configure_grid_fees(self, price_config):
+        """Build the module 3 schedule from a ``price`` config section and serve it."""
+        self.reapply_grid_fees(GridFeeSchedule.from_config(price_config))
 
     def _default_prices(self, tgt_duration):
         """
