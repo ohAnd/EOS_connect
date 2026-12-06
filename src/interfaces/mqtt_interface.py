@@ -122,8 +122,7 @@ class MqttInterface:
                     "'Discharge Allowed EVCC PV': 4, "
                     "'Discharge Allowed EVCC MIN+PV': 5, "
                     "'Charge from Grid EVCC FAST': -2, "
-                    # Shown when the plan feeds in; following the plan is "Auto".
-                    "'Discharge to Grid': -2"
+                    "'Discharge to Grid': 7"
                     "} %}"
                     "{% if value is not none and (value|int(0)|string) == (value|string) %}{{ value|int(0) }}{% elif value in labels %}{{ labels[value] }}{% else %}-2{% endif %}"
                 ),
@@ -271,6 +270,22 @@ class MqttInterface:
                 "device_class": "power",
                 "icon": "mdi:power-plug-battery-outline",
                 "value_template": "{{ value|int }}",  # Ensures integer display in HA
+            },
+            "control/override_discharge_power": {
+                "value": None,
+                "set_value": None,
+                "command_topic": "control/override_discharge_power/set",
+                "name": "Override Discharge Power",
+                "qos": 0,
+                "retain": True,
+                "unit": "W",
+                "type": "number",
+                "min": 0,
+                "max": 20000,
+                "step": 100,
+                "device_class": "power",
+                "icon": "mdi:home-export-outline",
+                "value_template": "{{ value|int }}",
             },
             "control/override_active": {
                 "value": None,
@@ -671,6 +686,7 @@ class MqttInterface:
                 "control/overall_state": "mode",
                 "control/override_remain_time": "duration",
                 "control/override_charge_power": "charge_power",
+                "control/override_discharge_power": "discharge_power",
                 "battery/soc_min": "soc_min",
                 "battery/soc_max": "soc_max",
             }

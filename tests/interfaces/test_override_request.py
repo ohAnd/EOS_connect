@@ -23,7 +23,7 @@ def test_the_overridable_modes_pass(mode):
     assert override["mode"] == mode
 
 
-@pytest.mark.parametrize("mode", [-1, 3, 6, 7, 99])
+@pytest.mark.parametrize("mode", [-1, 3, 6, 99])
 def test_other_modes_are_refused(mode):
     assert validate_mode_override(_request(mode=mode)) == (None, "Invalid mode value")
 
@@ -38,7 +38,12 @@ def test_a_duration_outside_one_minute_to_twelve_hours_is_refused(duration):
 def test_back_to_auto_needs_no_duration():
     override, error = validate_mode_override(_request(mode=-2, duration="00:00"))
     assert error is None
-    assert override == {"mode": -2, "duration": 0, "grid_charge_power": 0.5}
+    assert override == {
+        "mode": -2,
+        "duration": 0,
+        "grid_charge_power": 0.5,
+        "discharge_power": 0.0,
+    }
 
 
 def test_twelve_hours_is_the_longest_override():
@@ -90,3 +95,39 @@ def test_parse_duration():
     assert parse_duration("1:05") == 65
     with pytest.raises(ValueError):
         parse_duration("01:60")
+
+
+# ---------------------------------------------------------------------------
+# Discharging into the grid (mode 7, #249)
+# ---------------------------------------------------------------------------
+
+
+def test_discharging_into_the_grid_takes_its_power():
+    override, error = validate_mode_override(
+        _request(mode=7, discharge_power=2.5), supports_force_discharge=True
+    )
+    assert error is None
+    assert override["mode"] == 7
+    assert override["discharge_power"] == 2.5
+
+
+def test_discharging_into_the_grid_needs_an_inverter_that_can():
+    _, error = validate_mode_override(
+        _request(mode=7, discharge_power=2.5), supports_force_discharge=False
+    )
+    assert error == "This inverter cannot discharge the battery into the grid"
+
+
+@pytest.mark.parametrize("power", [None, 0, -1, float("nan")])
+def test_discharging_into_the_grid_needs_a_power(power):
+    data = _request(mode=7)
+    if power is not None:
+        data["discharge_power"] = power
+    _, error = validate_mode_override(data, supports_force_discharge=True)
+    assert error == "Discharge power must be greater than 0"
+
+
+def test_other_modes_ignore_the_discharge_power():
+    override, error = validate_mode_override(_request(mode=2, discharge_power=-3))
+    assert error is None
+    assert override["mode"] == 2

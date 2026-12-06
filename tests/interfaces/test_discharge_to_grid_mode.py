@@ -190,8 +190,8 @@ def test_mqtt_shows_mode_7_and_publishes_the_demand():
     env = jinja2.Environment()
     assert env.from_string(select["value_template"]).render(value="7") == "Discharge to Grid"
     assert "Discharge to Grid" in select["options"]
-    # Choosing the label follows the plan ("Auto") - mode 7 is the plan's to set.
-    assert env.from_string(select["command_template"]).render(value="Discharge to Grid") == "-2"
+    # Choosing the label sets the override (needs a capable inverter, see C7 tests).
+    assert env.from_string(select["command_template"]).render(value="Discharge to Grid") == "7"
     demand = topics["control/eos_discharge_to_grid_demand"]
     assert demand["unit"] == "W" and demand["device_class"] == "power"
 
@@ -222,6 +222,59 @@ def test_the_control_data_carry_the_feed_in_to_base_control():
     assert setting.index("set_min_soc_floor(") < setting.index(
         "set_current_discharge_to_grid_demand("
     )
+
+
+
+# ---------------------------------------------------------------------------
+# The manual override
+# ---------------------------------------------------------------------------
+
+
+def test_an_override_discharges_at_its_own_power(control):
+    _plan(control, to_grid=0.2, export=0.1)
+    control.set_override_duration(30)
+    control.set_override_discharge_rate(2.5)
+    control.set_mode_override(MODE_DISCHARGE_TO_GRID)
+    assert control.get_current_overall_state_number() == MODE_DISCHARGE_TO_GRID
+    assert control.get_current_discharge_to_grid_power() == 2500
+    assert control.get_current_grid_export_power() == 2500
+
+
+def test_the_plan_keeps_its_power_for_after_the_override(control):
+    _plan(control, to_grid=0.2, export=0.1)
+    control.set_override_duration(30)
+    control.set_override_discharge_rate(2.5)
+    control.set_mode_override(MODE_DISCHARGE_TO_GRID)
+    control.set_current_discharge_to_grid_demand(0.4, 0.3)  # a new plan meanwhile
+    assert control.get_current_discharge_to_grid_power() == 2500
+    control.clear_mode_override()
+    assert control.get_current_discharge_to_grid_power() == 2000
+    assert control.get_current_grid_export_power() == 1500
+
+
+def test_reaching_the_floor_ends_the_override(control):
+    _plan(control, to_grid=0.0, soc=30, floor=10)
+    control.set_override_duration(30)
+    control.set_override_discharge_rate(2.0)
+    control.set_mode_override(MODE_DISCHARGE_TO_GRID)
+    assert control.get_override_active_and_endtime()[0] is True
+    control.set_current_battery_soc(10)
+    control.set_current_discharge_allowed(False)  # re-evaluates
+    assert control.get_override_active_and_endtime()[0] is False
+    assert control.get_current_overall_state_number() == MODE_AVOID_DISCHARGE
+
+
+def test_mqtt_offers_the_override_power():
+    topics = _state_select()
+    power = topics["control/override_discharge_power"]
+    assert power["command_topic"] == "control/override_discharge_power/set"
+    assert power["unit"] == "W"
+
+
+def test_the_mqtt_override_needs_a_capable_inverter():
+    callback = ast.unparse(_function("mqtt_control_callback"))
+    assert "supports_force_discharge" in callback
+    assert "set_override_discharge_rate(" in callback
 
 
 def test_a_quarter_hour_share_is_turned_into_watts():

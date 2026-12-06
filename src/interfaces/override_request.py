@@ -7,9 +7,9 @@ charge power: its checks were written with ``and`` where they needed ``or``.
 """
 
 try:  # running from src/ - src/ is on sys.path
-    from interfaces.base_control import OVERRIDABLE_MODES
+    from interfaces.base_control import MODE_DISCHARGE_TO_GRID, OVERRIDABLE_MODES
 except ImportError:  # imported as src.interfaces (tests)
-    from .base_control import OVERRIDABLE_MODES
+    from .base_control import MODE_DISCHARGE_TO_GRID, OVERRIDABLE_MODES
 
 #: Mode -2 hands control back to the optimizer.
 MODE_BACK_TO_AUTO = -2
@@ -29,15 +29,19 @@ def parse_duration(text):
     return hours * 60 + minutes
 
 
-def validate_mode_override(data):
+def validate_mode_override(data, supports_force_discharge=False):
     """
     Check an override request.
 
-    Returns ``(request, None)`` with ``mode`` (int), ``duration`` (minutes) and
-    ``grid_charge_power`` (kW) when it is valid, else ``(None, reason)``.
+    Returns ``(request, None)`` with ``mode`` (int), ``duration`` (minutes),
+    ``grid_charge_power`` and ``discharge_power`` (kW) when it is valid, else
+    ``(None, reason)``.
 
     The charge power counts only for charging from the grid and must be above 0
     there; the inverter's limits cap it when it is applied, as for a planned charge.
+    Discharging into the grid (mode 7) needs an inverter that can force a
+    discharge (*supports_force_discharge*) and a ``discharge_power`` above 0,
+    capped at the battery's limit when it is applied.
     """
     if not isinstance(data, dict) or any(key not in data for key in REQUIRED_KEYS):
         return None, "Invalid payload"
@@ -45,6 +49,7 @@ def validate_mode_override(data):
         mode = int(data["mode"])
         duration = parse_duration(data["duration"])
         grid_charge_power = float(data["grid_charge_power"])
+        discharge_power = float(data.get("discharge_power", 0) or 0)
     except (TypeError, ValueError):
         return None, "Invalid payload"
 
@@ -56,8 +61,14 @@ def validate_mode_override(data):
         return None, "Grid charge power must not be negative"
     if mode == 0 and grid_charge_power <= 0:
         return None, "Grid charge power must be greater than 0"
+    if mode == MODE_DISCHARGE_TO_GRID:
+        if not supports_force_discharge:
+            return None, "This inverter cannot discharge the battery into the grid"
+        if not discharge_power > 0:  # also NaN
+            return None, "Discharge power must be greater than 0"
     return {
         "mode": mode,
         "duration": duration,
         "grid_charge_power": grid_charge_power,
+        "discharge_power": discharge_power,
     }, None

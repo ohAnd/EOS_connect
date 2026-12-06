@@ -929,6 +929,17 @@ def mqtt_control_callback(mqtt_cmd):
             "[MAIN] MQTT Event - charge_power command to: %s", mqtt_cmd["charge_power"]
         )
 
+    if "discharge_power" in mqtt_cmd:
+        discharge_power = int(mqtt_cmd.get("discharge_power", 0) or 0) / 1000  # kW
+        base_control.set_override_discharge_rate(discharge_power)
+        mqtt_interface.update_publish_topics(
+            {"control/override_discharge_power": {"value": discharge_power * 1000}}
+        )
+        logger.info(
+            "[MAIN] MQTT Event - discharge_power command to: %s",
+            mqtt_cmd["discharge_power"],
+        )
+
     if "duration" in mqtt_cmd:
         # Default to "02:00" if empty or None
         duration_string = mqtt_cmd.get("duration", "02:00") or "02:00"
@@ -957,6 +968,19 @@ def mqtt_control_callback(mqtt_cmd):
         mode_value = mqtt_cmd.get("mode")
         if mode_value is None:
             mode_value = base_control.get_current_overall_state_number()
+        if int(mode_value) == 7 and not getattr(
+            inverter_interface, "supports_force_discharge", False
+        ):
+            logger.warning(
+                "[MAIN] MQTT Event - discharge to grid ignored: this inverter cannot"
+                " force a discharge"
+            )
+            return
+        if int(mode_value) == 7 and base_control.get_override_discharge_rate() <= 0:
+            # No power chosen yet: the battery's own limit, as the dialog offers.
+            base_control.set_override_discharge_rate(
+                config_manager.config["battery"]["max_charge_power_w"] / 1000
+            )
         # update the base control with the new charging state
         base_control.set_mode_override(int(mode_value))
         # update mqtt topics
@@ -2869,10 +2893,14 @@ def handle_mode_override():
         "mode": <int>,             # -2 clears the override and returns control to the
                                    # optimizer; 0 = charge from grid, 1 = avoid
                                    # discharge, 2 = discharge allowed (4/5: the EVCC
-                                   # discharge modes, as the MQTT state select offers)
+                                   # discharge modes, as the MQTT state select offers;
+                                   # 7 = discharge to grid, with discharge_power)
         "duration": "<HH:MM>",     # how long the override holds, 00:01 to 12:00
-        "grid_charge_power": <float>  # kW, > 0 for mode 0; capped at the inverter's
+        "grid_charge_power": <float>, # kW, > 0 for mode 0; capped at the inverter's
                                       # and the battery's limits when applied
+        "discharge_power": <float>    # optional; kW, > 0 for mode 7, capped at the
+                                      # battery's limit; mode 7 needs an inverter
+                                      # that can force a discharge
     }
     The rules live in interfaces/override_request.py.
 
@@ -2881,7 +2909,12 @@ def handle_mode_override():
         {"error": <reason>} with status 400 otherwise.
     """
     try:
-        override, error = validate_mode_override(request.get_json(silent=True))
+        override, error = validate_mode_override(
+            request.get_json(silent=True),
+            supports_force_discharge=bool(
+                getattr(inverter_interface, "supports_force_discharge", False)
+            ),
+        )
         if error:
             return Response(
                 json.dumps({"error": error}),
@@ -2893,6 +2926,7 @@ def handle_mode_override():
         grid_charge_power = override["grid_charge_power"]
 
         # Apply the override
+        base_control.set_override_discharge_rate(override["discharge_power"])
         base_control.set_override_charge_rate(grid_charge_power)
         base_control.set_override_duration(duration)
         base_control.set_mode_override(mode)
