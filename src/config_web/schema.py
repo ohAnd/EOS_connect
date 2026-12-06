@@ -913,13 +913,13 @@ _ALL_FIELDS: list[FieldDef] = [
                 "inverter.type": [
                     "fronius_gen24_legacy",
                     "evcc",
-                    "homeassistant",
                     "default",
                 ],
             },
             "text": (
                 "This inverter cannot force a discharge, so the setting has no"
-                " effect: the plan keeps the battery for the house."
+                " effect: the plan keeps the battery for the house. With Home"
+                " Assistant it needs a discharge_to_grid sequence."
             ),
             "link": "inverter",
         },
@@ -2395,6 +2395,23 @@ _ALL_FIELDS: list[FieldDef] = [
         section="inverter",
         level="standard",
         description="Array of Home Assistant service calls for discharge-allowed mode",
+        labels=["restart_required"],
+        help_url="config-battery.html#inverter",
+        depends_on={"inverter.type": ["homeassistant"]},
+        display_group="Home Assistant Service Calls",
+    ),
+    FieldDef(
+        key="inverter.discharge_to_grid",
+        field_type="json",
+        default=[],
+        section="inverter",
+        level="standard",
+        description=(
+            "Optional array of Home Assistant service calls that make the inverter"
+            " discharge the battery into the grid; {{ power }} is the battery's"
+            " planned discharge power in W, {{ export_power }} the part of it for"
+            " the grid. Needed for 'discharge battery to grid'"
+        ),
         labels=["restart_required"],
         help_url="config-battery.html#inverter",
         depends_on={"inverter.type": ["homeassistant"]},

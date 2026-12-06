@@ -86,10 +86,19 @@ class InverterHA(BaseInverter):
             "force_charge": self._parse_json_field(config.get("charge_from_grid", [])),
             "avoid_discharge": self._parse_json_field(config.get("avoid_discharge", [])),
             "allow_discharge": self._parse_json_field(config.get("discharge_allowed", [])),
+            # Optional: a sequence that makes the inverter discharge into the grid.
+            "force_discharge": self._parse_json_field(
+                config.get("discharge_to_grid", [])
+            ),
         }
         self.current_mode = None
 
         logger.info("[InverterHA] Initialized with URL: %s", self.url)
+
+    @property
+    def supports_force_discharge(self):
+        """Whether a discharge_to_grid sequence is configured."""
+        return bool(self.mode_sequences.get("force_discharge"))
 
     def _parse_json_field(self, value):
         """Parse JSON string to list, or return list as-is if already a list.
@@ -150,18 +159,7 @@ class InverterHA(BaseInverter):
         final_data = {}
         if variables:
             for key, value in data_config.items():
-                if isinstance(value, str) and "{{" in value and "}}" in value:
-                    if "{{ power }}" in value and "power" in variables:
-                        if value.strip() == "{{ power }}":
-                            final_data[key] = variables["power"]
-                        else:
-                            final_data[key] = value.replace(
-                                "{{ power }}", str(variables["power"])
-                            )
-                    else:
-                        final_data[key] = value
-                else:
-                    final_data[key] = value
+                final_data[key] = self._render_value(value, variables)
         else:
             final_data = data_config
 
@@ -188,6 +186,24 @@ class InverterHA(BaseInverter):
                 "[InverterHA] Failed to call service %s: %s", domain_service, e
             )
             return False
+
+    @staticmethod
+    def _render_value(value, variables):
+        """
+        Fill ``{{ name }}`` placeholders in *value* from *variables*.
+
+        A value that is nothing but one placeholder becomes the variable itself
+        (an int stays an int); a placeholder inside text is replaced as text.
+        Placeholders without a variable are left as they are.
+        """
+        if not (isinstance(value, str) and "{{" in value and "}}" in value):
+            return value
+        for name, var in variables.items():
+            placeholder = "{{ " + name + " }}"
+            if value.strip() == placeholder:
+                return var
+            value = value.replace(placeholder, str(var))
+        return value
 
     def _execute_sequence(self, sequence_config, variables=None) -> bool:
         """Executes a list of service calls.
@@ -234,6 +250,8 @@ class InverterHA(BaseInverter):
             return self.set_mode_avoid_discharge()
         if mode == "allow_discharge":
             return self.set_mode_allow_discharge()
+        if mode == "force_discharge":
+            return self.set_mode_force_discharge(0)
         logger.error("[InverterHA] Unknown battery mode: %s", mode)
         return False
 
@@ -258,6 +276,33 @@ class InverterHA(BaseInverter):
             self.mode_sequences["force_charge"], variables={"power": charge_power_w}
         )
         self.current_mode = "force_charge"
+        return result
+
+    def set_mode_force_discharge(self, discharge_power_w, grid_export_w=None) -> bool:
+        """Discharges the battery into the grid with the discharge_to_grid sequence.
+
+        The sequence gets two template variables: ``power`` is the battery's whole
+        planned discharge power (house + export), ``export_power`` the part of it
+        for the grid - which one an inverter wants depends on where its setpoint
+        sits. Without the sequence, discharge is allowed instead.
+
+        Returns:
+            True if the mode was set successfully, False otherwise.
+        """
+        if not self.supports_force_discharge:
+            return super().set_mode_force_discharge(discharge_power_w, grid_export_w)
+        power = max(0, int(discharge_power_w or 0))
+        export_power = power if grid_export_w is None else max(0, int(grid_export_w))
+        logger.info(
+            "[InverterHA] Setting mode: Discharge to Grid (Power: %s W, export %s W)",
+            power,
+            export_power,
+        )
+        result = self._execute_sequence(
+            self.mode_sequences["force_discharge"],
+            variables={"power": power, "export_power": export_power},
+        )
+        self.current_mode = "force_discharge"
         return result
 
     def set_mode_avoid_discharge(self) -> bool:
