@@ -41,6 +41,19 @@ state_mapping = {
 }
 
 
+#: The modes a manual override (web UI, REST, MQTT) may set. MQTT's state select
+#: offers the two EVCC discharge modes as well; the EVCC fast modes follow the car.
+OVERRIDABLE_MODES = frozenset(
+    {
+        MODE_CHARGE_FROM_GRID,
+        MODE_AVOID_DISCHARGE,
+        MODE_DISCHARGE_ALLOWED,
+        MODE_DISCHARGE_ALLOWED_EVCC_PV,
+        MODE_DISCHARGE_ALLOWED_EVCC_MIN_PV,
+    }
+)
+
+
 def mode_uses_dc_charge_limit(overall_state: int) -> bool:
     """Return whether a mode should apply the DC charge limit command.
 
@@ -786,7 +799,7 @@ class BaseControl:
             logger.error("[BASE-CTRL] OVERRIDE invalid duration %s", duration)
             return
 
-        if mode >= 0 or mode <= 2:
+        if mode in OVERRIDABLE_MODES:
             self.current_overall_state = mode
             self.override_active = True
             self.override_end_time = (time.time() + duration_seconds) // 60 * 60

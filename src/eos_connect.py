@@ -36,6 +36,7 @@ from interfaces.base_control import (
     calculate_tgt_dc_charge_power,
     mode_uses_dc_charge_limit,
 )
+from interfaces.override_request import validate_mode_override
 from interfaces.optimization_backends.optimization_backend_eos_genetic import (
     supports_genetic_optimize,
 )
@@ -2809,75 +2810,36 @@ def handle_mode_override():
     {
         "mode": <int>,             # -2 clears the override and returns control to the
                                    # optimizer; 0 = charge from grid, 1 = avoid
-                                   # discharge, 2 = discharge allowed
-        "duration": "<HH:MM>",     # how long the override holds, max 12:00
-        "grid_charge_power": <float>  # kW, capped at inverter.max_grid_charge_rate
+                                   # discharge, 2 = discharge allowed (4/5: the EVCC
+                                   # discharge modes, as the MQTT state select offers)
+        "duration": "<HH:MM>",     # how long the override holds, 00:01 to 12:00
+        "grid_charge_power": <float>  # kW, > 0 for mode 0; capped at the inverter's
+                                      # and the battery's limits when applied
     }
+    The rules live in interfaces/override_request.py.
 
     Returns:
         {"status": "success", "message": "Mode override applied"} on success,
         {"error": <reason>} with status 400 otherwise.
     """
     try:
-        data = request.get_json()
-        if (
-            not data
-            or "mode" not in data
-            or "duration" not in data
-            or "grid_charge_power" not in data
-        ):
+        override, error = validate_mode_override(request.get_json(silent=True))
+        if error:
             return Response(
-                json.dumps({"error": "Invalid payload"}),
+                json.dumps({"error": error}),
                 status=400,
                 content_type="application/json",
             )
-
-        mode = int(data["mode"])
-        duration_string = data["duration"]  # 00:00, 00:30, 01:00 ...
-        duration_hh = duration_string.split(":")[0]
-        duration_mm = duration_string.split(":")[1]
-        duration = int(duration_hh) * 60 + int(duration_mm)
-        grid_charge_power = float(data["grid_charge_power"])
-
-        # Validate mode and duration
-        if mode < -2 or mode > 2:
-            return Response(
-                json.dumps({"error": "Invalid mode value"}),
-                status=400,
-                content_type="application/json",
-            )
-        if duration <= 0 and duration <= 12 * 60:
-            return Response(
-                json.dumps(
-                    {
-                        "error": "Duration must be greater than 0 and less/ equal than 12 hours"
-                    }
-                ),
-                status=400,
-                content_type="application/json",
-            )
-        if (
-            grid_charge_power < 0.5
-            and grid_charge_power
-            <= config_manager.config["inverter"]["max_grid_charge_rate"] / 1000
-        ):
-            return Response(
-                json.dumps(
-                    {
-                        "error": "Grid charge power must be greater than 0"
-                        + " and less / equal than max grid charge rate"
-                    }
-                ),
-                status=400,
-                content_type="application/json",
-            )
+        mode = override["mode"]
+        duration = override["duration"]
+        grid_charge_power = override["grid_charge_power"]
 
         # Apply the override
         base_control.set_override_charge_rate(grid_charge_power)
         base_control.set_override_duration(duration)
         base_control.set_mode_override(mode)
         change_control_state()
-        if mode == -1:
+        if mode == -2:
             logger.info("[Main] Mode override deactivated")
         else:
             logger.info(
