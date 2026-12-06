@@ -911,7 +911,6 @@ _ALL_FIELDS: list[FieldDef] = [
             "when": {
                 "eos.battery_discharge_to_grid": [True],
                 "inverter.type": [
-                    "fronius_gen24",
                     "fronius_gen24_legacy",
                     "victron",
                     "evcc",
