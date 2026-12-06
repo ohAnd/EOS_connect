@@ -583,7 +583,6 @@
           ],
           "inverter.type": [
             "fronius_gen24_legacy",
-            "victron",
             "evcc",
             "homeassistant",
             "default"

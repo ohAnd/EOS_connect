@@ -912,7 +912,6 @@ _ALL_FIELDS: list[FieldDef] = [
                 "eos.battery_discharge_to_grid": [True],
                 "inverter.type": [
                     "fronius_gen24_legacy",
-                    "victron",
                     "evcc",
                     "homeassistant",
                     "default",

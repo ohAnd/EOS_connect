@@ -751,3 +751,112 @@ class TestVictronAvoidDischargeMinSoc:
         # pylint: disable-next=protected-access
         assert inv._min_soc_refresh_thread.is_alive()
         assert "Could not refresh ESS minimum SoC" in caplog.text
+
+
+class TestVictronForceDischarge:
+    """
+    Discharging into the grid (#249): ESS external control with a negative VE.Bus
+    setpoint per phase, kept alive like the forced charge.
+
+    The setpoint sits at the Multi's AC input, so it takes the export share. The
+    registers are int16 and go out as their two's complement.
+    """
+
+    PHASES = [
+        Reg.VEBUS_Hub4_L1_AcPowerSetpoint_37,
+        Reg.VEBUS_Hub4_L2_AcPowerSetpoint_40,
+        Reg.VEBUS_Hub4_L3_AcPowerSetpoint_41,
+    ]
+
+    @pytest.fixture
+    def spies(self, monkeypatch, victron_instance):
+        calls = {"verified": [], "holding": [], "keepalive": [], "save": 0}
+
+        def fake_verified(reg, value, retries=0, delay_s=0.0):
+            calls["verified"].append((reg, value))
+            return True
+
+        def fake_holding(unit, address, values):
+            calls["holding"].append((int(unit), int(address), int(values)))
+            return True
+
+        def fake_keepalive(targets, interval_s=0.5, unit=227):
+            calls["keepalive"].append((dict(targets), float(interval_s), int(unit)))
+            return True
+
+        def fake_save(unit=100, overwrite=False):
+            calls["save"] += 1
+
+        monkeypatch.setattr(victron_instance, "write_register_verified", fake_verified)
+        monkeypatch.setattr(victron_instance, "write_holding_registers", fake_holding)
+        monkeypatch.setattr(victron_instance, "start_vebus_keepalive", fake_keepalive)
+        monkeypatch.setattr(victron_instance, "save_ess_state", fake_save)
+        return calls
+
+    @staticmethod
+    def _signed(word):
+        return word - 0x10000 if word & 0x8000 else word
+
+    def test_the_multi_can_force_a_discharge(self, victron_instance):
+        assert victron_instance.supports_force_discharge is True
+
+    def test_external_control_with_a_negative_setpoint_per_phase(
+        self, victron_instance, spies
+    ):
+        victron_instance.set_mode_force_discharge(3000, 2400)
+
+        assert spies["save"] == 1
+        assert spies["verified"] == [(Reg.SETTINGS_Settings_Cgwacs_Hub4Mode, 3)]
+        addresses = sorted(REGISTERS[r].address for r in self.PHASES)
+        assert sorted(a for _, a, _ in spies["holding"]) == addresses
+        assert {self._signed(v) for _, _, v in spies["holding"]} == {-800}
+        assert all(unit == 227 for unit, _, _ in spies["holding"])
+
+    def test_the_setpoint_is_kept_alive(self, victron_instance, spies):
+        victron_instance.set_mode_force_discharge(3000, 2400)
+
+        (targets, interval, unit), = spies["keepalive"]
+        assert set(targets) == set(self.PHASES)
+        assert {self._signed(v) for v in targets.values()} == {-800}
+        assert all(0 <= v <= 0xFFFF for v in targets.values()), "a Modbus word"
+        assert (interval, unit) == (1.0, 227)
+
+    def test_without_an_export_share_the_battery_power_is_used(
+        self, victron_instance, spies
+    ):
+        victron_instance.set_mode_force_discharge(1500)
+        assert {self._signed(v) for _, _, v in spies["holding"]} == {-500}
+
+    def test_nothing_to_export_allows_discharge(self, monkeypatch, victron_instance, spies):
+        allowed = []
+        monkeypatch.setattr(
+            victron_instance, "set_mode_allow_discharge", lambda: allowed.append(1)
+        )
+        victron_instance.set_mode_force_discharge(3000, 0)
+        assert allowed == [1]
+        assert not spies["holding"]
+
+    def test_a_min_soc_hold_is_released_first(self, monkeypatch, victron_instance, spies):
+        released = []
+        victron_instance._min_soc_override_active = True
+        monkeypatch.setattr(victron_instance, "_restore_min_soc", lambda: released.append(1))
+        victron_instance.set_mode_force_discharge(3000, 2400)
+        assert released == [1]
+
+    def test_shutdown_stops_the_keepalive_before_restoring(
+        self, monkeypatch, victron_instance
+    ):
+        order = []
+        monkeypatch.setattr(
+            victron_instance,
+            "stop_vebus_keepalive",
+            lambda write_zero=True: order.append(("stop", write_zero)),
+        )
+        monkeypatch.setattr(
+            victron_instance,
+            "restore_ess_state",
+            lambda **kwargs: order.append(("restore",)),
+        )
+        monkeypatch.setattr(victron_instance, "disconnect", lambda: None)
+        victron_instance.shutdown()
+        assert order[:2] == [("stop", True), ("restore",)]
