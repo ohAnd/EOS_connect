@@ -43,6 +43,8 @@ Supported fields (Priority 1 — Optimizer):
 - ``eos.dyn_override_discharge_allowed_pv_greater_load``
   (also triggers immediate run via ``_OPTIMIZER_RUN_TRIGGERS``)
 - ``eos.pv_battery_charge_control_enabled``
+- ``eos.battery_charge_from_grid`` (also triggers an immediate run)
+- ``eos.battery_discharge_to_grid`` (also triggers an immediate run)
 
 Supported fields (Local EVopt strategies):
 - ``eos.local_evopt_charging_strategy``
@@ -130,6 +132,8 @@ _OPTIMIZER_FIELD_MAP = {
     "eos.timeout": ("timeout", int),
     "eos.dyn_override_discharge_allowed_pv_greater_load": ("dyn_override_discharge_allowed", bool),
     "eos.pv_battery_charge_control_enabled": ("pv_battery_charge_control_enabled", bool),
+    "eos.battery_charge_from_grid": ("battery_charge_from_grid", bool),
+    "eos.battery_discharge_to_grid": ("battery_discharge_to_grid", bool),
 }
 
 # Map of local_evopt strategy keys to (backend_attr_name, coerce_fn)
@@ -150,6 +154,8 @@ _EXTERNAL_EVOPT_FIELD_MAP = {
 # Optimizer keys whose change immediately invalidates the current result
 _OPTIMIZER_RUN_TRIGGERS = {
     "eos.dyn_override_discharge_allowed_pv_greater_load",
+    "eos.battery_charge_from_grid",
+    "eos.battery_discharge_to_grid",
 }
 
 # Price keys whose change immediately invalidates the current optimization result

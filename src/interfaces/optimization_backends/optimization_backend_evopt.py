@@ -76,6 +76,13 @@ class EVOptBackend:
         self.terminal_soc_value = coerce_terminal_soc_value(terminal_soc_value)
         self.max_grid_import_w = max_grid_import_w if max_grid_import_w else 10000
         self.max_grid_export_w = max_grid_export_w if max_grid_export_w else 10000
+        # What the plan may do with the grid (OptimizationInterface sets these per
+        # run). Charging from the grid is today's default. Discharging into it is
+        # off: the control layer could only allow discharge, never make the battery
+        # feed in, so a plan that sold battery energy promised revenue and a state
+        # of charge that never happened.
+        self.battery_charge_from_grid = True
+        self.battery_discharge_to_grid = False
         self.last_optimization_runtimes = [0] * 5
         self.last_optimization_runtime_number = 0
         # The instant the running optimization was asked for; None between runs.
@@ -474,8 +481,12 @@ class EVOptBackend:
             batteries.append(
                 {
                     "device_id": pv_akku.get("device_id", "akku1"),
-                    "charge_from_grid": True,
-                    "discharge_to_grid": True,
+                    "charge_from_grid": bool(
+                        getattr(self, "battery_charge_from_grid", True)
+                    ),
+                    "discharge_to_grid": bool(
+                        getattr(self, "battery_discharge_to_grid", False)
+                    ),
                     "s_min": s_min,
                     "s_max": s_max,
                     "s_initial": s_initial,

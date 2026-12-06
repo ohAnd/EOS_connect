@@ -1853,6 +1853,10 @@ class OptimizationScheduler:
         # The charging curve at today's battery temperature; None when it is disabled.
         # Only the built-in optimizer uses it - see get_pv_akku_data for the others.
         charge_curve = battery_interface.charge_curve_for_planning()
+        # Asked on every run: the display-only fallback can replace the inverter.
+        eos_interface.inverter_supports_force_discharge = bool(
+            getattr(inverter_interface, "supports_force_discharge", False)
+        )
         if managed_records is not None:
             optimized_response, avg_runtime = eos_interface.optimize(
                 json_optimize_input,

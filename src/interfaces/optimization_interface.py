@@ -89,6 +89,13 @@ class OptimizationInterface:
         self.pv_battery_charge_control_enabled = config.get(
             "pv_battery_charge_control_enabled", False
         )
+        # What the EVopt plans may do with the grid (see apply_grid_permissions).
+        self.battery_charge_from_grid = config.get("battery_charge_from_grid", True)
+        self.battery_discharge_to_grid = config.get("battery_discharge_to_grid", False)
+        # Set by the scheduler before each run: the inverter can be replaced while
+        # the application runs (the display-only fallback), so it is asked anew.
+        self.inverter_supports_force_discharge = False
+        self._discharge_gate_warned = False
 
         # Store inverter limits for smart defaults (used if grid limits are 0/not set)
         self.inverter_max_grid_charge_rate_w = inverter_max_grid_charge_rate_w or 5000
@@ -301,8 +308,38 @@ class OptimizationInterface:
             extra["charge_power_limit"] = charge_power_limit
         if run_now is not None:
             extra["now"] = run_now
+        self.apply_grid_permissions()
         eos_response, avg_runtime = self.backend.optimize(eos_request, timeout, **extra)
         return eos_response, avg_runtime
+
+    def apply_grid_permissions(self):
+        """
+        Hand the backend what its plan may do with the grid.
+
+        Only the EVopt backends plan grid charging and battery feed-in as separate
+        decisions; the EOS server has no such switch, so it is left alone.
+        Discharging into the grid reaches the plan only where the inverter can
+        force a discharge - elsewhere the plan would sell energy the battery never
+        delivers. A setting that cannot take effect is reported once.
+        """
+        if not hasattr(self.backend, "battery_discharge_to_grid"):
+            return
+        wanted = bool(getattr(self, "battery_discharge_to_grid", False))
+        supported = bool(getattr(self, "inverter_supports_force_discharge", False))
+        self.backend.battery_charge_from_grid = bool(
+            getattr(self, "battery_charge_from_grid", True)
+        )
+        self.backend.battery_discharge_to_grid = wanted and supported
+        if wanted and not supported:
+            if not getattr(self, "_discharge_gate_warned", False):
+                logger.warning(
+                    "[OPTIMIZATION] 'Discharge battery to grid' is on, but this"
+                    " inverter cannot force a discharge - the plan keeps the"
+                    " battery for the house"
+                )
+                self._discharge_gate_warned = True
+        else:
+            self._discharge_gate_warned = False
 
     def rebase_response(self, response, now=None):
         """

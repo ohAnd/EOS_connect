@@ -872,6 +872,60 @@ _ALL_FIELDS: list[FieldDef] = [
         display_group="Optimization",
         hot_reload=True,
     ),
+    # --- What the EVopt plans may do with the grid (#249) ---
+    FieldDef(
+        key="eos.battery_charge_from_grid",
+        field_type="bool",
+        default=True,
+        section="eos",
+        level="standard",
+        description=(
+            "Let the plan charge the battery from the grid when power is cheap."
+            " Off keeps the battery on PV only, for example to keep battery"
+            " feed-in eligible for the feed-in tariff"
+        ),
+        labels=[],
+        help_url="config-optimizer.html#grid-permissions",
+        depends_on={"eos.source": ["evopt", "local_evopt"]},
+        display_group="Optimization",
+        hot_reload=True,
+    ),
+    FieldDef(
+        key="eos.battery_discharge_to_grid",
+        field_type="bool",
+        default=False,
+        section="eos",
+        level="standard",
+        description=(
+            "Let the plan discharge the battery into the grid when feeding in pays."
+            " Needs an inverter that can force a discharge"
+        ),
+        labels=[],
+        help_url="config-optimizer.html#grid-permissions",
+        depends_on={"eos.source": ["evopt", "local_evopt"]},
+        display_group="Optimization",
+        hot_reload=True,
+        notice_when={
+            # The plan only sells battery energy where the inverter can be made to
+            # deliver it (OptimizationInterface.apply_grid_permissions).
+            "when": {
+                "eos.battery_discharge_to_grid": [True],
+                "inverter.type": [
+                    "fronius_gen24",
+                    "fronius_gen24_legacy",
+                    "victron",
+                    "evcc",
+                    "homeassistant",
+                    "default",
+                ],
+            },
+            "text": (
+                "This inverter cannot force a discharge, so the setting has no"
+                " effect: the plan keeps the battery for the house."
+            ),
+            "link": "inverter",
+        },
+    ),
     FieldDef(
         key="eos.dyn_override_discharge_allowed_pv_greater_load",
         field_type="bool",

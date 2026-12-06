@@ -10,6 +10,11 @@ class BaseInverter(ABC):
     # Default value for supports_extended_monitoring (can be overridden by subclasses)
     supports_extended_monitoring_default = False
 
+    #: Whether the inverter can be made to discharge the battery at a set power,
+    #: feeding what the house does not use into the grid. Only then may a plan
+    #: discharge the battery into the grid (OptimizationInterface).
+    supports_force_discharge = False
+
     # Type hints for attributes set in __init__ (to satisfy pylint)
     config: dict
     address: str
