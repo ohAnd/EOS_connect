@@ -48,6 +48,10 @@ class ScheduleManager {
 
         const maxChargeW = ChartManager.maxChargePowerW(data_request);
         const acChargeWh = data_response["ac_charge"].map(value => value * maxChargeW);
+        // Battery feed-in, same convention as ac_charge (slot energy against an hour
+        // at the battery's limit); absent from EOS-server responses.
+        const dischargeToGridWh = (data_response["discharge_to_grid"] || [])
+            .map(value => value * maxChargeW);
 
         const fold = (series, start, reduce) => (perRow > 1
             ? Slots.foldToHours(series, start, timeFrameBase, reduce)
@@ -62,6 +66,7 @@ class ScheduleManager {
         const expense = fold(result["Kosten_Euro_pro_Stunde"], slot, Slots.SUM);
         const income = fold(result["Einnahmen_Euro_pro_Stunde"], slot, Slots.SUM);
         const acCharge = fold(acChargeWh, 0, Slots.SUM);
+        const dischargeToGrid = fold(dischargeToGridWh, 0, Slots.SUM);
         const dischargeAllowed = flags(data_response["discharge_allowed"]);
         const dcCharge = flags(data_response["dc_charge"] || []);
 
@@ -80,8 +85,13 @@ class ScheduleManager {
                 startsHour: (row * perRow) % perHour === 0,
                 // What a manual override's end time is compared against.
                 at: new Date(serverTime.getTime() + index * perRow * timeFrameBase * 1000),
-                mode: acCharge[row] ? 0 : (dischargeAllowed[row] === 1 ? 2 : 1),
+                mode: acCharge[row]
+                    ? 0
+                    : (dischargeToGrid[row] > 0
+                        ? MODE_DISCHARGE_TO_GRID
+                        : (dischargeAllowed[row] === 1 ? 2 : 1)),
                 acChargeWh: acCharge[row],
+                dischargeToGridWh: dischargeToGrid[row] || 0,
                 pvCharge: dcCharge.length > row && dcCharge[row] > 0,
                 price: value,
                 isForecast: forecastRow !== null && index >= forecastRow,
@@ -172,7 +182,7 @@ class ScheduleManager {
             buttonDiv.style.textAlign = "center";
 
             const icon = mode => "<i class='fa-solid " + EOS_CONNECT_ICONS[mode].icon + "'></i>";
-            if (index === 0 && state.inverterMode > 2) {
+            if (index === 0 && state.inverterMode >= 3 && state.inverterMode <= 6) {
                 // EOS Connect overrides the plan for the e-car (EVCC) in the first row.
                 buttonDiv.style.color = EOS_CONNECT_ICONS[state.inverterMode].color;
                 const planned = EVCC_MODE_PLANNED_ICON[state.inverterMode];
@@ -187,6 +197,10 @@ class ScheduleManager {
                 buttonDiv.innerHTML += icon(entry.mode);
                 if (entry.acChargeWh) {
                     buttonDiv.innerHTML += " <span style='font-size: xx-small;'>" + (entry.acChargeWh / 1000).toFixed(1) + " kWh</span>";
+                    buttonDiv.style.padding = "0 10px";
+                    buttonDiv.style.width = "";
+                } else if (entry.mode === MODE_DISCHARGE_TO_GRID) {
+                    buttonDiv.innerHTML += " <span style='font-size: xx-small;'>" + (entry.dischargeToGridWh / 1000).toFixed(1) + " kWh</span>";
                     buttonDiv.style.padding = "0 10px";
                     buttonDiv.style.width = "";
                 } else if (state.pvChargeControl) {

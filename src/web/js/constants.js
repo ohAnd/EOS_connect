@@ -13,6 +13,7 @@ const COLOR_MODE_DISCHARGE_ALLOWED_EVCC_PV = "lightgreen";
 const COLOR_MODE_DISCHARGE_ALLOWED_EVCC_MIN_PV = "darkorange";
 const COLOR_MODE_CHARGE_FROM_GRID_EVCC_FAST = "rgb(255, 144, 144)";
 const COLOR_DYN_OVERRIDE_PV_GREATER_LOAD = "#32CD32";  // Lime green for dynamic PV>Load override
+const COLOR_MODE_DISCHARGE_TO_GRID = "#FFC107";  // Amber: the battery feeds the grid
 
 const EOS_CONNECT_ICONS = [
     { icon: "fa-plug-circle-bolt", color: COLOR_MODE_CHARGE_FROM_GRID, title: "Charge From Grid" },
@@ -22,8 +23,15 @@ const EOS_CONNECT_ICONS = [
     { icon: "fa-charging-station", color: COLOR_MODE_DISCHARGE_ALLOWED_EVCC_PV, title: "Discharge Allowed During E-Car Charging in PV Mode" },
     { icon: "fa-charging-station", color: COLOR_MODE_DISCHARGE_ALLOWED_EVCC_MIN_PV, title: "Discharge Allowed During E-Car Charging in Min+PV Mode" },
     { icon: "fa-charging-station", color: COLOR_MODE_CHARGE_FROM_GRID_EVCC_FAST, title: "Charge From Grid During E-Car Fast Charge" },
-    { icon: "fa-sun", color: COLOR_DYN_OVERRIDE_PV_GREATER_LOAD, title: "Dynamic Override (PV > Load)" }
+    { icon: "fa-arrow-right-from-bracket", color: COLOR_MODE_DISCHARGE_TO_GRID, title: "Discharge To Grid" }
 ];
+
+// Not a mode of its own - the PV>Load override lifts "avoid discharge" to mode 2.
+const DYN_OVERRIDE_ICON = { icon: "fa-sun", color: COLOR_DYN_OVERRIDE_PV_GREATER_LOAD, title: "Dynamic Override (PV > Load)" };
+
+// The modes a manual override may set; 7 only where the inverter can force a discharge.
+const OVERRIDE_MODES = [0, 1, 2];
+const MODE_DISCHARGE_TO_GRID = 7;
 
 // Documentation base URL.
 //
