@@ -14,6 +14,7 @@ class BaseInverter(ABC):
     #: feeding what the house does not use into the grid. Only then may a plan
     #: discharge the battery into the grid (OptimizationInterface).
     supports_force_discharge = False
+    _force_discharge_warned = False
 
     # Type hints for attributes set in __init__ (to satisfy pylint)
     config: dict
@@ -82,6 +83,28 @@ class BaseInverter(ABC):
     def set_mode_allow_discharge(self) -> bool:
         """Erlaubt Entladung (Normal Mode)"""
         return self.set_battery_mode("normal")
+
+    def set_mode_force_discharge(  # pylint: disable=unused-argument
+        self, discharge_power_w: int, grid_export_w: int | None = None
+    ) -> bool:
+        """
+        Discharge the battery at *discharge_power_w*, feeding what the house does
+        not use into the grid.
+
+        *discharge_power_w* is the battery's whole planned power (house + export),
+        *grid_export_w* the part of it meant for the grid - an inverter that takes
+        a setpoint at the grid connection needs that one. Inverters that can do
+        this set ``supports_force_discharge`` and override the method; the plan
+        only asks them for it. Anywhere else this allows discharge, which covers
+        the house.
+        """
+        if not getattr(self, "_force_discharge_warned", False):
+            logger.warning(
+                "[%s] cannot force a discharge - allowing discharge instead",
+                getattr(self, "inverter_type", type(self).__name__),
+            )
+            self._force_discharge_warned = True
+        return self.set_mode_allow_discharge()
 
     @abstractmethod
     def set_allow_grid_charging(self, value: bool):

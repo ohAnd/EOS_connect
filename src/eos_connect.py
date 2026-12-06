@@ -1403,6 +1403,7 @@ def setting_control_data(
     dc_charge_demand_rel,
     discharge_allowed,
     dyn_override_active=None,
+    control_entry=None,
 ):
     """
     Process the optimized response from EOS and update the load interface.
@@ -1414,6 +1415,9 @@ def setting_control_data(
         dyn_override_active (bool | None): Dynamic PV>Load override state of the
             control entry the values were taken from. None falls back to the
             current slot's entry.
+        control_entry (dict | None): The control entry the values were taken from,
+            for the battery feed-in it carries. None falls back to the current
+            slot's entry.
     """
     # Safety check: Prevent AC charging if battery SoC exceeds maximum
     current_soc = battery_interface.get_current_soc()
@@ -1438,9 +1442,19 @@ def setting_control_data(
             )
             ac_charge_demand_rel = 0  # Override EOS decision for safety
 
+    # The state of charge and its floor first: whether the battery may feed in
+    # is decided from them as soon as the feed-in demand is set.
+    base_control.set_current_battery_soc(current_soc)
+    base_control.set_min_soc_floor(battery_interface.get_min_soc())
+    if control_entry is None:
+        control_entry = eos_interface.get_last_control_data()[0]
     base_control.set_current_ac_charge_demand(ac_charge_demand_rel)
     base_control.set_current_dc_charge_demand(dc_charge_demand_rel)
     base_control.set_current_discharge_allowed(bool(discharge_allowed))
+    base_control.set_current_discharge_to_grid_demand(
+        control_entry.get("discharge_to_grid_demand", 0),
+        control_entry.get("discharge_to_grid_export_demand", 0),
+    )
 
     # Set the dynamic override discharge allowed active flag from latest optimization data
     if dyn_override_active is None:
@@ -1466,6 +1480,9 @@ def setting_control_data(
             },
             "control/eos_discharge_allowed": {
                 "value": base_control.get_effective_discharge_allowed()
+            },
+            "control/eos_discharge_to_grid_demand": {
+                "value": base_control.get_current_discharge_to_grid_power()
             },
         }
     )
@@ -2093,6 +2110,7 @@ class OptimizationScheduler:
                 eos_interface.get_last_control_data()[last_control_selected_entry].get(
                     "dyn_override_active", False
                 ),
+                eos_interface.get_last_control_data()[last_control_selected_entry],
             )
             # get recent evcc states
             base_control.set_current_evcc_charging_state(
@@ -2240,6 +2258,9 @@ def change_control_state():
       with the specified AC charge demand.
     - MODE_AVOID_DISCHARGE (state 1): Sets the inverter to avoid discharge.
     - MODE_DISCHARGE_ALLOWED (state 2): Sets the inverter to allow discharge.
+    - MODE_DISCHARGE_TO_GRID (state 7): Makes the inverter discharge the battery at
+      the planned power, feeding what the house does not use into the grid. EVCC's
+      battery API has no such mode; there it allows discharge.
     - Uninitialized state (state < 0): Logs a warning indicating that the inverter
       mode is not initialized yet.
 
@@ -2429,6 +2450,28 @@ def change_control_state():
                 current_overall_state_text,
                 tgt_ac_charge_power,
             )
+        # MODE_DISCHARGE_TO_GRID
+        elif current_overall_state == 7:
+            battery_max_w = config_manager.config["battery"]["max_charge_power_w"]
+            tgt_discharge_power = min(
+                base_control.get_current_discharge_to_grid_power(), battery_max_w
+            )
+            tgt_grid_export_power = min(
+                base_control.get_current_grid_export_power(), tgt_discharge_power
+            )
+            if inverter_fronius_en:
+                inverter_interface.set_mode_force_discharge(
+                    tgt_discharge_power, tgt_grid_export_power
+                )
+            elif inverter_evcc_en:
+                evcc_interface.set_external_battery_mode("discharge_allowed")
+            logger.info(
+                "[Main] Inverter mode set to %s with %s W, %s W of it to the grid"
+                " (_____vvvvv_____)",
+                current_overall_state_text,
+                tgt_discharge_power,
+                tgt_grid_export_power,
+            )
         elif current_overall_state < 0:
             # Only warn if we have an active inverter that needs initialization
             # Display-only mode (NullInverter) doesn't require initialization
@@ -2614,6 +2657,17 @@ def get_controls():
             "override_end_time": base_control.get_override_active_and_endtime()[1],
             "dyn_override_discharge_allowed_enabled": eos_interface.dyn_override_discharge_allowed,
             "pv_battery_charge_control_enabled": eos_interface.pv_battery_charge_control_enabled,
+            # Battery feed-in (#249): the planned power now, whether it is switched
+            # on, and whether this inverter can deliver it.
+            "current_discharge_to_grid_power": (
+                base_control.get_current_discharge_to_grid_power()
+            ),
+            "battery_discharge_to_grid_enabled": bool(
+                getattr(eos_interface, "battery_discharge_to_grid", False)
+            ),
+            "inverter_supports_force_discharge": bool(
+                getattr(inverter_interface, "supports_force_discharge", False)
+            ),
             "dyn_override_discharge_allowed_active": eos_interface.get_last_control_data()[
                 0
             ].get(
