@@ -682,6 +682,11 @@ class OptimizationInterface:
                     ems_data = self.last_eos_request.get("ems", {})
                     pv_prognose = ems_data.get("pv_prognose_wh", [])
                     gesamtlast = ems_data.get("gesamtlast", [])
+                    managed_schedules = optimized_response_in.get(
+                        "managed_loads", {}
+                    )
+                    if not isinstance(managed_schedules, dict):
+                        managed_schedules = {}
 
                     if pv_prognose and gesamtlast:
                         # Check all slots for potential overrides
@@ -693,7 +698,15 @@ class OptimizationInterface:
                             )
                         ):
                             pv_forecast = pv_prognose[slot_idx]
-                            load_forecast = gesamtlast[slot_idx]
+                            # The optimizer schedules these separately from
+                            # gesamtlast, so include them when checking for PV surplus.
+                            managed_draw = sum(
+                                float(schedule[slot_idx] or 0)
+                                for schedule in managed_schedules.values()
+                                if isinstance(schedule, list)
+                                and slot_idx < len(schedule)
+                            )
+                            load_forecast = gesamtlast[slot_idx] + managed_draw
 
                             # Override applies if: PV > Load AND optimizer said no discharge
                             # BUT NOT if AC charging is requested (grid charging takes precedence)

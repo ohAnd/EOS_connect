@@ -669,6 +669,21 @@ class TestOverrideCarriedIntoNextSlot:
         assert control_data[1]["dyn_override_active"] == True
         assert control_data[0]["dyn_override_active"] == False
 
+    @pytest.mark.parametrize(("pv", "expected"), [(299, False), (301, True)])
+    def test_pv_override_compares_against_scheduled_managed_load(
+        self, quarter_hour_interface, berlin_timezone, pv, expected
+    ):
+        """A scheduled load is demand too, even though it is outside gesamtlast."""
+        request, response = _quarter_hour_case({38: pv})
+        response["managed_loads"] = {"space_heating": [0] * 38 + [200]}
+
+        control_data = self._examine(
+            quarter_hour_interface, berlin_timezone, request, response
+        )
+
+        assert control_data[0]["dyn_override_allowed_array"][38] is expected
+        assert control_data[0]["discharge_allowed"] is expected
+
     def test_next_slot_entry_untouched_when_pv_not_above_load(
         self, quarter_hour_interface, berlin_timezone
     ):
