@@ -62,9 +62,12 @@
                         you are paid</h2>
                     <p>The import price can come from a market source, from a fixed rate, or from a
                         24-value array you supply; the adder and multiplier turn a raw market price into
-                        the figure on your bill — applied to every price source alike, as
-                        <code>(price + adder) × (1 + multiplier)</code>, so a grid fee is multiplied the
-                        way the energy price is. The feed-in half is configured the same way, separately,
+                        the figure on your bill, as <code>(price + adder) × (1 + multiplier)</code>, so a
+                        grid fee is multiplied the way the energy price is. They apply to the sources
+                        that publish a raw market price &mdash; Akkudoktor, smartENERGY and your own
+                        timeseries. Tibber, Strømligning, EVCC and the 24-value array already deliver the
+                        price you pay and are left as they are. Time-variable grid fees (module 3) are
+                        set separately, under <a href="#grid-fees">Time-variable grid fees</a>. The feed-in half is configured the same way, separately,
                         because the two rarely come from the same place.</p>
                     <div data-schema-section="price" data-schema-anchor="price"></div>
 
@@ -111,6 +114,40 @@
                         and give the static adder in øre/kWh. If your grid price source is in euros
                         instead, the log warns once that the two currencies differ. Updates run every
                         15 minutes.</p>
+                </div>
+
+                <div class="content-section" data-level="standard">
+                    <h2 id="grid-fees"><i class="fas fa-clock" aria-hidden="true"></i> Time-variable
+                        grid fees (&sect;14a module 3)</h2>
+                    <p>With module 3 under &sect;14a EnWG, your grid operator charges a higher grid fee
+                        (HT) and a lower one (NT) in fixed windows of the day instead of the standard fee
+                        (ST). Turn on <code>price.grid_fee_schedule_enabled</code> and EOS Connect swaps
+                        the standard fee for the window&rsquo;s in every slot:
+                        <code>price &minus; ST + HT</code> or <code>price &minus; ST + NT</code>. The
+                        plan then charges from the grid in NT windows and keeps the battery for the HT
+                        evening.</p>
+                    <ul>
+                        <li><strong>Fees:</strong> take ST, HT and NT from your grid operator&rsquo;s price
+                            sheet, in ct/kWh and net, as they are printed there.
+                            <code>price.grid_fee_vat_pct</code> (19&nbsp;% by default) is applied to the
+                            difference.</li>
+                        <li><strong>Windows:</strong> one field per quarter, for example
+                            <code>NT 00:00-06:00, HT 17:00-20:00</code>. A window may cross midnight
+                            (<code>NT 22:00-06:00</code>). Leave a quarter empty when the operator
+                            applies no module 3 in it. A slot that is only partly inside a window gets
+                            the matching share of the fee.</li>
+                        <li><strong>Every price source</strong> gets the windows, Tibber, EVCC and the
+                            24-value array included, after the adder and multiplier. The feed-in price is
+                            not touched.</li>
+                    </ul>
+                    <p>Only turn it on if your price does not contain module 3 yet. Tibber includes it in
+                        the price for some accounts once the module is registered &mdash; compare an HT
+                        hour in the Tibber app or on your invoice with the price EOS Connect shows. With
+                        EVCC as price source, module 3 may already be configured in EVCC&rsquo;s own grid
+                        tariff. In both cases the fee would otherwise count twice.</p>
+                    <p>Grid operators set the windows and fees per calendar year. Check them against the
+                        new price sheet each January.</p>
+                    <div data-schema-section="price" data-schema-anchor="grid-fees"></div>
                 </div>
 
                 <div class="content-section" data-level="standard">

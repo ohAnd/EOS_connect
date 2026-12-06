@@ -11,6 +11,12 @@ Supported fields (Priority 1 — Price):
 - ``price.feed_in_price``  (also triggers immediate run via ``_PRICE_RUN_TRIGGERS``)
 - ``price.negative_price_switch``
 
+Supported fields (Grid fees, §14a module 3 — re-applied without a fetch, then a run):
+- ``price.grid_fee_schedule_enabled``
+- ``price.grid_fee_standard_ct``, ``price.grid_fee_high_ct``, ``price.grid_fee_low_ct``
+- ``price.grid_fee_vat_pct``
+- ``price.grid_fee_windows_q1`` … ``price.grid_fee_windows_q4``
+
 Supported fields (Price data source reload — immediate data fetch):
 - ``price.source``  (triggers immediate fetch if switching TO timeseries; 
     defers if switching FROM timeseries)
@@ -83,6 +89,20 @@ _PRICE_FIELD_MAP = {
     "price.fixed_price_adder_ct": ("fixed_price_adder_ct", float),
     "price.relative_price_multiplier": ("relative_price_multiplier", float),
     "price.feed_in_price": ("feed_in_tariff_price", float),
+}
+
+# Module 3 grid fees: the whole schedule is rebuilt from the price section and
+# served on the last fetched prices, so any of them changes the plan's input.
+_GRID_FEE_FIELDS = {
+    "price.grid_fee_schedule_enabled",
+    "price.grid_fee_standard_ct",
+    "price.grid_fee_high_ct",
+    "price.grid_fee_low_ct",
+    "price.grid_fee_vat_pct",
+    "price.grid_fee_windows_q1",
+    "price.grid_fee_windows_q2",
+    "price.grid_fee_windows_q3",
+    "price.grid_fee_windows_q4",
 }
 
 # Price data source fields that require reload (timeseries URL/path/token/unit)
@@ -302,6 +322,8 @@ class HotReloadAdapter:
 
         if key in _PRICE_FIELD_MAP:
             self._apply_price(key, new_value)
+        elif key in _GRID_FEE_FIELDS:
+            self._apply_grid_fees(key)
         elif key in _PRICE_DATA_FIELDS:
             # If price.source changed, pass the new source to avoid stale config
             force_source = new_value if key == "price.source" else None
@@ -404,6 +426,32 @@ class HotReloadAdapter:
         # Feed-in price change invalidates the current optimization result
         if key in _PRICE_RUN_TRIGGERS:
             self._fire_run_trigger(key)
+
+    def _apply_grid_fees(self, key):
+        """
+        Rebuild the module 3 schedule and serve the last prices with it.
+
+        Read from the merged config rather than the changed value alone: the
+        schedule needs every fee and window, and a PUT of several of them
+        notifies once per key after the config is rebuilt.
+        """
+        if self._price is None or self._config_provider is None:
+            logger.debug("[HotReload] No price interface/config provider — skipping %s", key)
+            return
+        try:
+            config = self._config_provider()
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.warning("[HotReload] Cannot read merged config for grid fees: %s", exc)
+            return
+        if not isinstance(config, dict):
+            return
+        try:
+            self._price.configure_grid_fees(config.get("price", {}) or {})
+        except AttributeError:
+            return
+        self._applied_keys.append(key)
+        logger.info("[HotReload] Grid fees (module 3) re-applied after %s", key)
+        self._fire_run_trigger(key)
 
     def _apply_feed_in_price(self, key, new_value):
         """Apply a feed-in price related config change."""

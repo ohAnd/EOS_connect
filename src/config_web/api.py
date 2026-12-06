@@ -1774,7 +1774,9 @@ def _validate_single(field_def, value) -> str:
     # Pattern
     if "pattern" in v and isinstance(value, str):
         if not re.match(v["pattern"], value):
-            return f"Must match pattern: {v['pattern']}"
+            # A regex says little to someone typing a value; a field may name the
+            # format in words instead.
+            return v.get("pattern_message") or f"Must match pattern: {v['pattern']}"
 
     # Required (empty check for fields marked required)
     if v.get("required") and (value is None or value == ""):
