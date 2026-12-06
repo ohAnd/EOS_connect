@@ -363,6 +363,20 @@ KeyError: 0</code></pre>
                             its own error messages, and check its settings. Without PV configured,
                             nothing is waited for &mdash; the optimization plans with no PV.</p>
 
+                        <h3 id="tb-no-battery-feed-in">The plan no longer sells battery energy at night</h3>
+                        <p><strong>Symptom:</strong> with a dynamic feed-in tariff the built-in optimizer or
+                            EVopt used to plan feeding the battery into the grid when that paid, and now it
+                            only discharges for the house.</p>
+                        <p><strong>Cause:</strong> discharging into the grid is a setting of its own,
+                            <code>eos.battery_discharge_to_grid</code>, and off by default. The plan only
+                            contains it where the inverter can be made to deliver it &mdash; otherwise it
+                            would count feed-in revenue for energy the inverter keeps for the house.</p>
+                        <p><strong>What to do:</strong> if you want the battery to feed in, turn the setting
+                            on &mdash; it needs Fronius GEN24, Victron, or Home Assistant with a
+                            <code>discharge_to_grid</code> sequence. See
+                            <a href="config-optimizer.html#grid-permissions">Charging from and discharging into
+                            the grid</a>.</p>
+
                         <h3 id="tb-optimization-pause">The optimization pauses for a whole quarter hour</h3>
                         <p><strong>Symptom:</strong> in quarter-hourly mode the optimization usually runs
                             several times per slot, but now and then the log shows a pause of a full

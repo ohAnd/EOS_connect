@@ -157,6 +157,35 @@
                             never follows the SoC back down.</li>
                     </ul>
                     <p>Charging from the grid uses external control with either setting.</p>
+
+                    <h3 id="force-discharge">Discharging into the grid</h3>
+                    <p>With <a href="config-optimizer.html#grid-permissions"><code>eos.battery_discharge_to_grid</code></a>
+                        on, an EVopt plan may feed battery energy into the grid. In those slots the inverter is
+                        put into <em>discharge to grid</em> at the power the plan wants; the house is covered
+                        first and the rest is exported. Which inverters can do it, and how:</p>
+                    <ul>
+                        <li><strong>Fronius GEN24</strong> gets one time-of-use rule,
+                            <code>DISCHARGE_MIN</code>, at the battery's planned power. The rule sits on the
+                            battery side: a house drawing more than planned is still covered, up to the
+                            battery's limit. The GEN24's own minimum state of charge and any export limitation
+                            set on the inverter still apply. The legacy GEN24 interface
+                            (<code>fronius_gen24_legacy</code>) cannot do this.</li>
+                        <li><strong>Victron</strong> uses external control, as for charging, with a negative AC
+                            setpoint on all three phases, refreshed every second. The setpoint sits at the
+                            MultiPlus' AC input, so it carries the share meant for the grid; loads on AC-out
+                            are supplied from the battery on top of it.</li>
+                        <li><strong>Home Assistant</strong> needs a <code>inverter.discharge_to_grid</code>
+                            sequence of service calls. <code>{{ power }}</code> is the battery's planned
+                            discharge power in watts, <code>{{ export_power }}</code> the part of it for the
+                            grid &mdash; use whichever your inverter's setting expects.</li>
+                    </ul>
+                    <p>EVCC as inverter and display-only mode cannot force a discharge; with them the plan
+                        never feeds the battery into the grid. A charging car takes precedence, as it does for
+                        <em>discharge allowed</em>.</p>
+                    <p>The inverter does not know the minimum state of charge EOS Connect plans with, so EOS
+                        Connect keeps it: at <code>battery.min_soc_percentage</code> (or the minimum set at
+                        runtime) the battery goes back to covering the house only, and a manual
+                        <em>discharge to grid</em> override ends.</p>
                     <div data-schema-section="inverter"></div>
                 </div>
 

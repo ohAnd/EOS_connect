@@ -156,7 +156,8 @@
                                 <tr>
                                     <td><code>mode</code></td>
                                     <td>integer</td>
-                                    <td><code>-2</code> to <code>2</code>. See the table below.</td>
+                                    <td><code>-2</code>, <code>0</code>&ndash;<code>2</code>, <code>4</code>,
+                                        <code>5</code> or <code>7</code>. See the table below.</td>
                                 </tr>
                                 <tr>
                                     <td><code>duration</code></td>
@@ -168,9 +169,18 @@
                                 <tr>
                                     <td><code>grid_charge_power</code></td>
                                     <td>float</td>
-                                    <td>Kilowatts, minimum <code>0.5</code>. Only meaningful for modes
-                                        <code>0</code> and <code>2</code>. The inverter layer clamps the
-                                        resulting power to <code>inverter.max_grid_charge_rate</code>.</td>
+                                    <td>Kilowatts, above <code>0</code> for mode <code>0</code>; never
+                                        negative. Only meaningful for modes <code>0</code> and
+                                        <code>2</code>. The inverter layer clamps the resulting power to
+                                        <code>inverter.max_grid_charge_rate</code> and the battery's
+                                        limit.</td>
+                                </tr>
+                                <tr>
+                                    <td><code>discharge_power</code></td>
+                                    <td>float, optional</td>
+                                    <td>Kilowatts, above <code>0</code> &mdash; required for mode
+                                        <code>7</code> and ignored otherwise. Capped at the battery's
+                                        <code>max_charge_power_w</code>.</td>
                                 </tr>
                             </tbody>
                         </table>
@@ -209,6 +219,19 @@
                                     <td>Discharge allowed</td>
                                     <td>The battery may discharge to cover load.</td>
                                 </tr>
+                                <tr>
+                                    <td><code>4</code>, <code>5</code></td>
+                                    <td>Discharge allowed (EVCC PV / Min+PV)</td>
+                                    <td>As <code>2</code>, shown as the EVCC charging mode.</td>
+                                </tr>
+                                <tr>
+                                    <td><code>7</code></td>
+                                    <td>Discharge to grid</td>
+                                    <td>The battery discharges at <code>discharge_power</code>; what the
+                                        house does not use goes to the grid. Only with an inverter that can
+                                        force a discharge (otherwise the call is refused with 400), and it
+                                        ends early at the battery's minimum state of charge.</td>
+                                </tr>
                             </tbody>
                         </table>
                     </div>
@@ -218,6 +241,12 @@
                     <pre><code>curl -X POST http://localhost:8081/controls/mode_override \
   -H "Content-Type: application/json" \
   -d '{"mode": 0, "duration": "02:00", "grid_charge_power": 3.0}'</code></pre>
+
+                    <p>Discharge into the grid at 2.5&nbsp;kW for an hour:</p>
+
+                    <pre><code>curl -X POST http://localhost:8081/controls/mode_override \
+  -H "Content-Type: application/json" \
+  -d '{"mode": 7, "duration": "01:00", "grid_charge_power": 0.5, "discharge_power": 2.5}'</code></pre>
 
                     <p>Give control back to the optimizer:</p>
 
@@ -573,7 +602,8 @@ curl -X POST "http://localhost:8081/api/backup/import?dry_run=1" \
                                 <tr>
                                     <td><code>control/overall_state</code></td>
                                     <td>&mdash;</td>
-                                    <td>Current mode as an integer, <code>-2</code> to <code>6</code></td>
+                                    <td>Current mode as an integer, <code>-2</code> to <code>7</code>
+                                        (<code>7</code>: discharge to grid)</td>
                                 </tr>
                                 <tr>
                                     <td><code>control/eos_ac_charge_demand</code></td>
@@ -589,6 +619,12 @@ curl -X POST "http://localhost:8081/api/backup/import?dry_run=1" \
                                     <td><code>control/eos_discharge_allowed</code></td>
                                     <td>&mdash;</td>
                                     <td>Whether discharge is currently permitted</td>
+                                </tr>
+                                <tr>
+                                    <td><code>control/eos_discharge_to_grid_demand</code></td>
+                                    <td>W</td>
+                                    <td>The battery's planned discharge power where the plan feeds into the
+                                        grid (house and export); 0 otherwise</td>
                                 </tr>
                                 <tr>
                                     <td><code>control/eos_homeappliance_released</code></td>
@@ -624,6 +660,11 @@ curl -X POST "http://localhost:8081/api/backup/import?dry_run=1" \
                                     <td><code>control/override_charge_power</code></td>
                                     <td>W</td>
                                     <td>Override charge power</td>
+                                </tr>
+                                <tr>
+                                    <td><code>control/override_discharge_power</code></td>
+                                    <td>W</td>
+                                    <td>Override discharge power for mode 7</td>
                                 </tr>
                                 <tr>
                                     <td><code>optimization/last_run</code>,
@@ -742,6 +783,12 @@ curl -X POST "http://localhost:8081/api/backup/import?dry_run=1" \
                                     <td>Battery may discharge, including the PV&gt;load override when it is on</td>
                                 </tr>
                                 <tr>
+                                    <td><code>forecast/discharge_to_grid</code></td>
+                                    <td>W</td>
+                                    <td>Battery discharge power in slots where the plan feeds battery energy
+                                        into the grid</td>
+                                </tr>
+                                <tr>
                                     <td><code>forecast/cost</code>, <code>forecast/revenue</code></td>
                                     <td>price currency per slot</td>
                                     <td>Planned grid cost and feed-in revenue</td>
@@ -782,7 +829,9 @@ series:
                                 <tr>
                                     <td><code>eos_connect/control/overall_state/set</code></td>
                                     <td>Integer mode: <code>-2</code> auto, <code>0</code> charge from grid,
-                                        <code>1</code> avoid discharge, <code>2</code> discharge allowed</td>
+                                        <code>1</code> avoid discharge, <code>2</code> discharge allowed,
+                                        <code>7</code> discharge to grid (ignored when the inverter cannot
+                                        force a discharge)</td>
                                 </tr>
                                 <tr>
                                     <td><code>eos_connect/control/override_remain_time/set</code></td>
@@ -793,6 +842,11 @@ series:
                                     <td><code>eos_connect/control/override_charge_power/set</code></td>
                                     <td><strong>Watts</strong>, 0&ndash;10000 in steps of 100. Note the unit
                                         differs from the REST endpoint, which takes kW.</td>
+                                </tr>
+                                <tr>
+                                    <td><code>eos_connect/control/override_discharge_power/set</code></td>
+                                    <td><strong>Watts</strong> for mode <code>7</code>. Unset, mode 7 uses the
+                                        battery's <code>max_charge_power_w</code>.</td>
                                 </tr>
                                 <tr>
                                     <td><code>eos_connect/battery/soc_min/set</code></td>
