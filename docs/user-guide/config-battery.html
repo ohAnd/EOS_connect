@@ -155,22 +155,28 @@
                             lasts, once a minute: DC-coupled PV would otherwise lift the SoC clear of the
                             minimum written when the hold began, and ESS would allow discharge again. It
                             never follows the SoC back down.</li>
-                        <li><strong><code>pv_priority</code></strong> is for a GX that is already in External
-                            Control (ESS mode 3), set on the GX or by another controller. During the hold,
+                        <li><strong><code>pv_priority</code></strong> switches the GX to External
+                            Control (ESS mode 3) for the hold. During the hold,
                             EOS Connect writes the AC setpoints of all three phases once a second so that the
                             MultiPlus inverts DC-coupled PV for the house &mdash; up to the household load and
                             up to the DC PV the GX measures &mdash; and the grid supplies the rest. If the
                             battery starts to discharge anyway, the inverted share is lowered until it stops.
-                            Outside the hold EOS Connect writes nothing and leaves the GX to whatever controls
-                            it otherwise. See <a href="#victron-pv-priority">PV priority</a> for what it
+                            At the end of the hold EOS Connect restores the previous ESS mode if it took
+                            over from the GX. See <a href="#victron-pv-priority">PV priority</a> for what it
                             needs.</li>
                     </ul>
                     <p>Charging from the grid uses external control with every setting.</p>
 
                     <h4 id="victron-pv-priority">Victron: PV priority</h4>
-                    <p><code>pv_priority</code> only holds while the GX is in External Control. In any other
-                        ESS mode the GX runs as usual and the battery can discharge; the log then warns on
-                        every hold (<em>PV priority cannot hold</em>).</p>
+                    <p><code>pv_priority</code> saves the current ESS mode before switching to External
+                        Control. If EOS Connect cannot verify the switch, or the GX leaves External
+                        Control during the hold, the log warns (<em>PV priority cannot hold</em>).</p>
+                    <p>Changing the ESS mode from the VRM Portal, on the GX, or through another
+                        controller can interfere with the hold or with restoring the previous mode.
+                        EOS Connect can read the current mode, but it cannot reliably tell who changed
+                        it or detect a change that occurs between reading and restoring it. An external
+                        change to External Control can therefore be overwritten by the saved mode.
+                        Avoid changing the ESS mode externally while a hold or restoration is in progress.</p>
                     <p>It needs the household load as live power. EOS Connect reads it from the load sensor
                         configured under <a href="config-data.html#load">Household load</a>, once a second during the hold,
                         and the sensor has to report W or kW. A reading outside

@@ -2242,6 +2242,8 @@ def change_control_state():
     # change the state at any moment; read the other way round, a change landing in
     # between was consumed together with the old one and the stale state was written
     # to the inverter, which then stayed there with nothing left to correct it.
+    if isinstance(inverter_interface, VictronInverter):
+        inverter_interface.retry_pv_priority_restore()
     state_changed = base_control.was_overall_state_changed_recently(consume=True)
     current_overall_state = base_control.get_current_overall_state_number()
     current_overall_state_text = base_control.get_current_overall_state()

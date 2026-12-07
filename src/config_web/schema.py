@@ -2263,7 +2263,7 @@ _ALL_FIELDS: list[FieldDef] = [
             "How Victron holds the battery in 'avoid discharge': external_control "
             "writes a 0 W AC setpoint (suits AC-coupled PV); min_soc keeps ESS "
             "running and raises its minimum SoC; pv_priority adjusts setpoints "
-            "only when the GX is already in External Control, using live "
+            "in External Control and restores the previous ESS mode after the hold, using live "
             "household load and DC PV power measured by the GX"
         ),
         labels=["restart_required"],
