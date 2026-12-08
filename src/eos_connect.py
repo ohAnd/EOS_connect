@@ -2037,6 +2037,17 @@ class OptimizationScheduler:
                 self.__run_control_loop()
             except (requests.exceptions.RequestException, ValueError, KeyError) as e:
                 logger.error("[OPTIMIZATION] Error while running control loop: %s", e)
+            except Exception:  # pylint: disable=broad-exception-caught
+                # This thread is the only one that writes to the inverter. Anything
+                # it does not catch ends it for good while the optimizer goes on
+                # planning, and every later charge or discharge decision is then
+                # computed, logged and never applied. An inverter driver raising
+                # RuntimeError did exactly that, so a failed pass is logged in
+                # full and the next one runs a second later.
+                logger.exception(
+                    "[OPTIMIZATION] Unexpected error while running control loop"
+                    " - continuing"
+                )
             # Wait in one-second chunks so a stop is acted on at once: Event.wait()
             # returns the moment the event is set, where the time.sleep() this used
             # to call could not be woken and held the thread for the rest of it.

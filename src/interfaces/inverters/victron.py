@@ -78,6 +78,27 @@ _DEFAULT_RESTORE_MIN_SOC_PCT = 5.0
 # register 2901 is a stored setting, not a volatile setpoint.
 _MIN_SOC_REFRESH_INTERVAL_S = 60.0
 
+# Register 2900 is a state machine the GX device runs, not a plain setting. Inside
+# each group below it moves on its own - 10 becomes 11 when the SoC falls to the
+# minimum and 10 again once the battery is above it - so the value read back before a
+# force charge is rarely the value that holds after one. Restoring it verbatim wrote
+# 11 into a freshly charged system, read 10 back and raised. What can be restored is
+# the group: the first member is the value to write, any member is a valid readback.
+_BATTERYLIFE_STATE_REG = Reg.SETTINGS_Settings_CGwacs_BatteryLife_State
+_BATTERYLIFE_STATE_GROUPS = (
+    (1, 2, 3, 4, 5, 6, 7, 8),  # BatteryLife enabled
+    (9,),  # keep batteries charged
+    (10, 11, 12),  # BatteryLife disabled
+)
+
+
+def _batterylife_state_group(state: int) -> tuple[int, ...]:
+    """The states the GX device may show after *state* has been restored."""
+    for group in _BATTERYLIFE_STATE_GROUPS:
+        if state in group:
+            return group
+    return (state,)
+
 
 class VictronInverter(BaseInverter):
     """Victron inverter interface implementation."""
@@ -854,6 +875,10 @@ class VictronInverter(BaseInverter):
 
             val = int(state[reg])
             rdef = REGISTERS[reg]
+            accepted = None
+            if reg is _BATTERYLIFE_STATE_REG:
+                accepted = _batterylife_state_group(val)
+                val = accepted[0]
 
             logger.info(
                 "[VictronModbus] Restoring %s=%d @ %d (%s)",
@@ -862,9 +887,51 @@ class VictronInverter(BaseInverter):
                 rdef.address,
                 rdef.description,
             )
-            self.write_register_verified(reg, val, retries=retries, delay_s=delay_s)
+            if accepted is None:
+                self.write_register_verified(reg, val, retries=retries, delay_s=delay_s)
+            else:
+                self._write_batterylife_state(val, accepted, retries, delay_s)
 
         logger.info("[VictronModbus] ESS state restored")
+
+    def _write_batterylife_state(
+        self, value: int, accepted: tuple[int, ...], retries: int, delay_s: float
+    ) -> None:
+        """Write the BatteryLife state and accept any state of the same group.
+
+        Hub4Mode is already back by the time this runs, so the system is in normal
+        ESS operation whatever happens here. A readback outside the group is
+        therefore logged and not raised: nothing the caller could do about it is
+        worth leaving the inverter without further commands.
+        """
+        reg = _BATTERYLIFE_STATE_REG
+        res = self.write_register(unit=self.unit_id, reg=reg, value=value)
+        if hasattr(res, "isError") and res.isError():
+            logger.warning("[VictronModbus] Write failed for %s", reg.name)
+            return
+
+        last = None
+        for attempt in range(retries):
+            time.sleep(delay_s)
+            last = self._read_reg_value(reg)
+            if last in accepted:
+                logger.info(
+                    "[VictronModbus] Verified write %s=%s (reads %s) after %d attempt(s)",
+                    reg.name,
+                    value,
+                    last,
+                    attempt + 1,
+                )
+                return
+
+        logger.warning(
+            "[VictronModbus] %s reads %s after writing %s (expected one of %s)"
+            " - leaving it as the GX device set it",
+            reg.name,
+            last,
+            value,
+            list(accepted),
+        )
 
     def connect_inverter(self):
         """Connect to Victron Modbus device."""

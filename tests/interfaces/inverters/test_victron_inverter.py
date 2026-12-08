@@ -860,3 +860,93 @@ class TestVictronForceDischarge:
         monkeypatch.setattr(victron_instance, "disconnect", lambda: None)
         victron_instance.shutdown()
         assert order[:2] == [("stop", True), ("restore",)]
+
+
+class GxBatteryLifeClient(StatefulModbusClient):
+    """A GX device that runs the BatteryLife state machine itself.
+
+    With BatteryLife disabled it shows 10 while the battery is above the minimum
+    SoC and 11 at it, whatever was written - which is what a real system did to a
+    restored 11 after a night of charging.
+    """
+
+    battery_above_minimum = True
+
+    def write_register(self, address, value, device_id=None, unit=None):
+        """Store the write, then let the state machine have the last word."""
+        super().write_register(address, value, device_id=device_id, unit=unit)
+        if int(address) == ADDR_BL_STATE and int(value) in (10, 11, 12):
+            self.store[ADDR_BL_STATE] = 10 if self.battery_above_minimum else 11
+        return True
+
+
+class TestVictronRestoreBatteryLifeState:
+    """Restoring the ESS baseline must survive the GX device moving the state."""
+
+    @pytest.fixture
+    def gx_victron(self, monkeypatch):
+        """A VictronInverter on the state-machine fake, sleeps disabled."""
+        monkeypatch.setattr(
+            victron_mod, "ModbusTcpClient", GxBatteryLifeClient, raising=True
+        )
+        monkeypatch.setattr(victron_mod.time, "sleep", lambda _s: None)
+        inv = VictronInverter({"address": "192.168.1.50", "type": "victron"})
+        yield inv
+        inv.stop_vebus_keepalive(write_zero=False)
+
+    def test_a_state_saved_at_minimum_soc_restores_after_charging(self, gx_victron):
+        """Saved 11 at an empty battery, restored into a charged one: reads 10."""
+        gx_victron.client.store[ADDR_BL_STATE] = 11
+        gx_victron.set_mode_force_charge(3000)
+        assert gx_victron.client.store[ADDR_HUB4MODE] == 3
+
+        gx_victron.set_mode_allow_discharge()
+
+        assert gx_victron.client.store[ADDR_HUB4MODE] == 1
+        assert gx_victron.client.store[ADDR_BL_STATE] == 10
+
+    def test_the_group_is_written_by_its_first_member(self, gx_victron):
+        """12 is a state the device reports, 10 is the one it takes as a write."""
+        gx_victron.client.store[ADDR_BL_STATE] = 12
+        gx_victron.save_ess_state()
+        gx_victron.client.writes.clear()
+
+        gx_victron.restore_ess_state()
+
+        assert (ADDR_BL_STATE, 10) in gx_victron.client.writes
+        assert (ADDR_BL_STATE, 12) not in gx_victron.client.writes
+
+    def test_a_restore_into_a_still_empty_battery_is_accepted(self, gx_victron):
+        """Saved 10, battery at the minimum on restore: 11 is the same setting."""
+        gx_victron.save_ess_state()
+        gx_victron.client.battery_above_minimum = False
+
+        gx_victron.restore_ess_state()
+
+        assert gx_victron.client.store[ADDR_BL_STATE] == 11
+
+    def test_batterylife_enabled_is_restored_as_enabled(self, gx_victron):
+        """A state from the BatteryLife group goes back as 1, not as 10."""
+        gx_victron.client.store[ADDR_BL_STATE] = 4
+        gx_victron.save_ess_state()
+
+        gx_victron.restore_ess_state()
+
+        assert gx_victron.client.store[ADDR_BL_STATE] == 1
+
+    def test_an_unexpected_readback_is_logged_and_not_raised(
+        self, gx_victron, monkeypatch, caplog
+    ):
+        """Hub4Mode is back already; a stray BatteryLife state must not raise."""
+        gx_victron.save_ess_state()
+        monkeypatch.setattr(
+            gx_victron.client,
+            "write_register",
+            lambda address, value, device_id=None, unit=None: True,
+        )
+        gx_victron.client.store[ADDR_BL_STATE] = 9
+
+        with caplog.at_level(logging.WARNING, logger=victron_mod.logger.name):
+            gx_victron.restore_ess_state()
+
+        assert "leaving it as the GX device set it" in caplog.text
