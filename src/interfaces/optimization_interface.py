@@ -733,6 +733,7 @@ class OptimizationInterface:
                                     logger.info(
                                         "[OPTIMIZATION] Dynamic PV>Load override ACTIVATED for "
                                         "step %s (%s): PV=%.0f Wh > Load=%.0f Wh "
+                                        "(managed loads %.0f Wh) "
                                         "- discharge allowed overridden to TRUE",
                                         slot_idx,
                                         (
@@ -743,8 +744,9 @@ class OptimizationInterface:
                                         ).strftime("%Y-%m-%d %H:%M"),
                                         pv_forecast,
                                         load_forecast,
+                                        managed_draw,
                                     )
-                except (KeyError, IndexError, TypeError) as e:
+                except (KeyError, IndexError, TypeError, ValueError) as e:
                     logger.warning(
                         "[OPTIMIZATION] Error calculating dynamic override array: %s",
                         str(e),
