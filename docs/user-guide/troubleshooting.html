@@ -401,12 +401,13 @@ KeyError: 0</code></pre>
 04:00:01 [Main] Inverter mode set to MODE CHARGE FROM GRID with 1500 W (_____|||||_____)</code></pre>
                         <p><strong>Cause:</strong> this endpoint plans whole hours only, and assumes the hour
                             it starts with is still fully ahead. EOS Connect therefore plans the run that is
-                            timed to end on the full hour from the new hour. That run usually finishes a
-                            moment after the hour; until it arrives, what the previous run planned for the
-                            new hour applies, and that run was still booking the remaining charge into the
-                            hour that was ending. A run that finishes a few seconds early leaves the running
-                            hour as the previous run decided, and logs
-                            <code>Run ended before the slot it was planned from</code>.</p>
+                            timed to end on the full hour from the new hour, and times it to finish 20 seconds
+                            before the hour: the running hour keeps what the previous run decided, logged as
+                            <code>Run ended before the slot it was planned from</code>, and the new plan is
+                            ready on the boundary. A run that takes more than 20 seconds longer than usual
+                            still finishes after the hour; until it arrives, what the previous run planned for
+                            the new hour applies, and that run was still booking the remaining charge into the
+                            hour that was ending.</p>
                         <p>The run that ends at midnight is the exception: <code>start_hour</code> cannot name
                             the first hour of the next day, so it is planned from 23:00, and a charge running
                             past midnight can pause until the next run.</p>

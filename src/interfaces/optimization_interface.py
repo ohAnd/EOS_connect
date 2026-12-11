@@ -35,6 +35,17 @@ from .optimization_backends.optimization_backend_local_evopt import (
 
 logger = logging.getLogger("__main__")
 
+#: How many seconds before a slot boundary the quarter-aligned run is timed to
+#: finish. Runtimes scatter around their average, so a run timed to finish on
+#: the boundary usually finished just after it: for that moment the previous
+#: run's entry applied and the inverter was written twice. Finished early, the
+#: running slot keeps its values (examine_response_to_control_data) and the new
+#: entry is ready on the boundary. Below the EOS backend's
+#: PLAN_AHEAD_MARGIN_SECONDS, so the run is still planned from the next hour.
+#: In a week of an EOS server setup, 4 of 1621 runs took more than 20 s longer
+#: than their average.
+ALIGNED_RUN_LEAD_SECONDS = 20
+
 
 def _shift_left(series, slots):
     """*series* moved back by *slots*, padded with zeros so its length is kept."""
@@ -927,13 +938,14 @@ class OptimizationInterface:
 
         next_quarter += timedelta(minutes=minutes_to_add)
 
-        quarter_aligned_start = next_quarter - timedelta(seconds=avg_runtime)
+        run_ahead = timedelta(seconds=avg_runtime + ALIGNED_RUN_LEAD_SECONDS)
+        quarter_aligned_start = next_quarter - run_ahead
 
         # **BUG FIX**: Check if quarter_aligned_start is in the past
         if quarter_aligned_start <= current_time:
             # Move to the next quarter-hour
             next_quarter += timedelta(minutes=15)
-            quarter_aligned_start = next_quarter - timedelta(seconds=avg_runtime)
+            quarter_aligned_start = next_quarter - run_ahead
             logger.debug(
                 "[OPTIMIZATION] Quarter start was in past, moved to next: %s",
                 next_quarter.strftime("%H:%M:%S"),
@@ -948,7 +960,7 @@ class OptimizationInterface:
             quarter_aligned_start - current_time
         ).total_seconds() < absolute_min_seconds:
             next_quarter += timedelta(minutes=15)
-            quarter_aligned_start = next_quarter - timedelta(seconds=avg_runtime)
+            quarter_aligned_start = next_quarter - run_ahead
             logger.debug(
                 "[OPTIMIZATION] Quarter too close, moved to next: %s",
                 next_quarter.strftime("%H:%M:%S"),
@@ -985,7 +997,9 @@ class OptimizationInterface:
         logger.info(
             "[OPTIMIZATION] Quarter-hour aligned run: start %s, finish at %s",
             quarter_aligned_start.strftime("%H:%M:%S"),
-            next_quarter.strftime("%H:%M:%S"),
+            (next_quarter - timedelta(seconds=ALIGNED_RUN_LEAD_SECONDS)).strftime(
+                "%H:%M:%S"
+            ),
         )
         return quarter_aligned_start
 
