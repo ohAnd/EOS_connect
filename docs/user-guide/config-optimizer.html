@@ -285,10 +285,10 @@
 
                     <h3 id="dyn-override">Dynamic PV override</h3>
                     <p>Set <code>eos.dyn_override_discharge_allowed_pv_greater_load</code> to allow
-                        discharging in any slot where forecast solar exceeds forecast load, even if the
-                        optimizer planned to hold. It stops the battery sitting idle through a bright but
-                        intermittently cloudy afternoon that the plan treated as one flat block. Off by
-                        default.</p>
+                        discharging in any slot where forecast solar exceeds forecast load, including
+                        managed loads scheduled by the optimizer, even if the optimizer planned to hold.
+                        It stops the battery sitting idle through a bright but intermittently cloudy
+                        afternoon that the plan treated as one flat block. Off by default.</p>
                     <p>It never overrides a slot where grid charging was requested, and a manual override
                         you set in the dashboard always wins over it.</p>
                     <p>The override is in effect from the first second of a slot. It is already applied
