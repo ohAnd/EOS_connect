@@ -1161,6 +1161,20 @@ class VictronInverter(BaseInverter):
         The registers are int16: a negative setpoint goes out as its two's
         complement, which is what the Modbus word carries.
         """
+        # The same guards as set_mode_force_charge: the write lock and the dry run
+        # write nothing, and nothing new is switched on while the ESS mode a PV
+        # priority hold took over is still to be restored.
+        if self.write_blocked:
+            if self._dry_run_hold:
+                self._dry_run_hold = False
+                logger.info(
+                    "[VictronModbus] DRY RUN: Discharge to grid requested. "
+                    "Would stop the PV-priority discharge hold."
+                )
+            return False
+        if self._pv_priority_restore_pending:
+            return False
+
         power = grid_export_w if grid_export_w is not None else discharge_power_w
         power = float(power or 0)
         if power <= 0:
@@ -1170,6 +1184,10 @@ class VictronInverter(BaseInverter):
         # A min_soc hold must not outlive the switch to discharging
         if self._min_soc_override_active:
             self._restore_min_soc()
+
+        # Nor may a PV priority hold: its live setpoints would run on next to these
+        if self._vebus_target_reader is not None:
+            self.stop_vebus_keepalive(write_zero=False)
 
         self.save_ess_state(unit=100)
 

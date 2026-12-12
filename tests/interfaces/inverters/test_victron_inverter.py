@@ -1179,6 +1179,69 @@ def test_pv_priority_warns_on_every_hold_it_cannot_enforce(
     assert not inv.client.writes
 
 
+@pytest.mark.parametrize(
+    "blocking", [{"victron_write_lock": True}, {"victron_pv_priority_dry_run": True}]
+)
+def test_discharge_to_grid_writes_nothing_while_writes_are_blocked(
+    make_min_soc_victron, blocking
+):
+    """The write lock and the dry run cover discharging into the grid too.
+
+    Without the guard the verified ESS-mode write raised "register writes are
+    disabled" on every switch to discharge to grid.
+    """
+    inv = make_min_soc_victron(victron_avoid_discharge_method="pv_priority", **blocking)
+    assert inv.set_mode_force_discharge(3000) is False
+    inv.set_mode_allow_discharge()
+    assert not inv.client.writes
+
+
+def test_dry_run_discharge_to_grid_ends_the_previewed_hold(
+    make_min_soc_victron, caplog
+):
+    """Like grid charging, a discharge to grid ends the hold the dry run previews."""
+    inv = make_min_soc_victron(
+        victron_avoid_discharge_method="pv_priority", victron_pv_priority_dry_run=True
+    )
+    inv.set_mode_avoid_discharge()
+    with caplog.at_level(logging.INFO, logger=victron_mod.logger.name):
+        inv.set_mode_force_discharge(3000)
+    assert "DRY RUN: Discharge to grid requested" in caplog.text
+    # pylint: disable-next=protected-access
+    assert not inv._dry_run_hold
+
+
+def test_discharge_to_grid_waits_for_a_pending_pv_priority_restore(
+    make_min_soc_victron,
+):
+    """While the previous ESS mode is not back, nothing new is switched on."""
+    inv = make_min_soc_victron(victron_avoid_discharge_method="pv_priority")
+    # pylint: disable-next=protected-access
+    inv._pv_priority_restore_pending = True
+    assert inv.set_mode_force_discharge(3000) is False
+    assert ADDR_HUB4MODE not in [address for address, _ in inv.client.writes]
+
+
+def test_discharge_to_grid_stops_the_pv_priority_hold_first(
+    make_min_soc_victron, monkeypatch
+):
+    """The hold's live setpoints must not run on next to the discharge setpoint."""
+    inv = make_min_soc_victron(victron_avoid_discharge_method="pv_priority")
+    calls = []
+    # pylint: disable-next=protected-access
+    inv._vebus_target_reader = lambda: {}
+    monkeypatch.setattr(
+        inv,
+        "stop_vebus_keepalive",
+        lambda **kwargs: calls.append(("stop", kwargs.get("write_zero"))),
+    )
+    monkeypatch.setattr(
+        inv, "start_vebus_keepalive", lambda *args, **kwargs: calls.append(("start",))
+    )
+    inv.set_mode_force_discharge(3000)
+    assert calls == [("stop", False), ("start",)]
+
+
 class TestVictronForceDischarge:
     """
     Discharging into the grid (#249): ESS external control with a negative VE.Bus
