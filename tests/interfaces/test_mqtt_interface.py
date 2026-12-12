@@ -9,6 +9,7 @@ test below lets ``register_topics`` land in the middle of one of those walks, th
 way the main thread does when the timing is unlucky.
 """
 
+import json
 import threading
 from unittest.mock import patch
 
@@ -175,3 +176,55 @@ def test_battery_overview_values_are_offered_as_sensors():
     assert (price["type"], price["unit"], price["retain"]) == ("sensor", "ct/kWh", True)
     assert (share["type"], share["unit"], share["retain"]) == ("sensor", "%", True)
     assert "command_topic" not in price and "command_topic" not in share
+
+
+def test_load_profiles_today_and_tomorrow_are_selects():
+    """Both arrive as commands, and a retained one is skipped like any setting."""
+    received = []
+    with patch("src.interfaces.mqtt_interface.mqtt.Client"):
+        interface = MqttInterface(
+            {"enabled": True, "broker": "localhost"}, on_mqtt_command=received.append
+        )
+
+    for topic, key in (
+        ("load/profile_today", "load_profile_today"),
+        ("load/profile_tomorrow", "load_profile_tomorrow"),
+    ):
+        entry = interface.topics_publish[topic]
+        assert (entry["type"], entry["options"]) == ("select", ["Standard"])
+        assert entry["command_topic"] == topic + "/set"
+        for retain in (False, True):
+            message = type("Message", (), {})()
+            message.topic = f"{interface.base_topic}/{topic}/set"
+            message.payload = b"Home office"
+            message.retain = retain
+            interface._MqttInterface__on_message(  # pylint: disable=protected-access
+                None, None, message
+            )
+        assert received.pop() == {key: "Home office"}
+        assert not received
+
+
+def test_update_options_resends_the_discovery_message_once():
+    with patch("src.interfaces.mqtt_interface.mqtt.Client"):
+        interface = MqttInterface({"enabled": True, "broker": "localhost"})
+    client = interface.client
+    client.is_connected.return_value = True
+    client.publish.reset_mock()
+
+    options = ["Standard", "Home office", "Guests evening"]
+    interface.update_options("load/profile_today", options)
+    interface.update_options("load/profile_today", options)
+    interface.update_options("no/such_topic", options)
+
+    assert interface.topics_publish["load/profile_today"]["options"] == options
+    (call,) = client.publish.call_args_list
+    assert call.args[0].endswith(
+        "/select/eos_connect/eos_connect_load_profile_today/config"
+    )
+    assert json.loads(call.args[1])["options"] == options
+
+
+def test_update_options_without_mqtt_does_nothing():
+    interface = MqttInterface({"enabled": False})
+    interface.update_options("load/profile_today", ["Standard"])

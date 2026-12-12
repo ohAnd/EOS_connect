@@ -391,6 +391,72 @@
       "display_group": "Managed Loads"
     },
     {
+      "key": "load.profiles",
+      "type": "json",
+      "default": [
+        {
+          "name": "Home office",
+          "blocks": [
+            0,
+            0,
+            0,
+            0,
+            300,
+            300,
+            300,
+            300,
+            300,
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "name": "Guests evening",
+          "blocks": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            500,
+            500,
+            500
+          ]
+        },
+        {
+          "name": "Visitors all day",
+          "blocks": [
+            0,
+            0,
+            0,
+            0,
+            200,
+            200,
+            200,
+            200,
+            200,
+            200,
+            200,
+            200
+          ]
+        }
+      ],
+      "section": "load",
+      "level": "expert",
+      "description": "Named load profiles: up to 8, each 12 blocks of 2 h with an extra average power in W, from 00-02 to 22-24. A profile is switched on for a day in the dashboard or over MQTT and raises that day's household load forecast; managed loads are not raised. Easiest to edit in the dashboard's Load Profile overlay",
+      "labels": [],
+      "help_url": "config-data.html#load",
+      "validation": {},
+      "depends_on": null,
+      "hot_reload": true,
+      "display_group": "Load Profiles"
+    },
+    {
       "key": "load.managed_loads_cycle_seconds",
       "type": "int",
       "default": 300,

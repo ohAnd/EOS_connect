@@ -110,7 +110,7 @@ def test_the_band_is_as_long_as_the_axis(page):
 
 # --- wired into the chart ---------------------------------------------------------------
 
-def _fixtures(slots=192, base=900, managed=None, forecast=None):
+def _fixtures(slots=192, base=900, managed=None, forecast=None, profile=None):
     load = [400.0] * slots
     request = {
         "ems": {
@@ -142,6 +142,8 @@ def _fixtures(slots=192, base=900, managed=None, forecast=None):
         response["managed_loads"] = managed
     if forecast is not None:
         response["managed_load_forecast"] = forecast
+    if profile is not None:
+        response["load_profile_forecast"] = profile
     controls = {
         "used_time_frame_base": base,
         "used_optimization_source": "local_evopt",
@@ -158,7 +160,7 @@ def _run_update(page, request, response, controls):
             manager.chartInstance = {
                 data: {
                     labels: [],
-                    datasets: Array.from({length: 14}, () => ({data: []})),
+                    datasets: Array.from({length: 15}, () => ({data: []})),
                 },
                 // updateChart writes axis titles and tick sizes; give it the shape it
                 // expects rather than a bare object, or it fails before the datasets.
@@ -180,6 +182,7 @@ def _run_update(page, request, response, controls):
             return {
                 load: manager.chartInstance.data.datasets[0].data,
                 managed: manager.chartInstance.data.datasets[13].data,
+                profile: manager.chartInstance.data.datasets[14].data,
             };
         }""",
         [request, response, controls],
@@ -215,6 +218,23 @@ def test_the_load_bar_is_left_alone_either_way(page):
     with_band = _run_update(page, *_fixtures(managed=managed))
     without = _run_update(page, *_fixtures())
     assert with_band["load"] == without["load"]
+
+
+# --- the load profile --------------------------------------------------------------------
+
+def test_a_load_profile_leaves_the_load_bar_for_a_band_of_its_own(page):
+    result = _run_update(page, *_fixtures(profile=[40.0] * 192))
+    assert "error" not in result, result.get("error")
+    assert set(result["load"]) == {"0.360"}
+    assert set(result["profile"]) == {"0.040"}
+
+
+@pytest.mark.parametrize("profile", [None, [0.0] * 192])
+def test_without_a_load_profile_nothing_changes(page, profile):
+    result = _run_update(page, *_fixtures(profile=profile))
+    assert "error" not in result, result.get("error")
+    assert set(result["load"]) == {"0.400"}
+    assert result["profile"] == []
 
 
 # --- the loads the solver never sees (issue #362) ----------------------------------------

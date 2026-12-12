@@ -1166,6 +1166,216 @@ input[type="number"] {
 }
 
 /* ===================================
+   Load profile overlay (load_profiles.js)
+
+   The editor draws each 2-hour block as a forecast bar with the profile on top and a
+   slider over the profile part. Wide screens get twelve columns; a phone gets twelve
+   rows, because twelve columns leave each slider about 30 px wide and an upright
+   slider fights the scrolling of the overlay. Positions come in as CSS variables in
+   percent of the track (--base forecast, --bar profile, --range slider), so the same
+   markup serves both directions and turning the phone needs no re-render.
+   =================================== */
+
+.lp-choices {
+    display: flex;
+    justify-content: center;
+    gap: 12px;
+    flex-wrap: wrap;
+}
+
+.lp-tabs {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    justify-content: center;
+    margin-bottom: 15px;
+}
+
+.lp-tabs button {
+    white-space: nowrap;
+    flex-shrink: 0;
+}
+
+.lp-blocks {
+    display: flex;
+    gap: 4px;
+    align-items: flex-end;
+    padding: 0 5px;
+}
+
+.lp-block {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+}
+
+.lp-value {
+    font-size: 0.75em;
+    color: lightgray;
+    height: 1.4em;
+    white-space: nowrap;
+}
+
+.lp-hour {
+    font-size: 0.75em;
+    color: #888;
+}
+
+.lp-hour-end {
+    display: none;
+}
+
+.lp-track {
+    position: relative;
+    width: 100%;
+    height: 160px;
+    border-bottom: 1px solid #666;
+}
+
+.lp-typical,
+.lp-bar {
+    position: absolute;
+    left: 20%;
+    width: 60%;
+}
+
+.lp-typical {
+    bottom: 0;
+    height: var(--base);
+    background: rgba(120, 120, 120, 0.5);
+}
+
+.lp-bar {
+    bottom: var(--base);
+    height: var(--bar);
+    background: rgba(235, 235, 235, 0.75);
+}
+
+.lp-slider {
+    position: absolute;
+    left: 0;
+    width: 100%;
+    bottom: var(--base);
+    height: var(--range);
+    margin: 0;
+    writing-mode: vertical-lr;
+    direction: rtl;
+    opacity: 0.55;
+    accent-color: lightgray;
+    cursor: pointer;
+}
+
+.lp-actions {
+    display: flex;
+    gap: 12px;
+    justify-content: center;
+    flex-wrap: wrap;
+}
+
+@media (max-width: 768px) {
+    .lp-choices button {
+        flex: 1 1 100%;
+    }
+
+    /* One line of chips to swipe through, instead of a wrapped block of buttons. */
+    .lp-tabs {
+        flex-wrap: nowrap;
+        justify-content: flex-start;
+        overflow-x: auto;
+        padding-bottom: 4px;
+    }
+
+    .lp-blocks {
+        flex-direction: column;
+        align-items: stretch;
+        gap: 0;
+        padding: 0;
+    }
+
+    .lp-block {
+        flex-direction: row;
+        min-height: 44px;
+        gap: 10px;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    }
+
+    .lp-hour {
+        order: 0;
+        width: 4.2em;
+        flex-shrink: 0;
+        font-size: 0.9em;
+        color: #aaa;
+    }
+
+    .lp-hour-end {
+        display: inline;
+    }
+
+    .lp-track {
+        order: 1;
+        flex: 1;
+        height: 32px;
+        border-bottom: none;
+        border-left: 1px solid #666;
+    }
+
+    .lp-value {
+        order: 2;
+        width: 4.5em;
+        flex-shrink: 0;
+        height: auto;
+        text-align: right;
+        font-size: 0.9em;
+    }
+
+    .lp-typical,
+    .lp-bar {
+        left: auto;
+        width: auto;
+        top: 25%;
+        bottom: auto;
+        height: 50%;
+    }
+
+    .lp-typical {
+        left: 0;
+        width: var(--base);
+    }
+
+    .lp-bar {
+        left: var(--base);
+        width: var(--bar);
+    }
+
+    .lp-slider {
+        left: var(--base);
+        width: var(--range);
+        top: 0;
+        bottom: auto;
+        height: 100%;
+        writing-mode: horizontal-tb;
+        direction: ltr;
+    }
+
+    /* Save stays in reach at the bottom of the overlay, however far the rows scroll. */
+    .lp-actions {
+        position: sticky;
+        bottom: -15px;
+        margin: 0 -15px -15px;
+        padding: 12px 15px;
+        background: rgb(78, 78, 78);
+        border-top: 1px solid rgba(255, 255, 255, 0.1);
+        flex-wrap: nowrap;
+    }
+
+    .lp-actions button {
+        flex: 1;
+    }
+}
+
+/* ===================================
    Dialog (showDialog / confirmDialog in ui.js)
 
    A short question or notice, sized to its content - not the full-screen card above,

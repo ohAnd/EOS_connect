@@ -135,8 +135,8 @@
                         <code>pv_forecast</code>.</p>
 
                     <h3 id="control">Controlling the battery</h3>
-                    <p><strong><code>POST /controls/mode_override</code> is the only control endpoint.</strong>
-                        It overrides the optimizer's decision for a fixed window, then hands control back
+                    <p><strong><code>POST /controls/mode_override</code> is the endpoint that controls
+                        the battery.</strong> It overrides the optimizer's decision for a fixed window, then hands control back
                         automatically.</p>
 
                     <p>The request body must contain <strong>all three</strong> keys. Omit any one and the
@@ -264,6 +264,25 @@
                             <code>current_states.override_end_time</code> back from
                             <code>/json/current_controls.json</code>.</p>
                     </div>
+
+                    <h3 id="load-profile">Switching a load profile on</h3>
+                    <p><code>POST /controls/load_profile</code> switches a named load profile on for
+                        one or more days and starts a new optimization run. <code>start</code> is
+                        <code>today</code> or <code>tomorrow</code>, <code>days</code> 1&ndash;7. One
+                        profile applies per day; the profile <code>Standard</code> switches those days back
+                        to the learned forecast. The days are stored, survive a restart and end on their own.</p>
+
+                    <pre><code>curl -X POST http://localhost:8081/controls/load_profile \
+  -H "Content-Type: application/json" \
+  -d '{"profile": "Guests evening", "start": "tomorrow", "days": 1}'</code></pre>
+
+                    <p><code>POST /controls/load_profiles</code> saves the profiles themselves,
+                        <code>{"profiles": [{"name": ..., "blocks": [12 values in W]}]}</code>, as the
+                        <code>load.profiles</code> setting. Both answer with the state, which is also the
+                        <code>load_profiles</code> object in <code>/json/current_controls.json</code>:
+                        the profiles, the profile of <code>today</code> and <code>tomorrow</code>
+                        (<code>null</code> for Standard), every active day, and under
+                        <code>typical</code> the forecast the profiles are added to, in W per 2-hour block.</p>
 
                     <h3 id="config-api">Configuration API</h3>
                     <p>The settings UI is a client of this blueprint, mounted at <code>/api/config</code>.
@@ -710,6 +729,13 @@ curl -X POST "http://localhost:8081/api/backup/import?dry_run=1" \
                                     <td>Configured SOC window</td>
                                 </tr>
                                 <tr>
+                                    <td><code>load/profile_today</code>,
+                                        <code>load/profile_tomorrow</code></td>
+                                    <td>&ndash;</td>
+                                    <td>Load profile of today and tomorrow, <code>Standard</code> when none.
+                                        Home Assistant shows both as selects with every profile name</td>
+                                </tr>
+                                <tr>
                                     <td><code>inverter/special/temperature_*</code></td>
                                     <td>&deg;C</td>
                                     <td>Inverter, AC module, DC module and battery module temperatures</td>
@@ -857,6 +883,16 @@ series:
                                     <td>Percent. Not above the configured <code>max_soc_percentage</code> &mdash;
                                         set that to the highest value you want to reach (e.g. 100 for a
                                         calibration charge) and lower it at runtime.</td>
+                                </tr>
+                                <tr>
+                                    <td><code>eos_connect/load/profile_today/set</code></td>
+                                    <td>A profile name, or <code>Standard</code>. Applies to the rest of
+                                        today.</td>
+                                </tr>
+                                <tr>
+                                    <td><code>eos_connect/load/profile_tomorrow/set</code></td>
+                                    <td>A profile name, or <code>Standard</code>. Applies to tomorrow, so a
+                                        Home Assistant calendar can set it the evening before.</td>
                                 </tr>
                             </tbody>
                         </table>

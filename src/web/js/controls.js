@@ -394,9 +394,11 @@ class ControlsManager {
                         `;
         }).join('')}
                     </div>
-                    
+
                 </div>
-                
+
+                ${ControlsManager.loadProfileSection()}
+
                 ${overrideActive ? `
                     <!-- Back to Automatic Section -->
                     <div style="background-color: rgba(0,0,0,0.3); border-radius: 8px; padding: 25px; margin-bottom: 20px; border-left: 4px solid #28a745;">
@@ -599,6 +601,34 @@ class ControlsManager {
     }
 
     /**
+     * The Load Profile section of the override menu: what is on, and the way to the
+     * Load Profile overlay, where profiles are switched and edited.
+     */
+    static loadProfileSection() {
+        const state = (typeof data_controls !== 'undefined' && data_controls?.load_profiles) || {};
+        const escape = text => String(text).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+        const today = escape(state.today || 'Standard');
+        const tomorrow = escape(state.tomorrow || 'Standard');
+        return `
+            <div style="background-color: rgba(0,0,0,0.3); border-radius: 8px; padding: 25px; margin-bottom: 20px; border-left: 4px solid lightgray;">
+                <div style="font-size: 1.2em; font-weight: bold; color: lightgray;">
+                    <i class="fas fa-house-signal" style="margin-right: 10px;"></i>Load Profile
+                </div>
+                <div id="override_load_profile_state" style="font-size: 0.9em; color: #888; margin: 5px 0 15px;">Today: ${today} · Tomorrow: ${tomorrow}</div>
+                <div style="display: flex; justify-content: center;">
+                    <button id="override_load_profile_open" onclick="loadProfilesManager.open()"
+                        style="padding: 12px 22px; font-size: 1.1em; color: white; border: 2px solid lightgray; border-radius: 10px; cursor: pointer; background-color: rgba(58, 58, 58, 0.8);">
+                        Choose or edit a profile
+                    </button>
+                </div>
+                <div style="font-size: 0.85em; color: #888; margin-top: 15px;">
+                    For a day with more consumption than usual: a profile adds load at the hours
+                    it happens, and the optimizer plans the battery and the grid for it.
+                </div>
+            </div>`;
+    }
+
+    /**
      * Adjust grid charge power for full-screen overlay
      */
     adjustGridChargePowerFullScreen(delta) {
@@ -687,6 +717,9 @@ class ControlsManager {
         this.updateModeIcon(inverterModeNum, overrideActive, controlsData.battery.max_charge_power_dyn, isEVCCActive ? false : dynOverrideActive);
 
         this.updateManagedLoads(controlsData.managed_loads);
+        if (typeof loadProfilesManager !== 'undefined' && loadProfilesManager) {
+            loadProfilesManager.updateStatus(controlsData.load_profiles);
+        }
 
         // Show experimental banner if optimization source is ??? (t.b.d.) - was introduced in early phase of evopt
         if (controlsData.used_optimization_source === "tbd") {

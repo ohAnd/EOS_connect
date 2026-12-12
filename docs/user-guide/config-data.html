@@ -88,6 +88,21 @@
                         exact at hourly planning and coarse at quarter-hourly:
                         <a href="troubleshooting.html#tb-ha-purged">Older days come back empty</a>
                         says what to set and when it is worth it.</p>
+                    <p><strong>Load profiles.</strong> For a day with more consumption than usual, a
+                        load profile adds load at the hours it happens: <em>Home office</em> around
+                        midday, <em>Guests evening</em> from 18:00. A profile is twelve blocks of two
+                        hours, each an extra average power in W, and is added to the forecast before the
+                        optimizer sees it, so the plan charges and holds the battery for those hours.
+                        Managed loads and the stored consumption history are not raised.</p>
+                    <p>Switch one on in the dashboard: click the mode icon at the top right of
+                        <em>Current Controls</em> and open <strong>Load Profile</strong>. Pick today or
+                        tomorrow, how many days, and the profile; one profile applies per day, and it
+                        ends on its own. <strong>Edit profiles</strong> in the same overlay sets the twelve
+                        blocks with sliders that sit on top of the forecast, up to 8 profiles. Home
+                        Assistant gets a select for today and one for tomorrow, so a calendar can switch
+                        them. The chart shows the added energy as its own <em>Load Profile</em> band; it
+                        appears when a profile is switched on, and once hidden in the legend it stays
+                        hidden until the next profile is switched on.</p>
                     <div data-schema-section="load"></div>
                 </div>
 

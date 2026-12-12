@@ -773,6 +773,27 @@ _ALL_FIELDS: list[FieldDef] = [
         display_group="Managed Loads",
     ),
     FieldDef(
+        key="load.profiles",
+        field_type="json",
+        default=[
+            {"name": "Home office", "blocks": [0] * 4 + [300] * 5 + [0] * 3},
+            {"name": "Guests evening", "blocks": [0] * 9 + [500] * 3},
+            {"name": "Visitors all day", "blocks": [0] * 4 + [200] * 8},
+        ],
+        section="load",
+        level="expert",
+        description=(
+            "Named load profiles: up to 8, each 12 blocks of 2 h with an extra "
+            "average power in W, from 00-02 to 22-24. A profile is switched on for "
+            "a day in the dashboard or over MQTT and raises that day's household "
+            "load forecast; managed loads are not raised. Easiest to edit in the "
+            "dashboard's Load Profile overlay"
+        ),
+        hot_reload=True,
+        help_url="config-data.html#load",
+        display_group="Load Profiles",
+    ),
+    FieldDef(
         key="load.managed_loads_cycle_seconds",
         field_type="int",
         default=300,

@@ -487,6 +487,34 @@ class MqttInterface:
                 "icon": "mdi:battery-plus-outline",
                 "entity_category": "diagnostic",
             },
+            # The options are the profile names, set by update_options() once the
+            # profiles are known and again whenever they change.
+            "load/profile_today": {
+                "value": None,
+                "set_value": None,
+                "command_topic": "load/profile_today/set",
+                "name": "Load Profile Today",
+                "qos": 0,
+                "retain": True,
+                "unit": None,
+                "type": "select",
+                "device_class": None,
+                "icon": "mdi:home-lightning-bolt-outline",
+                "options": ["Standard"],
+            },
+            "load/profile_tomorrow": {
+                "value": None,
+                "set_value": None,
+                "command_topic": "load/profile_tomorrow/set",
+                "name": "Load Profile Tomorrow",
+                "qos": 0,
+                "retain": True,
+                "unit": None,
+                "type": "select",
+                "device_class": None,
+                "icon": "mdi:home-lightning-bolt",
+                "options": ["Standard"],
+            },
             "system/update_available": {
                 "value": None,
                 "name": "Update Available",
@@ -689,6 +717,8 @@ class MqttInterface:
                 "control/override_discharge_power": "discharge_power",
                 "battery/soc_min": "soc_min",
                 "battery/soc_max": "soc_max",
+                "load/profile_today": "load_profile_today",
+                "load/profile_tomorrow": "load_profile_tomorrow",
             }
             if self.on_mqtt_command and topic in topic_command_map:
                 self.on_mqtt_command({topic_command_map[topic]: payload})
@@ -883,6 +913,24 @@ class MqttInterface:
             if self.ha_auto_discovery:
                 self.__publish_discovery_for(topic, entry)
         return added
+
+    def update_options(self, topic, options):
+        """
+        Replace the choices of a registered select and tell Home Assistant.
+
+        A select's options are part of its discovery message, so a list that changes
+        at runtime - the load profile names - has to send that message again.
+        """
+        if not self.enable_mqtt:
+            return
+        with self._registry_lock:
+            entry = self.topics_publish.get(topic)
+            if entry is None or entry.get("options") == list(options):
+                return
+            entry["options"] = list(options)
+            entry = dict(entry)
+        if self.ha_auto_discovery:
+            self.__publish_discovery_for(topic, entry)
 
     def update_publish_topics(self, topics):
         """

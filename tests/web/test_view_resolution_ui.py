@@ -132,7 +132,7 @@ def test_the_hourly_chart_names_whole_hours(page):
             ViewResolution.set('chart', 'hour');
             const manager = new ChartManager();
             manager.chartInstance = {
-                data: {labels: [], datasets: Array.from({length: 14}, () => ({data: []}))},
+                data: {labels: [], datasets: Array.from({length: 15}, () => ({data: []}))},
                 options: {plugins: {legend: {}}, scales: Object.fromEntries(
                     ['x', 'y', 'y1', 'y2', 'y3'].map(n => [n, {title: {}, ticks: {}}]))},
                 update: () => {},
