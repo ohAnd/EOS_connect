@@ -36,7 +36,10 @@ import pytz
 import logging
 
 import pytest
-from src.interfaces.optimization_interface import OptimizationInterface
+from src.interfaces.optimization_interface import (
+    ALIGNED_RUN_LEAD_SECONDS,
+    OptimizationInterface,
+)
 
 
 @pytest.fixture(name="eos_server_config")
@@ -528,6 +531,12 @@ def test_backend_error_handling(eos_server_config, time_frame_base, berlin_timez
 #     ), f"Inconsistent results: {next_run} vs {next_run_2} (diff: {time_diff}s)"
 
 
+def _is_aligned_finish(finish):
+    """Whether a run finishing at *finish* is a quarter-aligned one."""
+    boundary = finish + timedelta(seconds=ALIGNED_RUN_LEAD_SECONDS)
+    return boundary.minute % 15 == 0 and boundary.second == 0
+
+
 @pytest.mark.parametrize(
     "scenario",
     [
@@ -556,7 +565,7 @@ def test_calculate_next_run_time_patterns(scenario):
         finish_time = next_run + timedelta(seconds=avg_runtime)
 
         # Determine run type
-        is_quarter = finish_time.minute % 15 == 0 and finish_time.second == 0
+        is_quarter = _is_aligned_finish(finish_time)
 
         # Check if it's a gap-fill (approximately update_interval from last finish)
         if runs:
@@ -636,7 +645,7 @@ def test_simulation_over_time():
             )
             finish_time = next_run + timedelta(seconds=avg_runtime)
 
-            is_quarter = finish_time.minute % 15 == 0 and finish_time.second == 0
+            is_quarter = _is_aligned_finish(finish_time)
             if is_quarter:
                 quarter_count += 1
 
@@ -699,20 +708,23 @@ def test_next_run_gap_fill_after_quarter_too_close(
             180,
             datetime(2026, 10, 24, 17, 2, 59),
         ),
-        # Not enough time for a gap-fill before the next quarter (unchanged).
+        # Not enough time for a gap-fill before the next quarter (unchanged,
+        # finishing ALIGNED_RUN_LEAD_SECONDS before it).
         (
             datetime(2026, 10, 24, 12, 39, 3),
             2,
             180,
-            datetime(2026, 10, 24, 12, 44, 58),
+            datetime(2026, 10, 24, 12, 44, 58)
+            - timedelta(seconds=ALIGNED_RUN_LEAD_SECONDS),
         ),
         # Quarter too close but update interval too long for a gap-fill:
-        # still the following quarter-aligned run (unchanged).
+        # still the following quarter-aligned run (unchanged, likewise).
         (
             datetime(2026, 10, 24, 12, 44, 58),
             1,
             900,
-            datetime(2026, 10, 24, 12, 59, 59),
+            datetime(2026, 10, 24, 12, 59, 59)
+            - timedelta(seconds=ALIGNED_RUN_LEAD_SECONDS),
         ),
     ],
 )
@@ -864,3 +876,28 @@ class TestRunEndingBeforeItsPlannedSlot:
         )
         assert "03:00 keeps ac=0.800" in line
         assert "04:00 from this plan ac=0.500" in line
+
+
+class TestAlignedRunEndsBeforeTheBoundary:
+    """The quarter-aligned run is timed to finish before the boundary, not on it."""
+
+    # From the #411 log: the previous run finished at 03:56:50, the aligned run
+    # started 03:59:01 with a 59 s average and its answer came at 04:00:01.
+    FINISHED = datetime(2026, 11, 23, 3, 56, 50)
+
+    def test_it_finishes_twenty_seconds_before_the_hour(self, scheduler):
+        """Finishing on the boundary meant usually finishing just after it."""
+        start = scheduler.calculate_next_run_time(self.FINISHED, 59, 180)
+
+        assert start == datetime(2026, 11, 23, 3, 58, 41)
+        assert start + timedelta(seconds=59) == datetime(2026, 11, 23, 3, 59, 40)
+
+    def test_the_log_names_the_planned_finish(self, scheduler, caplog):
+        """The log line says when the run is planned to finish."""
+        with caplog.at_level(logging.INFO, logger="__main__"):
+            scheduler.calculate_next_run_time(self.FINISHED, 59, 180)
+
+        assert any(
+            "start 03:58:41, finish at 03:59:40" in r.getMessage()
+            for r in caplog.records
+        )

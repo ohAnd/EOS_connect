@@ -325,15 +325,17 @@ battery_interface = factory.create_battery_interface(
                         <code>EOSBackend._plan_start</code> sends the hour the run is expected to end in
                         (start + average runtime + <code>PLAN_AHEAD_MARGIN_SECONDS</code>) rather than the
                         hour it starts in: the run the scheduler times to end on the full hour is planned
-                        from the new hour. Should it end a few seconds early, the response's
-                        <code>plan_start</code> lies after the running slot, and
+                        from the new hour. The scheduler lets that run finish
+                        <code>ALIGNED_RUN_LEAD_SECONDS</code> before the hour, so the new entry is ready on
+                        the boundary; the response's <code>plan_start</code> then lies after the running
+                        slot, and
                         <code>OptimizationInterface.examine_response_to_control_data</code> keeps the
                         previous run's values for that slot &mdash; in the control data and in the response
                         arrays the chart and MQTT read. The hour after 23:00 cannot be expressed as a
                         <code>start_hour</code>, so the run ending at midnight is planned from 23:00.</p>
                     <p>A run is asked for at one instant and answered at another, and the scheduler times it to
-                        finish on a slot boundary &mdash; so the two regularly lie in different slots, and once a
-                        night on different days. The run loop therefore fixes one instant, <code>run_now</code>,
+                        finish just before a slot boundary &mdash; a run that takes longer than usual crosses it,
+                        so the two can lie in different slots, and around midnight on different days. The run loop therefore fixes one instant, <code>run_now</code>,
                         builds the request for it and hands it to the backend, which counts every slot of the run
                         from it and reports the grid it used: <code>plan_anchor</code> (that local midnight) and
                         <code>plan_slot</code> (where <code>result[0]</code> sits on it). EVopt and
