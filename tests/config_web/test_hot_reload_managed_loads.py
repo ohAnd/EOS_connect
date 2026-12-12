@@ -11,6 +11,7 @@ from src.config_web.hot_reload import HotReloadAdapter
 from src.config_web.merger import build_merged_config
 from src.config_web.schema import ConfigSchema
 from src.config_web.store import ConfigStore
+from src.interfaces.load_profiles import DEFAULT_PROFILES, LoadProfiles
 from src.loads.manager import ManagedLoadManager
 
 BERLIN = ZoneInfo("Europe/Berlin")
@@ -185,3 +186,35 @@ def test_a_saved_target_temperature_reaches_the_running_model(live_save):
     save, manager = live_save
     assert save({"managed_loads.0.target_temp": 31.0}).status_code == 200
     assert manager.instance("pool").config["target_temp"] == 31.0
+
+
+def test_the_load_profiles_are_hot_reloadable_and_plan_again():
+    profiles = LoadProfiles(BERLIN)
+    runs = []
+    adapter = HotReloadAdapter(
+        load_profiles=profiles, on_run_trigger=lambda: runs.append(1)
+    )
+    party = [{"name": "Party", "blocks": [0] * 9 + [800] * 3}]
+
+    adapter.on_config_changed("load.profiles", DEFAULT_PROFILES, party)
+    assert (profiles.profiles, adapter.last_applied, runs) == (
+        party, ["load.profiles"], [1],
+    )
+
+    # The settings page may hand the JSON field over as text.
+    adapter.on_config_changed("load.profiles", party, json.dumps(DEFAULT_PROFILES))
+    assert profiles.profiles == DEFAULT_PROFILES and runs == [1, 1]
+
+    adapter.on_config_changed("load.profiles", DEFAULT_PROFILES, [{"name": "x"}])
+    adapter.on_config_changed("load.profiles", DEFAULT_PROFILES, "{not json")
+    assert (profiles.profiles, adapter.last_applied, runs) == (
+        DEFAULT_PROFILES, [], [1, 1],
+    )
+
+    HotReloadAdapter().on_config_changed("load.profiles", [], party)
+
+
+def test_the_load_profiles_field_is_hot_reloadable_json():
+    field = ConfigSchema().get("load.profiles")
+    assert (field.field_type, field.hot_reload) == ("json", True)
+    assert ConfigSchema().get("load.margin_percent") is None

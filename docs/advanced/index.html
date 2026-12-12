@@ -135,8 +135,8 @@
                         <code>pv_forecast</code>.</p>
 
                     <h3 id="control">Controlling the battery</h3>
-                    <p><strong><code>POST /controls/mode_override</code> is the only control endpoint.</strong>
-                        It overrides the optimizer's decision for a fixed window, then hands control back
+                    <p><strong><code>POST /controls/mode_override</code> is the endpoint that controls
+                        the battery.</strong> It overrides the optimizer's decision for a fixed window, then hands control back
                         automatically.</p>
 
                     <p>The request body must contain <strong>all three</strong> keys. Omit any one and the
@@ -156,7 +156,8 @@
                                 <tr>
                                     <td><code>mode</code></td>
                                     <td>integer</td>
-                                    <td><code>-2</code> to <code>2</code>. See the table below.</td>
+                                    <td><code>-2</code>, <code>0</code>&ndash;<code>2</code>, <code>4</code>,
+                                        <code>5</code> or <code>7</code>. See the table below.</td>
                                 </tr>
                                 <tr>
                                     <td><code>duration</code></td>
@@ -168,9 +169,18 @@
                                 <tr>
                                     <td><code>grid_charge_power</code></td>
                                     <td>float</td>
-                                    <td>Kilowatts, minimum <code>0.5</code>. Only meaningful for modes
-                                        <code>0</code> and <code>2</code>. The inverter layer clamps the
-                                        resulting power to <code>inverter.max_grid_charge_rate</code>.</td>
+                                    <td>Kilowatts, above <code>0</code> for mode <code>0</code>; never
+                                        negative. Only meaningful for modes <code>0</code> and
+                                        <code>2</code>. The inverter layer clamps the resulting power to
+                                        <code>inverter.max_grid_charge_rate</code> and the battery's
+                                        limit.</td>
+                                </tr>
+                                <tr>
+                                    <td><code>discharge_power</code></td>
+                                    <td>float, optional</td>
+                                    <td>Kilowatts, above <code>0</code> &mdash; required for mode
+                                        <code>7</code> and ignored otherwise. Capped at the battery's
+                                        <code>max_charge_power_w</code>.</td>
                                 </tr>
                             </tbody>
                         </table>
@@ -209,6 +219,19 @@
                                     <td>Discharge allowed</td>
                                     <td>The battery may discharge to cover load.</td>
                                 </tr>
+                                <tr>
+                                    <td><code>4</code>, <code>5</code></td>
+                                    <td>Discharge allowed (EVCC PV / Min+PV)</td>
+                                    <td>As <code>2</code>, shown as the EVCC charging mode.</td>
+                                </tr>
+                                <tr>
+                                    <td><code>7</code></td>
+                                    <td>Discharge to grid</td>
+                                    <td>The battery discharges at <code>discharge_power</code>; what the
+                                        house does not use goes to the grid. Only with an inverter that can
+                                        force a discharge (otherwise the call is refused with 400), and it
+                                        ends early at the battery's minimum state of charge.</td>
+                                </tr>
                             </tbody>
                         </table>
                     </div>
@@ -218,6 +241,12 @@
                     <pre><code>curl -X POST http://localhost:8081/controls/mode_override \
   -H "Content-Type: application/json" \
   -d '{"mode": 0, "duration": "02:00", "grid_charge_power": 3.0}'</code></pre>
+
+                    <p>Discharge into the grid at 2.5&nbsp;kW for an hour:</p>
+
+                    <pre><code>curl -X POST http://localhost:8081/controls/mode_override \
+  -H "Content-Type: application/json" \
+  -d '{"mode": 7, "duration": "01:00", "grid_charge_power": 0.5, "discharge_power": 2.5}'</code></pre>
 
                     <p>Give control back to the optimizer:</p>
 
@@ -235,6 +264,25 @@
                             <code>current_states.override_end_time</code> back from
                             <code>/json/current_controls.json</code>.</p>
                     </div>
+
+                    <h3 id="load-profile">Switching a load profile on</h3>
+                    <p><code>POST /controls/load_profile</code> switches a named load profile on for
+                        one or more days and starts a new optimization run. <code>start</code> is
+                        <code>today</code> or <code>tomorrow</code>, <code>days</code> 1&ndash;7. One
+                        profile applies per day; the profile <code>Standard</code> switches those days back
+                        to the learned forecast. The days are stored, survive a restart and end on their own.</p>
+
+                    <pre><code>curl -X POST http://localhost:8081/controls/load_profile \
+  -H "Content-Type: application/json" \
+  -d '{"profile": "Guests evening", "start": "tomorrow", "days": 1}'</code></pre>
+
+                    <p><code>POST /controls/load_profiles</code> saves the profiles themselves,
+                        <code>{"profiles": [{"name": ..., "blocks": [12 values in W]}]}</code>, as the
+                        <code>load.profiles</code> setting. Both answer with the state, which is also the
+                        <code>load_profiles</code> object in <code>/json/current_controls.json</code>:
+                        the profiles, the profile of <code>today</code> and <code>tomorrow</code>
+                        (<code>null</code> for Standard), every active day, and under
+                        <code>typical</code> the forecast the profiles are added to, in W per 2-hour block.</p>
 
                     <h3 id="config-api">Configuration API</h3>
                     <p>The settings UI is a client of this blueprint, mounted at <code>/api/config</code>.
@@ -573,7 +621,8 @@ curl -X POST "http://localhost:8081/api/backup/import?dry_run=1" \
                                 <tr>
                                     <td><code>control/overall_state</code></td>
                                     <td>&mdash;</td>
-                                    <td>Current mode as an integer, <code>-2</code> to <code>6</code></td>
+                                    <td>Current mode as an integer, <code>-2</code> to <code>7</code>
+                                        (<code>7</code>: discharge to grid)</td>
                                 </tr>
                                 <tr>
                                     <td><code>control/eos_ac_charge_demand</code></td>
@@ -589,6 +638,12 @@ curl -X POST "http://localhost:8081/api/backup/import?dry_run=1" \
                                     <td><code>control/eos_discharge_allowed</code></td>
                                     <td>&mdash;</td>
                                     <td>Whether discharge is currently permitted</td>
+                                </tr>
+                                <tr>
+                                    <td><code>control/eos_discharge_to_grid_demand</code></td>
+                                    <td>W</td>
+                                    <td>The battery's planned discharge power where the plan feeds into the
+                                        grid (house and export); 0 otherwise</td>
                                 </tr>
                                 <tr>
                                     <td><code>control/eos_homeappliance_released</code></td>
@@ -626,6 +681,11 @@ curl -X POST "http://localhost:8081/api/backup/import?dry_run=1" \
                                     <td>Override charge power</td>
                                 </tr>
                                 <tr>
+                                    <td><code>control/override_discharge_power</code></td>
+                                    <td>W</td>
+                                    <td>Override discharge power for mode 7</td>
+                                </tr>
+                                <tr>
                                     <td><code>optimization/last_run</code>,
                                         <code>optimization/next_run</code></td>
                                     <td>ISO 8601</td>
@@ -634,7 +694,9 @@ curl -X POST "http://localhost:8081/api/backup/import?dry_run=1" \
                                 <tr>
                                     <td><code>optimization/state</code></td>
                                     <td>&mdash;</td>
-                                    <td>Optimizer state text</td>
+                                    <td>Optimizer state text: <code>request send</code>,
+                                        <code>response received</code> or
+                                        <code>waiting for input data</code></td>
                                 </tr>
                                 <tr>
                                     <td><code>battery/soc</code></td>
@@ -665,6 +727,13 @@ curl -X POST "http://localhost:8081/api/backup/import?dry_run=1" \
                                     <td><code>battery/soc_min</code>, <code>battery/soc_max</code></td>
                                     <td>%</td>
                                     <td>Configured SOC window</td>
+                                </tr>
+                                <tr>
+                                    <td><code>load/profile_today</code>,
+                                        <code>load/profile_tomorrow</code></td>
+                                    <td>&ndash;</td>
+                                    <td>Load profile of today and tomorrow, <code>Standard</code> when none.
+                                        Home Assistant shows both as selects with every profile name</td>
                                 </tr>
                                 <tr>
                                     <td><code>inverter/special/temperature_*</code></td>
@@ -740,6 +809,12 @@ curl -X POST "http://localhost:8081/api/backup/import?dry_run=1" \
                                     <td>Battery may discharge, including the PV&gt;load override when it is on</td>
                                 </tr>
                                 <tr>
+                                    <td><code>forecast/discharge_to_grid</code></td>
+                                    <td>W</td>
+                                    <td>Battery discharge power in slots where the plan feeds battery energy
+                                        into the grid</td>
+                                </tr>
+                                <tr>
                                     <td><code>forecast/cost</code>, <code>forecast/revenue</code></td>
                                     <td>price currency per slot</td>
                                     <td>Planned grid cost and feed-in revenue</td>
@@ -780,7 +855,9 @@ series:
                                 <tr>
                                     <td><code>eos_connect/control/overall_state/set</code></td>
                                     <td>Integer mode: <code>-2</code> auto, <code>0</code> charge from grid,
-                                        <code>1</code> avoid discharge, <code>2</code> discharge allowed</td>
+                                        <code>1</code> avoid discharge, <code>2</code> discharge allowed,
+                                        <code>7</code> discharge to grid (ignored when the inverter cannot
+                                        force a discharge)</td>
                                 </tr>
                                 <tr>
                                     <td><code>eos_connect/control/override_remain_time/set</code></td>
@@ -793,6 +870,11 @@ series:
                                         differs from the REST endpoint, which takes kW.</td>
                                 </tr>
                                 <tr>
+                                    <td><code>eos_connect/control/override_discharge_power/set</code></td>
+                                    <td><strong>Watts</strong> for mode <code>7</code>. Unset, mode 7 uses the
+                                        battery's <code>max_charge_power_w</code>.</td>
+                                </tr>
+                                <tr>
                                     <td><code>eos_connect/battery/soc_min/set</code></td>
                                     <td>Percent. Not below the configured <code>min_soc_percentage</code>.</td>
                                 </tr>
@@ -801,6 +883,16 @@ series:
                                     <td>Percent. Not above the configured <code>max_soc_percentage</code> &mdash;
                                         set that to the highest value you want to reach (e.g. 100 for a
                                         calibration charge) and lower it at runtime.</td>
+                                </tr>
+                                <tr>
+                                    <td><code>eos_connect/load/profile_today/set</code></td>
+                                    <td>A profile name, or <code>Standard</code>. Applies to the rest of
+                                        today.</td>
+                                </tr>
+                                <tr>
+                                    <td><code>eos_connect/load/profile_tomorrow/set</code></td>
+                                    <td>A profile name, or <code>Standard</code>. Applies to tomorrow, so a
+                                        Home Assistant calendar can set it the evening before.</td>
                                 </tr>
                             </tbody>
                         </table>

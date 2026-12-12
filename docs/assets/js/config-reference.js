@@ -42,6 +42,8 @@
         "local-evopt": "Built-in Optimizer",
         "time-slot-config": "Planning Resolution",
         "dyn-override": "Dynamic PV Override",
+        "grid-permissions": "Charging From and Discharging Into the Grid",
+        "grid-fees": "Time-Variable Grid Fees (§14a Module 3)",
         "temperature-forecast": "Outside Temperature",
         "price": "Price",
         "price-sources": "Price Sources",

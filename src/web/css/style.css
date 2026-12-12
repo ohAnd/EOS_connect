@@ -1166,6 +1166,216 @@ input[type="number"] {
 }
 
 /* ===================================
+   Load profile overlay (load_profiles.js)
+
+   The editor draws each 2-hour block as a forecast bar with the profile on top and a
+   slider over the profile part. Wide screens get twelve columns; a phone gets twelve
+   rows, because twelve columns leave each slider about 30 px wide and an upright
+   slider fights the scrolling of the overlay. Positions come in as CSS variables in
+   percent of the track (--base forecast, --bar profile, --range slider), so the same
+   markup serves both directions and turning the phone needs no re-render.
+   =================================== */
+
+.lp-choices {
+    display: flex;
+    justify-content: center;
+    gap: 12px;
+    flex-wrap: wrap;
+}
+
+.lp-tabs {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    justify-content: center;
+    margin-bottom: 15px;
+}
+
+.lp-tabs button {
+    white-space: nowrap;
+    flex-shrink: 0;
+}
+
+.lp-blocks {
+    display: flex;
+    gap: 4px;
+    align-items: flex-end;
+    padding: 0 5px;
+}
+
+.lp-block {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+}
+
+.lp-value {
+    font-size: 0.75em;
+    color: lightgray;
+    height: 1.4em;
+    white-space: nowrap;
+}
+
+.lp-hour {
+    font-size: 0.75em;
+    color: #888;
+}
+
+.lp-hour-end {
+    display: none;
+}
+
+.lp-track {
+    position: relative;
+    width: 100%;
+    height: 160px;
+    border-bottom: 1px solid #666;
+}
+
+.lp-typical,
+.lp-bar {
+    position: absolute;
+    left: 20%;
+    width: 60%;
+}
+
+.lp-typical {
+    bottom: 0;
+    height: var(--base);
+    background: rgba(120, 120, 120, 0.5);
+}
+
+.lp-bar {
+    bottom: var(--base);
+    height: var(--bar);
+    background: rgba(235, 235, 235, 0.75);
+}
+
+.lp-slider {
+    position: absolute;
+    left: 0;
+    width: 100%;
+    bottom: var(--base);
+    height: var(--range);
+    margin: 0;
+    writing-mode: vertical-lr;
+    direction: rtl;
+    opacity: 0.55;
+    accent-color: lightgray;
+    cursor: pointer;
+}
+
+.lp-actions {
+    display: flex;
+    gap: 12px;
+    justify-content: center;
+    flex-wrap: wrap;
+}
+
+@media (max-width: 768px) {
+    .lp-choices button {
+        flex: 1 1 100%;
+    }
+
+    /* One line of chips to swipe through, instead of a wrapped block of buttons. */
+    .lp-tabs {
+        flex-wrap: nowrap;
+        justify-content: flex-start;
+        overflow-x: auto;
+        padding-bottom: 4px;
+    }
+
+    .lp-blocks {
+        flex-direction: column;
+        align-items: stretch;
+        gap: 0;
+        padding: 0;
+    }
+
+    .lp-block {
+        flex-direction: row;
+        min-height: 44px;
+        gap: 10px;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    }
+
+    .lp-hour {
+        order: 0;
+        width: 4.2em;
+        flex-shrink: 0;
+        font-size: 0.9em;
+        color: #aaa;
+    }
+
+    .lp-hour-end {
+        display: inline;
+    }
+
+    .lp-track {
+        order: 1;
+        flex: 1;
+        height: 32px;
+        border-bottom: none;
+        border-left: 1px solid #666;
+    }
+
+    .lp-value {
+        order: 2;
+        width: 4.5em;
+        flex-shrink: 0;
+        height: auto;
+        text-align: right;
+        font-size: 0.9em;
+    }
+
+    .lp-typical,
+    .lp-bar {
+        left: auto;
+        width: auto;
+        top: 25%;
+        bottom: auto;
+        height: 50%;
+    }
+
+    .lp-typical {
+        left: 0;
+        width: var(--base);
+    }
+
+    .lp-bar {
+        left: var(--base);
+        width: var(--bar);
+    }
+
+    .lp-slider {
+        left: var(--base);
+        width: var(--range);
+        top: 0;
+        bottom: auto;
+        height: 100%;
+        writing-mode: horizontal-tb;
+        direction: ltr;
+    }
+
+    /* Save stays in reach at the bottom of the overlay, however far the rows scroll. */
+    .lp-actions {
+        position: sticky;
+        bottom: -15px;
+        margin: 0 -15px -15px;
+        padding: 12px 15px;
+        background: rgb(78, 78, 78);
+        border-top: 1px solid rgba(255, 255, 255, 0.1);
+        flex-wrap: nowrap;
+    }
+
+    .lp-actions button {
+        flex: 1;
+    }
+}
+
+/* ===================================
    Dialog (showDialog / confirmDialog in ui.js)
 
    A short question or notice, sized to its content - not the full-screen card above,
@@ -1456,5 +1666,175 @@ input[type="number"] {
     .pv-scale-root code {
         word-break: break-word;
         overflow-wrap: anywhere;
+    }
+}
+
+/* ===== First optimization: waiting for input data / calculating =====
+   Continues the startup progress in the overlay: same track, same accent. */
+.first-run {
+    max-width: 480px;
+    margin: 0 auto 20px auto;
+}
+
+.first-run[hidden] {
+    display: none;
+}
+
+.first-run__inputs {
+    list-style: none;
+    margin: 0 auto 18px auto;
+    padding: 0;
+    max-width: 320px;
+    text-align: left;
+}
+
+.first-run__input {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 7px 0;
+    font-size: 1em;
+    color: #fff;
+    transition: color 0.4s ease;
+}
+
+.first-run__input + .first-run__input {
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.first-run__input-state {
+    margin-left: auto;
+    font-size: 0.85em;
+    color: #9a9a9a;
+}
+
+.first-run__icon {
+    position: relative;
+    flex: 0 0 18px;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+}
+
+/* still loading: a ring that turns */
+.first-run__input--pending .first-run__icon {
+    border: 2px solid rgba(74, 158, 255, 0.25);
+    border-top-color: #4a9eff;
+    animation: first-run-spin 0.9s linear infinite;
+}
+
+/* arrived: a filled disc with a tick, popping in once */
+.first-run__input--ready {
+    color: #ccc;
+}
+
+.first-run__input--ready .first-run__icon {
+    background: #4a9eff;
+    animation: first-run-pop 0.35s ease-out;
+}
+
+.first-run__input--ready .first-run__icon::after {
+    content: "";
+    position: absolute;
+    left: 6px;
+    top: 3px;
+    width: 4px;
+    height: 8px;
+    border: solid #fff;
+    border-width: 0 2px 2px 0;
+    transform: rotate(45deg);
+}
+
+.first-run__input--ready .first-run__input-state {
+    color: #4a9eff;
+}
+
+.first-run__track {
+    position: relative;
+    height: 6px;
+    background: rgba(255, 255, 255, 0.15);
+    border-radius: 3px;
+    overflow: hidden;
+}
+
+.first-run__bar {
+    height: 100%;
+    width: 0%;
+    background: #4a9eff;
+    border-radius: 3px;
+}
+
+/* no known end - the check is running, or the first plan is calculating */
+.first-run__track--busy .first-run__bar {
+    position: absolute;
+    width: 35%;
+    animation: first-run-sweep 1.4s ease-in-out infinite;
+}
+
+.first-run__label {
+    font-size: 0.95em;
+    color: #ccc;
+    margin: 10px 0 0 0;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+}
+
+.first-run__hint {
+    margin: 18px auto 0 auto;
+    max-width: 420px;
+    padding: 12px 16px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.15);
+    font-size: 0.9em;
+    color: #ccc;
+}
+
+.first-run__hint[hidden] {
+    display: none;
+}
+
+.first-run__hint p {
+    margin: 0 0 10px 0;
+}
+
+.first-run__btn {
+    background-color: rgba(255, 255, 255, 0.1);
+    color: white;
+    border: 2px solid rgba(255, 255, 255, 0.3);
+    border-radius: 8px;
+    padding: 8px 16px;
+    font-size: 0.9em;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+}
+
+@keyframes first-run-spin {
+    to { transform: rotate(360deg); }
+}
+
+@keyframes first-run-pop {
+    0% { transform: scale(0.4); opacity: 0; }
+    70% { transform: scale(1.15); opacity: 1; }
+    100% { transform: scale(1); }
+}
+
+@keyframes first-run-sweep {
+    0% { left: -35%; }
+    100% { left: 100%; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .first-run__input--pending .first-run__icon,
+    .first-run__input--ready .first-run__icon,
+    .first-run__track--busy .first-run__bar {
+        animation: none;
+    }
+    .first-run__track--busy .first-run__bar {
+        left: 0;
+        width: 100%;
+        opacity: 0.5;
     }
 }

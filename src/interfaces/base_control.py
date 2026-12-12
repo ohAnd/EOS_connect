@@ -19,6 +19,11 @@ MODE_AVOID_DISCHARGE_EVCC_FAST = 3
 MODE_DISCHARGE_ALLOWED_EVCC_PV = 4
 MODE_DISCHARGE_ALLOWED_EVCC_MIN_PV = 5
 MODE_CHARGE_FROM_GRID_EVCC_FAST = 6
+MODE_DISCHARGE_TO_GRID = 7
+
+#: Above the floor by this much before discharging into the grid starts again, so
+#: a state of charge hovering at the floor does not toggle the mode every update.
+SOC_FLOOR_HYSTERESIS_PCT = 1
 
 _DC_CHARGE_LIMITED_MODES = {
     MODE_AVOID_DISCHARGE,
@@ -38,7 +43,22 @@ state_mapping = {
     4: "MODE DISCHARGE ALLOWED EVCC PV",
     5: "MODE DISCHARGE ALLOWED EVCC MIN+PV",
     6: "MODE CHARGE FROM GRID EVCC FAST",
+    7: "MODE DISCHARGE TO GRID",
 }
+
+
+#: The modes a manual override (web UI, REST, MQTT) may set. MQTT's state select
+#: offers the two EVCC discharge modes as well; the EVCC fast modes follow the car.
+OVERRIDABLE_MODES = frozenset(
+    {
+        MODE_CHARGE_FROM_GRID,
+        MODE_AVOID_DISCHARGE,
+        MODE_DISCHARGE_ALLOWED,
+        MODE_DISCHARGE_ALLOWED_EVCC_PV,
+        MODE_DISCHARGE_ALLOWED_EVCC_MIN_PV,
+        MODE_DISCHARGE_TO_GRID,
+    }
+)
 
 
 def mode_uses_dc_charge_limit(overall_state: int) -> bool:
@@ -97,6 +117,18 @@ class BaseControl:
         self.current_bat_charge_max = 0
         self.last_bat_charge_max = 0
         self.current_discharge_allowed = -1
+        # Battery feed-in planned for the current slot, in W: the battery's whole
+        # discharge power (house + export) and the part of it for the grid.
+        self.current_discharge_to_grid_power = 0
+        self.current_grid_export_power = 0
+        # What the plan wants, kept while an override sets its own power.
+        self.current_discharge_to_grid_power_no_override = 0
+        self.current_grid_export_power_no_override = 0
+        self.last_discharge_to_grid_power = 0
+        self.override_discharge_rate = 0  # kW, for a discharge-to-grid override
+        # The state of charge discharging into the grid stops at (battery min SOC).
+        # None until the battery interface has reported it.
+        self.min_soc_floor = None
         self.current_evcc_charging_state = False
         self.current_evcc_charging_mode = False
         # Dynamic override state for PV > Load discharge override
@@ -196,6 +228,7 @@ class BaseControl:
         # Modes where discharge is explicitly allowed
         discharge_allowed_modes = [
             MODE_DISCHARGE_ALLOWED,  # 2: Normal discharge allowed
+            MODE_DISCHARGE_TO_GRID,  # 7: discharging, and feeding the rest in
             MODE_DISCHARGE_ALLOWED_EVCC_PV,  # 4: EVCC PV mode (discharge to support EV)
             MODE_DISCHARGE_ALLOWED_EVCC_MIN_PV,  # 5: EVCC Min+PV mode (discharge to support EV)
         ]
@@ -428,6 +461,81 @@ class BaseControl:
         )
         self.__set_current_overall_state()
 
+    def set_current_discharge_to_grid_demand(self, value_relative, export_relative=None):
+        """
+        Sets the battery feed-in the plan wants for the current slot.
+
+        Both values follow the ``ac_charge`` convention: the slot's energy as a
+        share of what the battery's limit (``optimization_max_charge_power_w``,
+        which the plan also takes as its discharge limit) delivers in one hour -
+        so at quarter-hourly slots a full-power slot reads 0.25. *value_relative*
+        is the battery's whole planned discharge, house and export, and
+        *export_relative* the part of it for the grid (defaults to the whole).
+        Stored as power: an inverter is given watts, not energy. Rounded to
+        10 W - the plan's power moves by a few watts from run to run, and each
+        change would rewrite the inverter's settings.
+        """
+        watts_per_share = (
+            self.optimization_max_charge_power_w * 3600 / self.time_frame_base
+        )
+
+        def to_watts(share):
+            return int(round(max(0.0, float(share or 0)) * watts_per_share / 10.0)) * 10
+
+        power = to_watts(value_relative)
+        export = min(
+            to_watts(value_relative if export_relative is None else export_relative),
+            power,
+        )
+        if (power, export) == (
+            self.current_discharge_to_grid_power_no_override,
+            self.current_grid_export_power_no_override,
+        ):
+            return
+        self.current_discharge_to_grid_power_no_override = power
+        self.current_grid_export_power_no_override = export
+        if self.override_active:
+            # The override keeps its own power; the plan's is restored after it.
+            return
+        self.current_discharge_to_grid_power = power
+        self.current_grid_export_power = export
+        logger.debug(
+            "[BASE-CTRL] set discharge to grid for current slot -> %s W (export %s W)",
+            self.current_discharge_to_grid_power,
+            self.current_grid_export_power,
+        )
+        self.__set_current_overall_state()
+
+    def get_current_discharge_to_grid_power(self):
+        """The battery's planned discharge power while it feeds in, in W (0: none)."""
+        return self.current_discharge_to_grid_power
+
+    def get_current_grid_export_power(self):
+        """The part of the planned discharge that goes to the grid, in W."""
+        return self.current_grid_export_power
+
+    def set_min_soc_floor(self, value):
+        """Sets the state of charge (%) discharging into the grid stops at."""
+        self.min_soc_floor = value
+
+    def _may_discharge_to_grid(self):
+        """
+        Whether the battery is above the floor for feeding in.
+
+        Neither a Fronius minimum discharge nor a Victron grid setpoint knows the
+        minimum state of charge EOS Connect plans with, so the floor is kept here.
+        Starting needs the hysteresis margin; staying in the mode needs only the
+        floor itself.
+        """
+        if self.min_soc_floor is None:
+            return True
+        margin = (
+            0
+            if self.current_overall_state == MODE_DISCHARGE_TO_GRID
+            else SOC_FLOOR_HYSTERESIS_PCT
+        )
+        return self.current_battery_soc > self.min_soc_floor + margin
+
     def set_current_evcc_charging_state(self, value):
         """
         Sets the current EVCC charging state.
@@ -632,6 +740,11 @@ class BaseControl:
                 self.current_bat_charge_max,
                 self.last_bat_charge_max,
             ),
+            (
+                "Discharge to grid power",
+                self.current_discharge_to_grid_power,
+                self.last_discharge_to_grid_power,
+            ),
         ]
         value_changed = any(curr != last for _, curr, last in changes)
 
@@ -639,6 +752,17 @@ class BaseControl:
             # check if the override end time is reached
             if time.time() > self.override_end_time:
                 logger.info("[BASE-CTRL] OVERRIDE end time reached, clearing override")
+                self.clear_mode_override()
+                return
+            if (
+                self.current_overall_state == MODE_DISCHARGE_TO_GRID
+                and not self._may_discharge_to_grid()
+            ):
+                logger.info(
+                    "[BASE-CTRL] OVERRIDE discharge to grid reached the minimum state"
+                    " of charge (%s%%), clearing override",
+                    self.min_soc_floor,
+                )
                 self.clear_mode_override()
                 return
 
@@ -658,11 +782,16 @@ class BaseControl:
                 self.last_ac_charge_demand = self.current_ac_charge_demand
                 self.last_dc_charge_demand = self.current_dc_charge_demand
                 self.last_bat_charge_max = self.current_bat_charge_max
+                self.last_discharge_to_grid_power = self.current_discharge_to_grid_power
             return
 
         # Determine base state
         if self.current_ac_charge_demand > 0:
             new_state = MODE_CHARGE_FROM_GRID
+        elif self.current_discharge_to_grid_power > 0 and self._may_discharge_to_grid():
+            # EVCC charging below still takes precedence, as it does over 2: a
+            # forced discharge would read as surplus the car then takes.
+            new_state = MODE_DISCHARGE_TO_GRID
         elif self.current_discharge_allowed > 0:
             new_state = MODE_DISCHARGE_ALLOWED
         elif self.current_discharge_allowed == 0:
@@ -725,6 +854,11 @@ class BaseControl:
                 self.current_bat_charge_max,
                 self.last_bat_charge_max,
             ),
+            (
+                "Discharge to grid power (W)",
+                self.current_discharge_to_grid_power,
+                self.last_discharge_to_grid_power,
+            ),
         ]
         value_changed = any(curr != last for _, curr, last in changes)
 
@@ -745,6 +879,7 @@ class BaseControl:
         self.last_ac_charge_demand = self.current_ac_charge_demand
         self.last_dc_charge_demand = self.current_dc_charge_demand
         self.last_bat_charge_max = self.current_bat_charge_max
+        self.last_discharge_to_grid_power = self.current_discharge_to_grid_power
         self.current_overall_state = new_state
 
     def set_current_battery_soc(self, value):
@@ -760,6 +895,17 @@ class BaseControl:
         """
         self.override_charge_rate = charge_rate
         logger.debug("[BASE-CTRL] set override charge rate to %s", charge_rate)
+
+    def set_override_discharge_rate(self, discharge_rate):
+        """
+        Sets the power (kW) a discharge-to-grid override discharges the battery at.
+        """
+        self.override_discharge_rate = discharge_rate
+        logger.debug("[BASE-CTRL] set override discharge rate to %s", discharge_rate)
+
+    def get_override_discharge_rate(self):
+        """The power (kW) a discharge-to-grid override discharges the battery at."""
+        return self.override_discharge_rate
 
     def set_override_duration(self, duration):
         """
@@ -786,7 +932,7 @@ class BaseControl:
             logger.error("[BASE-CTRL] OVERRIDE invalid duration %s", duration)
             return
 
-        if mode >= 0 or mode <= 2:
+        if mode in OVERRIDABLE_MODES:
             self.current_overall_state = mode
             self.override_active = True
             self.override_end_time = (time.time() + duration_seconds) // 60 * 60
@@ -803,6 +949,13 @@ class BaseControl:
                 logger.info(
                     "[BASE-CTRL] OVERRIDE set AC charge demand to %s",
                     self.current_ac_charge_demand,
+                )
+            if mode == MODE_DISCHARGE_TO_GRID:
+                power = int(round(max(0, self.override_discharge_rate) * 1000))
+                self.current_discharge_to_grid_power = power
+                self.current_grid_export_power = power
+                logger.info(
+                    "[BASE-CTRL] OVERRIDE set discharge to grid power to %s W", power
                 )
             if self.override_charge_rate > 0 and mode == MODE_DISCHARGE_ALLOWED:
                 self.current_dc_charge_demand = self.override_charge_rate * 1000
@@ -822,6 +975,10 @@ class BaseControl:
         self.override_end_time = 0
         self.current_ac_charge_demand = self.current_ac_charge_demand_no_override
         self.current_dc_charge_demand = self.current_dc_charge_demand_no_override
+        self.current_discharge_to_grid_power = (
+            self.current_discharge_to_grid_power_no_override
+        )
+        self.current_grid_export_power = self.current_grid_export_power_no_override
         self.__set_current_overall_state()
         # reset the override end time to 0
         logger.info("[BASE-CTRL] cleared mode override")

@@ -29,16 +29,20 @@ from log_handler import MemoryLogHandler
 from startup_validator import StartupValidator
 from interface_factory import InterfaceFactory
 from constants import CURRENCY_SYMBOL_MAP, CURRENCY_MINOR_UNIT_MAP
-from timeseries_grid import local_midnight
+from timeseries_grid import horizon_slots, local_midnight
+import input_readiness
+from loop_error_log import LoopErrorLog
 from interfaces.base_control import (
     BaseControl,
     calculate_tgt_dc_charge_power,
     mode_uses_dc_charge_limit,
 )
+from interfaces.override_request import validate_mode_override
 from interfaces.optimization_backends.optimization_backend_eos_genetic import (
     supports_genetic_optimize,
 )
 from interfaces.load_interface import LoadInterface
+from interfaces.load_profiles import LoadProfiles, STANDARD, normalize_profiles
 from interfaces.battery_interface import BatteryInterface
 from interfaces.evcc_interface import EvccInterface
 from interfaces.price_interface import PriceInterface
@@ -422,6 +426,19 @@ load_interface = interface_factory.create_load_interface(
     # nothing putting the energy back and the appliance simply vanished from the
     # forecast. A plain value, not a callable: `eos.source` needs a restart anyway.
     places_additional_load=eos_interface.places_home_appliance,
+)
+
+# The days a load profile is switched on are state, not settings: they are kept
+# under an internal key, so they survive a restart but stay out of the settings page.
+LOAD_PROFILE_DAYS_KEY = "_load_profile_days"
+load_profiles = LoadProfiles(
+    time_zone,
+    config_manager.config.get("load", {}).get("profiles"),
+    days=(
+        config_web.store.get(LOAD_PROFILE_DAYS_KEY, {})
+        if config_web.store is not None
+        else {}
+    ),
 )
 
 # Configured and ignored is the worst of the three states, so it gets said out loud
@@ -904,6 +921,34 @@ def battery_state_callback():
     change_control_state()
 
 
+LOAD_PROFILE_SELECTS = {"load/profile_today": "today", "load/profile_tomorrow": "tomorrow"}
+
+
+def load_profile_topics():
+    """The load profiles active today and tomorrow as MQTT topic values."""
+    state = load_profiles.state()
+    return {
+        topic: {"value": state[day] or STANDARD}
+        for topic, day in LOAD_PROFILE_SELECTS.items()
+    }
+
+
+def load_profiles_changed(what):
+    """
+    Keeps the rest in step with the load profiles. New days are stored, published
+    and planned with; new profiles change the MQTT choices - the hot reload that
+    brought them plans again on its own.
+    """
+    if what == "days":
+        if config_web.store is not None:
+            config_web.store.set(LOAD_PROFILE_DAYS_KEY, load_profiles.stored_days())
+        optimization_scheduler.request_immediate_run()
+    else:
+        for topic in LOAD_PROFILE_SELECTS:
+            mqtt_interface.update_options(topic, [STANDARD, *load_profiles.names()])
+    mqtt_interface.update_publish_topics(load_profile_topics())
+
+
 def mqtt_control_callback(mqtt_cmd):
     """
     Handles MQTT control commands by parsing the command dictionary and updating the system's state.
@@ -934,6 +979,17 @@ def mqtt_control_callback(mqtt_cmd):
             "[MAIN] MQTT Event - charge_power command to: %s", mqtt_cmd["charge_power"]
         )
 
+    if "discharge_power" in mqtt_cmd:
+        discharge_power = int(mqtt_cmd.get("discharge_power", 0) or 0) / 1000  # kW
+        base_control.set_override_discharge_rate(discharge_power)
+        mqtt_interface.update_publish_topics(
+            {"control/override_discharge_power": {"value": discharge_power * 1000}}
+        )
+        logger.info(
+            "[MAIN] MQTT Event - discharge_power command to: %s",
+            mqtt_cmd["discharge_power"],
+        )
+
     if "duration" in mqtt_cmd:
         # Default to "02:00" if empty or None
         duration_string = mqtt_cmd.get("duration", "02:00") or "02:00"
@@ -962,6 +1018,19 @@ def mqtt_control_callback(mqtt_cmd):
         mode_value = mqtt_cmd.get("mode")
         if mode_value is None:
             mode_value = base_control.get_current_overall_state_number()
+        if int(mode_value) == 7 and not getattr(
+            inverter_interface, "supports_force_discharge", False
+        ):
+            logger.warning(
+                "[MAIN] MQTT Event - discharge to grid ignored: this inverter cannot"
+                " force a discharge"
+            )
+            return
+        if int(mode_value) == 7 and base_control.get_override_discharge_rate() <= 0:
+            # No power chosen yet: the battery's own limit, as the dialog offers.
+            base_control.set_override_discharge_rate(
+                config_manager.config["battery"]["max_charge_power_w"] / 1000
+            )
         # update the base control with the new charging state
         base_control.set_mode_override(int(mode_value))
         # update mqtt topics
@@ -1006,6 +1075,15 @@ def mqtt_control_callback(mqtt_cmd):
         )
         logger.info("[MAIN] MQTT Event - battery soc limit command: %s", mqtt_cmd)
 
+    for topic, start in LOAD_PROFILE_SELECTS.items():
+        key = topic.replace("/", "_")
+        if key in mqtt_cmd:
+            try:
+                load_profiles.activate(mqtt_cmd[key], start)
+                logger.info("[MAIN] MQTT Event - %s: %s", key, mqtt_cmd[key])
+            except (TypeError, ValueError) as exc:
+                logger.warning("[MAIN] MQTT Event - %s: %s", key, exc)
+
 
 # wait for the interfaces to initialize - depend on entries for pv_forecast
 init_time = 3 + 1 * len(config_manager.config["pv_forecast"])
@@ -1013,30 +1091,10 @@ logger.info("[Main] Waiting %s seconds for interfaces to initialize", init_time)
 with BOOT.step("settle", f"{init_time} s"):
     time.sleep(init_time)
 
-# After the base wait, poll until PV forecast data is actually populated.
-# The background thread fetches all PV sources SEQUENTIALLY, so with multiple
-# entries the total fetch time can exceed init_time (e.g. 4 sources × slow API
-# = 8 s while init_time = 7 s).  We give up to 30 extra seconds before giving
-# up and logging a warning so the first optimization run is not penalised.
-if config_manager.config["pv_forecast"]:
-    BOOT.begin("pv_wait")
-    _pv_poll_deadline = time.time() + 30
-    while (
-        not pv_interface.get_current_pv_forecast() and time.time() < _pv_poll_deadline
-    ):
-        time.sleep(1)
-    if pv_interface.get_current_pv_forecast():
-        logger.info("[Main] PV forecast ready after startup wait")
-        BOOT.finish("pv_wait")
-    else:
-        logger.warning(
-            "[Main] PV forecast not available after %d s startup wait; "
-            "first optimization run will proceed without PV data",
-            init_time + 30,
-        )
-        BOOT.fail("pv_wait", "no forecast data after the startup wait")
-else:
-    BOOT.skip("pv_wait", "no PV installations configured")
+# The PV forecast is not waited for here: its first fetch can take longer than any
+# fixed wait, and holding the start back kept the dashboard and the control loop
+# waiting with it. The optimization waits for its inputs itself (input_readiness),
+# and the dashboard says what it is waiting for.
 
 # Perform initial battery price calculation if enabled (blocking, synchronous)
 # This ensures the first optimization run has the correct battery price
@@ -1130,6 +1188,11 @@ def _deferred_inverter_initialization():
 # issue #362 reported. Set on every run of `create_optimize_request`.
 last_managed_forecast = {}
 
+# What the load profiles added to the last request, in Wh per slot, and the
+# household forecast they were added to, as average W per profile block.
+last_load_profile = []
+last_load_typical = {}
+
 
 # summarize all date
 def create_optimize_request(run_now=None):
@@ -1174,6 +1237,11 @@ def create_optimize_request(run_now=None):
     def get_ems_data():
 
         pv_prognose_wh = pv_interface.get_current_pv_forecast()
+        if not pv_prognose_wh and not pv_interface.has_forecast_source():
+            # No PV configured: plan with none, rather than send an empty series no
+            # backend accepts. A source that has simply not delivered yet never
+            # gets here - the run loop waits for it (input_readiness).
+            pv_prognose_wh = [0.0] * horizon_slots(time_frame_base)
         strompreis_euro_pro_wh = price_interface.get_current_prices()
         # Use dynamic feed-in prices from FeedInPriceInterface instead of
         # constant PriceInterface value
@@ -1185,6 +1253,10 @@ def create_optimize_request(run_now=None):
         )
         slots_per_hour = 3600 // time_frame_base
         gesamtlast = load_interface.get_load_profile(EOS_TGT_DURATION * slots_per_hour)
+        typical = load_profiles.block_averages(gesamtlast, time_frame_base, run_now)
+        gesamtlast, profile_wh = load_profiles.raise_profile(
+            gesamtlast, time_frame_base, run_now
+        )
         # Managed loads join the household profile here, and nowhere else. Applied
         # before the partial-slot scaling below so the in-progress slot is discounted
         # once, consistently, for base load and contributions alike.
@@ -1217,7 +1289,7 @@ def create_optimize_request(run_now=None):
             # optimizer run, decaying towards zero until the next provider fetch.
             pv_prognose_wh = list(pv_prognose_wh)
             gesamtlast = list(gesamtlast)
-            for ts in (pv_prognose_wh, gesamtlast):
+            for ts in (pv_prognose_wh, gesamtlast, profile_wh):
                 if ts and len(ts) > current_slot:
                     ts[current_slot] *= scale_factor
                     logger.debug(
@@ -1233,8 +1305,10 @@ def create_optimize_request(run_now=None):
                 if series and len(series) > current_slot:
                     series[current_slot] *= scale_factor
 
-        global last_managed_forecast  # pylint: disable=global-statement
+        global last_managed_forecast, last_load_profile, last_load_typical  # pylint: disable=global-statement
         last_managed_forecast = managed_forecast
+        last_load_profile = profile_wh
+        last_load_typical = typical
 
         return {
             "pv_prognose_wh": pv_prognose_wh,
@@ -1429,6 +1503,7 @@ def setting_control_data(
     dc_charge_demand_rel,
     discharge_allowed,
     dyn_override_active=None,
+    control_entry=None,
 ):
     """
     Process the optimized response from EOS and update the load interface.
@@ -1440,6 +1515,9 @@ def setting_control_data(
         dyn_override_active (bool | None): Dynamic PV>Load override state of the
             control entry the values were taken from. None falls back to the
             current slot's entry.
+        control_entry (dict | None): The control entry the values were taken from,
+            for the battery feed-in it carries. None falls back to the current
+            slot's entry.
     """
     # Safety check: Prevent AC charging if battery SoC exceeds maximum
     current_soc = battery_interface.get_current_soc()
@@ -1464,9 +1542,19 @@ def setting_control_data(
             )
             ac_charge_demand_rel = 0  # Override EOS decision for safety
 
+    # The state of charge and its floor first: whether the battery may feed in
+    # is decided from them as soon as the feed-in demand is set.
+    base_control.set_current_battery_soc(current_soc)
+    base_control.set_min_soc_floor(battery_interface.get_min_soc())
+    if control_entry is None:
+        control_entry = eos_interface.get_last_control_data()[0]
     base_control.set_current_ac_charge_demand(ac_charge_demand_rel)
     base_control.set_current_dc_charge_demand(dc_charge_demand_rel)
     base_control.set_current_discharge_allowed(bool(discharge_allowed))
+    base_control.set_current_discharge_to_grid_demand(
+        control_entry.get("discharge_to_grid_demand", 0),
+        control_entry.get("discharge_to_grid_export_demand", 0),
+    )
 
     # Set the dynamic override discharge allowed active flag from latest optimization data
     if dyn_override_active is None:
@@ -1492,6 +1580,9 @@ def setting_control_data(
             },
             "control/eos_discharge_allowed": {
                 "value": base_control.get_effective_discharge_allowed()
+            },
+            "control/eos_discharge_to_grid_demand": {
+                "value": base_control.get_current_discharge_to_grid_power()
             },
         }
     )
@@ -1519,6 +1610,15 @@ class OptimizationScheduler:
         __run_optimization_loop():
     """
 
+    #: What the dashboard shows until the first optimization response arrives.
+    FIRST_RUN_PLACEHOLDER = {
+        "status": "starting up",
+        "message": (
+            "The first request has been sent to EOS and is now waiting for "
+            "the completion of the first optimization run."
+        ),
+    }
+
     def __init__(self, update_interval):
         self.update_interval = update_interval
         # The managed-load records ride alongside the request they were sent with.
@@ -1535,16 +1635,7 @@ class OptimizationScheduler:
                 },
                 indent=4,
             ),
-            "response": json.dumps(
-                {
-                    "status": "starting up",
-                    "message": (
-                        "The first request has been sent to EOS and is now waiting for "
-                        "the completion of the first optimization run."
-                    ),
-                },
-                indent=4,
-            ),
+            "response": json.dumps(self.FIRST_RUN_PLACEHOLDER, indent=4),
         }
         self.current_state = {
             "request_state": None,
@@ -1554,6 +1645,14 @@ class OptimizationScheduler:
             "next_run": None,
         }
         self._update_thread_optimization_loop = None
+        # The wait for input series (see __inputs_ready): since when, whether it has
+        # been reported as a warning, and which short series were last reported.
+        self._input_wait = {
+            "since": None,
+            "warned": False,
+            "short": frozenset(),
+            "checked": (),
+        }
         self._stop_event = threading.Event()
         self._immediate_run_event = threading.Event()
         self._last_avg_runtime = 120  # Initialize with a default value
@@ -1561,6 +1660,7 @@ class OptimizationScheduler:
         self.__start_update_service_optimization_loop()
         self._update_thread_control_loop = None
         self._stop_event_control_loop = threading.Event()
+        self._control_loop_errors = LoopErrorLog(logger, "[OPTIMIZATION]")
         self.__start_update_service_control_loop()
         self._update_thread_data_loop = None
         self._stop_event_data_loop = threading.Event()
@@ -1647,16 +1747,24 @@ class OptimizationScheduler:
         """
         while not self._stop_event.is_set():
             try:
-                self.__run_optimization_loop()
+                ran = self.__run_optimization_loop()
 
-                # Calculate actual sleep time based on smart scheduling
                 loop_now = datetime.now(time_zone)
-                next_eval = eos_interface.calculate_next_run_time(
-                    loop_now,
-                    getattr(self, "_last_avg_runtime", 120),  # Use last known runtime
-                    self.update_interval,
-                )
-                actual_sleep_interval = max(10, (next_eval - loop_now).total_seconds())
+                if ran is False:
+                    # Waiting for an input: check again soon rather than at the next
+                    # scheduled run, which can be a whole refresh interval away.
+                    actual_sleep_interval = input_readiness.INPUT_RETRY_SECONDS
+                    next_eval = loop_now + timedelta(seconds=actual_sleep_interval)
+                else:
+                    # Calculate actual sleep time based on smart scheduling
+                    next_eval = eos_interface.calculate_next_run_time(
+                        loop_now,
+                        getattr(self, "_last_avg_runtime", 120),
+                        self.update_interval,
+                    )
+                    actual_sleep_interval = max(
+                        10, (next_eval - loop_now).total_seconds()
+                    )
                 self.__set_state_next_run(next_eval.astimezone(time_zone).isoformat())
                 mqtt_interface.update_publish_topics(
                     {
@@ -1702,6 +1810,104 @@ class OptimizationScheduler:
 
         # self.__start_update_service_optimization_loop()
 
+    def __inputs_ready(self):
+        """
+        Whether every input series is there; reports the wait when one is not.
+        """
+        missing = self.__missing_inputs()
+        if missing:
+            self.__wait_for_inputs(missing)
+            return False
+        if self._input_wait["since"] is not None:
+            logger.info(
+                "[OPTIMIZATION] Input data complete after %.0f s - optimizing",
+                (datetime.now(time_zone) - self._input_wait["since"]).total_seconds(),
+            )
+            if self.current_state["last_request_timestamp"] is None:
+                # The first request goes out now; the dashboard stops saying it waits.
+                self.last_request_response["response"] = json.dumps(
+                    self.FIRST_RUN_PLACEHOLDER, indent=4
+                )
+        self._input_wait["since"] = None
+        self._input_wait["warned"] = False
+        return True
+
+    def __missing_inputs(self):
+        """
+        The input series the optimization cannot run without, still empty.
+
+        Load and temperature always have a default and are not asked. The PV
+        forecast is asked only where a source can produce one; without PV the
+        request carries zeros (see get_ems_data). A series that is there but
+        shorter than the horizon is reported once and does not hold the run back.
+        """
+        series = {
+            "strompreis_euro_pro_wh": price_interface.get_current_prices(),
+            "einspeiseverguetung_euro_pro_wh": (
+                feed_in_price_interface.get_current_feedin_prices()
+            ),
+        }
+        if pv_interface.has_forecast_source():
+            series = {"pv_prognose_wh": pv_interface.get_current_pv_forecast(), **series}
+        self._input_wait["checked"] = tuple(series)
+        gaps = input_readiness.find_input_gaps(series, horizon_slots(time_frame_base))
+
+        short = frozenset(gap for gap in gaps if not gap.missing)
+        if short and short != self._input_wait["short"]:
+            logger.warning(
+                "[OPTIMIZATION] Shorter than the %d-slot horizon: %s",
+                horizon_slots(time_frame_base),
+                ", ".join(f"{gap.label} ({gap.have})" for gap in sorted(
+                    short, key=lambda gap: gap.key
+                )),
+            )
+        self._input_wait["short"] = short
+        return input_readiness.missing_inputs(gaps)
+
+    def __wait_for_inputs(self, missing):
+        """
+        Skip this run: report what is missing, to the log, MQTT and the dashboard.
+
+        No request is built and the control data stays as it is, so a waiting
+        run changes nothing the control loop acts on. Until the first request has
+        gone out, the response placeholder the dashboard overlay shows says what
+        the optimization is waiting for.
+        """
+        now = datetime.now(time_zone)
+        if self._input_wait["since"] is None:
+            self._input_wait["since"] = now
+        waited = (now - self._input_wait["since"]).total_seconds()
+        names = input_readiness.describe(missing)
+        if waited >= input_readiness.INPUT_WAIT_WARNING_SECONDS:
+            if not self._input_wait["warned"]:
+                logger.warning(
+                    "[OPTIMIZATION] Still no %s after %d min - no optimization until"
+                    " it is there; check the source's configuration and the log",
+                    names,
+                    waited // 60,
+                )
+                self._input_wait["warned"] = True
+        else:
+            logger.info(
+                "[OPTIMIZATION] Waiting for input data (%s) - next check in %d s",
+                names,
+                input_readiness.INPUT_RETRY_SECONDS,
+            )
+        self.current_state["request_state"] = input_readiness.STATE_WAITING
+        if self.current_state["last_request_timestamp"] is None:
+            self.last_request_response["response"] = json.dumps(
+                input_readiness.waiting_response(
+                    missing,
+                    checked=self._input_wait["checked"],
+                    since=self._input_wait["since"],
+                    now=now,
+                ),
+                indent=4,
+            )
+        mqtt_interface.update_publish_topics(
+            {"optimization/state": {"value": input_readiness.STATE_WAITING}}
+        )
+
     def __run_optimization_loop(self):
         """
         Executes the optimization process by creating an optimization request,
@@ -1715,6 +1921,9 @@ class OptimizationScheduler:
         5. Extracts control data from the response and, if no error is detected,
            applies the control settings and updates the control state.
         6. Calculates the time for the next optimization run and logs the sleep duration.
+        Returns False, before any of that, while an input series is still empty - the
+        caller then checks again after input_readiness.INPUT_RETRY_SECONDS - and True
+        once the run is done.
         Raises:
             Any exceptions raised during file operations, JSON serialization,
             or EOS interface communication will propagate to the caller.
@@ -1724,7 +1933,13 @@ class OptimizationScheduler:
             - The `config_manager.config` dictionary is expected to contain the
               necessary configuration values for "eos.timeout" and "refresh_time".
         """
+        # Before anything with a side effect - offering the managed loads below hands
+        # placements back. A source that has not delivered yet leaves its series
+        # empty, and no backend can plan with an empty series (#412).
+        if not self.__inputs_ready():
+            return False
         logger.info("[Main] start new run")
+
         # Contingent loads reach a solver that can place them as something to schedule,
         # beside the request rather than inside it: that dict is posted verbatim to an
         # EOS server, which validates what it is sent, and no other backend could use
@@ -1756,6 +1971,10 @@ class OptimizationScheduler:
         # The charging curve at today's battery temperature; None when it is disabled.
         # Only the built-in optimizer uses it - see get_pv_akku_data for the others.
         charge_curve = battery_interface.charge_curve_for_planning()
+        # Asked on every run: the display-only fallback can replace the inverter.
+        eos_interface.inverter_supports_force_discharge = bool(
+            getattr(inverter_interface, "supports_force_discharge", False)
+        )
         if managed_records is not None:
             optimized_response, avg_runtime = eos_interface.optimize(
                 json_optimize_input,
@@ -1817,6 +2036,7 @@ class OptimizationScheduler:
         # solver placed. Attached here, after the request went out, because it is ours
         # alone: an EOS server validates what it is posted and would reject the key.
         optimized_response["managed_load_forecast"] = last_managed_forecast
+        optimized_response["load_profile_forecast"] = last_load_profile
         self.last_request_response["response"] = json.dumps(
             optimized_response, indent=4
         )
@@ -1869,6 +2089,7 @@ class OptimizationScheduler:
                 evcc_interface.get_charging_mode()
             )
             # change_control_state() # -> moved to __run_control_loop
+        return True
 
     def __start_update_service_control_loop(self):
         """
@@ -1892,8 +2113,18 @@ class OptimizationScheduler:
         while not self._stop_event_control_loop.is_set():
             try:
                 self.__run_control_loop()
+                self._control_loop_errors.succeeded()
             except (requests.exceptions.RequestException, ValueError, KeyError) as e:
                 logger.error("[OPTIMIZATION] Error while running control loop: %s", e)
+            except Exception as e:  # pylint: disable=broad-exception-caught
+                # This thread is the only one that writes to the inverter. Anything
+                # it does not catch ends it for good while the optimizer goes on
+                # planning, and every later charge or discharge decision is then
+                # computed, logged and never applied. An inverter driver raising
+                # RuntimeError did exactly that, so a failed pass is logged - in
+                # full the first time, see LoopErrorLog - and the next one runs a
+                # second later.
+                self._control_loop_errors.failed(e)
             # Wait in one-second chunks so a stop is acted on at once: Event.wait()
             # returns the moment the event is set, where the time.sleep() this used
             # to call could not be woken and held the thread for the rest of it.
@@ -1974,7 +2205,7 @@ class OptimizationScheduler:
             )
             return
 
-        if error is not True:
+        if not error:
             # logger.debug(
             #     "[Main] Optimization fast control loop - current state: %s (Num: %s) "+
             #     "-> ac_charge_demand: %s, dc_charge_demand: %s, discharge_allowed: %s",
@@ -1991,6 +2222,7 @@ class OptimizationScheduler:
                 eos_interface.get_last_control_data()[last_control_selected_entry].get(
                     "dyn_override_active", False
                 ),
+                eos_interface.get_last_control_data()[last_control_selected_entry],
             )
             # get recent evcc states
             base_control.set_current_evcc_charging_state(
@@ -2138,6 +2370,9 @@ def change_control_state():
       with the specified AC charge demand.
     - MODE_AVOID_DISCHARGE (state 1): Sets the inverter to avoid discharge.
     - MODE_DISCHARGE_ALLOWED (state 2): Sets the inverter to allow discharge.
+    - MODE_DISCHARGE_TO_GRID (state 7): Makes the inverter discharge the battery at
+      the planned power, feeding what the house does not use into the grid. EVCC's
+      battery API has no such mode; there it allows discharge.
     - Uninitialized state (state < 0): Logs a warning indicating that the inverter
       mode is not initialized yet.
 
@@ -2208,6 +2443,7 @@ def change_control_state():
             "battery/pv_share": {"value": battery_interface.get_pv_share()},
             "battery/soc_min": {"value": battery_interface.get_min_soc()},
             "battery/soc_max": {"value": battery_interface.get_max_soc()},
+            **load_profile_topics(),
             "status": {"value": "online"},
         }
     )
@@ -2329,6 +2565,28 @@ def change_control_state():
                 current_overall_state_text,
                 tgt_ac_charge_power,
             )
+        # MODE_DISCHARGE_TO_GRID
+        elif current_overall_state == 7:
+            battery_max_w = config_manager.config["battery"]["max_charge_power_w"]
+            tgt_discharge_power = min(
+                base_control.get_current_discharge_to_grid_power(), battery_max_w
+            )
+            tgt_grid_export_power = min(
+                base_control.get_current_grid_export_power(), tgt_discharge_power
+            )
+            if inverter_fronius_en:
+                inverter_interface.set_mode_force_discharge(
+                    tgt_discharge_power, tgt_grid_export_power
+                )
+            elif inverter_evcc_en:
+                evcc_interface.set_external_battery_mode("discharge_allowed")
+            logger.info(
+                "[Main] Inverter mode set to %s with %s W, %s W of it to the grid"
+                " (_____vvvvv_____)",
+                current_overall_state_text,
+                tgt_discharge_power,
+                tgt_grid_export_power,
+            )
         elif current_overall_state < 0:
             # Only warn if we have an active inverter that needs initialization
             # Display-only mode (NullInverter) doesn't require initialization
@@ -2351,6 +2609,8 @@ def change_control_state():
 battery_interface.on_bat_max_changed = battery_state_callback
 evcc_interface.on_charging_state_change = charging_state_callback
 mqtt_interface.on_mqtt_command = mqtt_control_callback
+load_profiles.on_change = load_profiles_changed
+load_profiles_changed("profiles")  # the MQTT choices carry the profile names
 
 # web server
 #
@@ -2394,6 +2654,7 @@ hot_reload_adapter = HotReloadAdapter(
     optimization_interface=eos_interface,
     feed_in_price_interface=feed_in_price_interface,
     load_manager=load_manager,
+    load_profiles=load_profiles,
     config_provider=config_web.get_config,
 )
 # Wire the run trigger so hot-reload changes that affect optimizer behaviour
@@ -2514,6 +2775,17 @@ def get_controls():
             "override_end_time": base_control.get_override_active_and_endtime()[1],
             "dyn_override_discharge_allowed_enabled": eos_interface.dyn_override_discharge_allowed,
             "pv_battery_charge_control_enabled": eos_interface.pv_battery_charge_control_enabled,
+            # Battery feed-in (#249): the planned power now, whether it is switched
+            # on, and whether this inverter can deliver it.
+            "current_discharge_to_grid_power": (
+                base_control.get_current_discharge_to_grid_power()
+            ),
+            "battery_discharge_to_grid_enabled": bool(
+                getattr(eos_interface, "battery_discharge_to_grid", False)
+            ),
+            "inverter_supports_force_discharge": bool(
+                getattr(inverter_interface, "supports_force_discharge", False)
+            ),
             "dyn_override_discharge_allowed_active": eos_interface.get_last_control_data()[
                 0
             ].get(
@@ -2560,6 +2832,7 @@ def get_controls():
             "currency_minor_unit": currency_minor_unit,
         },
         "state": optimization_scheduler.get_current_state(),
+        "load_profiles": {**load_profiles.state(), "typical": last_load_typical},
         # Live day totals, so the header agrees with the PV auto-scaling overlay instead
         # of trailing it by up to one optimizer run.
         "pv_forecast": pv_forecast_totals,
@@ -2714,75 +2987,46 @@ def handle_mode_override():
     {
         "mode": <int>,             # -2 clears the override and returns control to the
                                    # optimizer; 0 = charge from grid, 1 = avoid
-                                   # discharge, 2 = discharge allowed
-        "duration": "<HH:MM>",     # how long the override holds, max 12:00
-        "grid_charge_power": <float>  # kW, capped at inverter.max_grid_charge_rate
+                                   # discharge, 2 = discharge allowed (4/5: the EVCC
+                                   # discharge modes, as the MQTT state select offers;
+                                   # 7 = discharge to grid, with discharge_power)
+        "duration": "<HH:MM>",     # how long the override holds, 00:01 to 12:00
+        "grid_charge_power": <float>, # kW, > 0 for mode 0; capped at the inverter's
+                                      # and the battery's limits when applied
+        "discharge_power": <float>    # optional; kW, > 0 for mode 7, capped at the
+                                      # battery's limit; mode 7 needs an inverter
+                                      # that can force a discharge
     }
+    The rules live in interfaces/override_request.py.
 
     Returns:
         {"status": "success", "message": "Mode override applied"} on success,
         {"error": <reason>} with status 400 otherwise.
     """
     try:
-        data = request.get_json()
-        if (
-            not data
-            or "mode" not in data
-            or "duration" not in data
-            or "grid_charge_power" not in data
-        ):
+        override, error = validate_mode_override(
+            request.get_json(silent=True),
+            supports_force_discharge=bool(
+                getattr(inverter_interface, "supports_force_discharge", False)
+            ),
+        )
+        if error:
             return Response(
-                json.dumps({"error": "Invalid payload"}),
+                json.dumps({"error": error}),
                 status=400,
                 content_type="application/json",
             )
-
-        mode = int(data["mode"])
-        duration_string = data["duration"]  # 00:00, 00:30, 01:00 ...
-        duration_hh = duration_string.split(":")[0]
-        duration_mm = duration_string.split(":")[1]
-        duration = int(duration_hh) * 60 + int(duration_mm)
-        grid_charge_power = float(data["grid_charge_power"])
-
-        # Validate mode and duration
-        if mode < -2 or mode > 2:
-            return Response(
-                json.dumps({"error": "Invalid mode value"}),
-                status=400,
-                content_type="application/json",
-            )
-        if duration <= 0 and duration <= 12 * 60:
-            return Response(
-                json.dumps(
-                    {
-                        "error": "Duration must be greater than 0 and less/ equal than 12 hours"
-                    }
-                ),
-                status=400,
-                content_type="application/json",
-            )
-        if (
-            grid_charge_power < 0.5
-            and grid_charge_power
-            <= config_manager.config["inverter"]["max_grid_charge_rate"] / 1000
-        ):
-            return Response(
-                json.dumps(
-                    {
-                        "error": "Grid charge power must be greater than 0"
-                        + " and less / equal than max grid charge rate"
-                    }
-                ),
-                status=400,
-                content_type="application/json",
-            )
+        mode = override["mode"]
+        duration = override["duration"]
+        grid_charge_power = override["grid_charge_power"]
 
         # Apply the override
+        base_control.set_override_discharge_rate(override["discharge_power"])
         base_control.set_override_charge_rate(grid_charge_power)
         base_control.set_override_duration(duration)
         base_control.set_mode_override(mode)
         change_control_state()
-        if mode == -1:
+        if mode == -2:
             logger.info("[Main] Mode override deactivated")
         else:
             logger.info(
@@ -2816,6 +3060,51 @@ def handle_mode_override():
             status=400,
             content_type="application/json",
         )
+
+
+def _json_answer(payload, status=200):
+    return Response(
+        json.dumps(payload), status=status, content_type="application/json"
+    )
+
+
+@app.route("/controls/load_profile", methods=["POST"])
+def handle_load_profile():
+    """
+    Switches a load profile on: {"profile": <name>, "start": "today"|"tomorrow",
+    "days": <1-7>}. An empty profile or "Standard" switches those days back.
+    """
+    payload = request.get_json(silent=True) or {}
+    try:
+        load_profiles.activate(
+            payload.get("profile"),
+            payload.get("start", "today"),
+            payload.get("days", 1),
+        )
+    except (TypeError, ValueError) as exc:
+        logger.warning("[MAIN] Load profile not switched: %s", exc)
+        return _json_answer({"error": "Invalid load profile request"}, 400)
+    return _json_answer({"status": "success", **load_profiles.state()})
+
+
+@app.route("/controls/load_profiles", methods=["POST"])
+def handle_load_profiles():
+    """
+    Saves the load profiles: {"profiles": [{"name": str, "blocks": [12 x W]}]}.
+    They are stored as the load.profiles setting, whose hot reload applies them.
+    """
+    try:
+        profiles = normalize_profiles((request.get_json(silent=True) or {})["profiles"])
+    except (KeyError, TypeError, ValueError) as exc:
+        logger.warning("[MAIN] Load profiles not saved: %s", exc)
+        return _json_answer({"error": "Invalid load profiles"}, 400)
+    if config_web.store is not None:
+        config_web.store.set("load.profiles", profiles)
+        config_web.rebuild_config()
+    else:
+        load_profiles.set_profiles(profiles)
+        optimization_scheduler.request_immediate_run()
+    return _json_answer({"status": "success", **load_profiles.state()})
 
 
 # The /logs family lives in web_routes.py so the boot server can serve it too:

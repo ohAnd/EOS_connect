@@ -52,6 +52,9 @@ class FroniusV2(BaseInverter):
     """Fronius GEN24 V2 inverter interface implementation."""
 
     supports_extended_monitoring_default = True
+    # A DISCHARGE_MIN rule makes the GEN24 discharge at least that power, covering
+    # the house first and feeding the rest into the grid.
+    supports_force_discharge = True
 
     def __init__(self, config):
         """Initialize the Fronius V2 interface."""
@@ -553,6 +556,40 @@ class FroniusV2(BaseInverter):
                 "Active": True,
                 "Power": int(chargerate),
                 "ScheduleType": "CHARGE_MIN",
+                "TimeTable": {"Start": "00:00", "End": "23:59"},
+                "Weekdays": {
+                    "Mon": True,
+                    "Tue": True,
+                    "Wed": True,
+                    "Thu": True,
+                    "Fri": True,
+                    "Sat": True,
+                    "Sun": True,
+                },
+            }
+        ]
+        return self.set_time_of_use(timeofuselist)
+
+    def set_mode_force_discharge(self, discharge_power_w, grid_export_w=None):
+        """Discharge the battery at *discharge_power_w*, the rest going to the grid.
+
+        One DISCHARGE_MIN rule: the GEN24 then discharges at least that power. The
+        value is the battery's whole planned power - house and export - because the
+        rule sits on the battery side; a house drawing more than planned is still
+        covered, up to the battery's limit. *grid_export_w* is not needed here.
+
+        The list replaces every rule on the inverter, so no DISCHARGE_MAX or
+        CHARGE_MIN of an earlier mode survives. Without a power there is nothing to
+        force, and discharge is simply allowed.
+        """
+        power = int(max(0, discharge_power_w or 0))
+        if power <= 0:
+            return self.set_mode_allow_discharge()
+        timeofuselist = [
+            {
+                "Active": True,
+                "Power": power,
+                "ScheduleType": "DISCHARGE_MIN",
                 "TimeTable": {"Start": "00:00", "End": "23:59"},
                 "Weekdays": {
                     "Mon": True,

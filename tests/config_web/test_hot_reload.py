@@ -1080,3 +1080,26 @@ class TestHotReloadLocalEVopt:
             "eos.local_evopt_charging_strategy", "charge_before_export", "none"
         )
         assert adapter.last_applied == []
+
+
+class TestHotReloadGridPermissions:
+    """The two grid permissions of the EVopt plans (#249) apply without a restart."""
+
+    @pytest.mark.parametrize(
+        "key, attr, old, new",
+        [
+            ("eos.battery_charge_from_grid", "battery_charge_from_grid", True, False),
+            ("eos.battery_discharge_to_grid", "battery_discharge_to_grid", False, True),
+        ],
+    )
+    def test_the_permission_reaches_the_interface_and_replans(
+        self, optimization_interface, key, attr, old, new
+    ):
+        trigger = MagicMock()
+        adapter = HotReloadAdapter(
+            optimization_interface=optimization_interface, on_run_trigger=trigger
+        )
+        adapter.on_config_changed(key, old, new)
+        assert getattr(optimization_interface, attr) is new
+        assert key in adapter.last_applied
+        trigger.assert_called_once()

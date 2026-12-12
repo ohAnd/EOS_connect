@@ -21,8 +21,10 @@ from datetime import datetime, timedelta
 
 try:  # running from src/ — src/ is on sys.path
     from timeseries_grid import local_midnight
+    from input_readiness import describe, empty_series_in_request
 except ImportError:  # imported as src.interfaces (tests)
     from ..timeseries_grid import local_midnight
+    from ..input_readiness import describe, empty_series_in_request
 
 from .optimization_backends.optimization_backend_eos import EOSBackend
 from .optimization_backends.optimization_backend_evopt import EVOptBackend
@@ -32,6 +34,17 @@ from .optimization_backends.optimization_backend_local_evopt import (
 )
 
 logger = logging.getLogger("__main__")
+
+#: How many seconds before a slot boundary the quarter-aligned run is timed to
+#: finish. Runtimes scatter around their average, so a run timed to finish on
+#: the boundary usually finished just after it: for that moment the previous
+#: run's entry applied and the inverter was written twice. Finished early, the
+#: running slot keeps its values (examine_response_to_control_data) and the new
+#: entry is ready on the boundary. Below the EOS backend's
+#: PLAN_AHEAD_MARGIN_SECONDS, so the run is still planned from the next hour.
+#: In a week of an EOS server setup, 4 of 1621 runs took more than 20 s longer
+#: than their average.
+ALIGNED_RUN_LEAD_SECONDS = 20
 
 
 def _shift_left(series, slots):
@@ -87,6 +100,13 @@ class OptimizationInterface:
         self.pv_battery_charge_control_enabled = config.get(
             "pv_battery_charge_control_enabled", False
         )
+        # What the EVopt plans may do with the grid (see apply_grid_permissions).
+        self.battery_charge_from_grid = config.get("battery_charge_from_grid", True)
+        self.battery_discharge_to_grid = config.get("battery_discharge_to_grid", False)
+        # Set by the scheduler before each run: the inverter can be replaced while
+        # the application runs (the display-only fallback), so it is asked anew.
+        self.inverter_supports_force_discharge = False
+        self._discharge_gate_warned = False
 
         # Store inverter limits for smart defaults (used if grid limits are 0/not set)
         self.inverter_max_grid_charge_rate_w = inverter_max_grid_charge_rate_w or 5000
@@ -188,8 +208,13 @@ class OptimizationInterface:
                 "ac_charge_demand": 0,
                 "dc_charge_demand": 0,
                 "discharge_allowed": False,
+                # The ac_charge convention (slot energy against the battery limit
+                # for an hour); 0 where the plan does not feed battery energy into
+                # the grid, and for the EOS backends.
+                "discharge_to_grid_demand": 0,
+                "discharge_to_grid_export_demand": 0,
                 "dyn_override_active": False,
-                "error": 0,
+                "error": False,
                 "hour": -1,
                 "slot": -1,
                 # None until the first optimization response; the control loop
@@ -201,8 +226,13 @@ class OptimizationInterface:
                 "ac_charge_demand": 0,
                 "dc_charge_demand": 0,
                 "discharge_allowed": False,
+                # The ac_charge convention (slot energy against the battery limit
+                # for an hour); 0 where the plan does not feed battery energy into
+                # the grid, and for the EOS backends.
+                "discharge_to_grid_demand": 0,
+                "discharge_to_grid_export_demand": 0,
                 "dyn_override_active": False,
-                "error": 0,
+                "error": False,
                 "hour": -1,
                 "slot": -1,
                 # None until the first optimization response; the control loop
@@ -280,6 +310,16 @@ class OptimizationInterface:
         """
         if timeout is None:
             timeout = self.timeout
+        # No backend may be handed an empty series: the EOS server rejects the
+        # request, EVopt plans with zeros - for the PV forecast a day without sun.
+        # The run loop waits for its inputs before it builds a request; this is the
+        # net for every other way a request could arrive here.
+        empty = empty_series_in_request(eos_request)
+        if empty:
+            logger.error(
+                "[OPTIMIZATION] Request not sent - no data for: %s", describe(empty)
+            )
+            return {"error": f"missing input data: {describe(empty)}"}, None
         self.last_eos_request = eos_request  # Store for dynamic override logic
         extra = {}
         if managed_loads is not None and self.schedules_managed_loads:
@@ -289,8 +329,39 @@ class OptimizationInterface:
             extra["charge_power_limit"] = charge_power_limit
         if run_now is not None:
             extra["now"] = run_now
+        self.apply_grid_permissions()
         eos_response, avg_runtime = self.backend.optimize(eos_request, timeout, **extra)
         return eos_response, avg_runtime
+
+    def apply_grid_permissions(self):
+        """
+        Hand the backend what its plan may do with the grid.
+
+        The EVopt backends plan grid charging and battery feed-in as separate
+        decisions; the EOS server plans battery feed-in on builds that can (see
+        ``supports_battery_feed_in``) and has no grid-charging switch.
+        Discharging into the grid reaches the plan only where the inverter can
+        force a discharge - elsewhere the plan would sell energy the battery never
+        delivers. A setting that cannot take effect is reported once.
+        """
+        if not hasattr(self.backend, "battery_discharge_to_grid"):
+            return
+        wanted = bool(getattr(self, "battery_discharge_to_grid", False))
+        supported = bool(getattr(self, "inverter_supports_force_discharge", False))
+        self.backend.battery_charge_from_grid = bool(
+            getattr(self, "battery_charge_from_grid", True)
+        )
+        self.backend.battery_discharge_to_grid = wanted and supported
+        if wanted and not supported:
+            if not getattr(self, "_discharge_gate_warned", False):
+                logger.warning(
+                    "[OPTIMIZATION] 'Discharge battery to grid' is on, but this"
+                    " inverter cannot force a discharge - the plan keeps the"
+                    " battery for the house"
+                )
+                self._discharge_gate_warned = True
+        else:
+            self._discharge_gate_warned = False
 
     def rebase_response(self, response, now=None):
         """
@@ -356,7 +427,16 @@ class OptimizationInterface:
         24 (or 25 after an autumn transition) is today's slot 0.
         """
         for container, keys in (
-            (response, ("ac_charge", "dc_charge", "discharge_allowed")),
+            (
+                response,
+                (
+                    "ac_charge",
+                    "dc_charge",
+                    "discharge_allowed",
+                    "discharge_to_grid",
+                    "discharge_to_grid_export",
+                ),
+            ),
             (response.get("eauto_obj"), ("charge_array", "discharge_array")),
             (response.get("managed_loads"), None),
             ((self.last_eos_request or {}).get("ems"), None),
@@ -411,6 +491,8 @@ class OptimizationInterface:
             ("ac_charge", previous["ac_charge_demand"]),
             ("dc_charge", previous["dc_charge_demand"]),
             ("discharge_allowed", int(bool(previous["discharge_allowed"]))),
+            ("discharge_to_grid", previous["discharge_to_grid_demand"]),
+            ("discharge_to_grid_export", previous["discharge_to_grid_export_demand"]),
         ):
             series = optimized_response_in.get(key)
             if isinstance(series, list) and 0 <= slot < len(series):
@@ -557,6 +639,28 @@ class OptimizationInterface:
                 current_step_time.strftime("%Y-%m-%d %H:%M"),
                 dc_charge_demand_relative * 100,
             )
+        # Battery feed-in (EVopt backends only): read like the others, 0 where the
+        # response has no such series.
+        for key, field in (
+            ("discharge_to_grid", "discharge_to_grid_demand"),
+            ("discharge_to_grid_export", "discharge_to_grid_export_demand"),
+        ):
+            series = optimized_response_in.get(key)
+            if not isinstance(series, list):
+                series = []
+            for entry, step in ((0, current_step), (1, next_step)):
+                self.last_control_data[entry][field] = (
+                    float(series[step]) if 0 <= step < len(series) else 0
+                )
+        if self.last_control_data[0]["discharge_to_grid_demand"]:
+            logger.info(
+                "[OPTIMIZATION] Discharge to grid for current step %s (%s): %.1f%%"
+                " of the discharge limit (export %.1f%%)",
+                current_step,
+                current_step_time.strftime("%Y-%m-%d %H:%M"),
+                self.last_control_data[0]["discharge_to_grid_demand"] * 100,
+                self.last_control_data[0]["discharge_to_grid_export_demand"] * 100,
+            )
         if "discharge_allowed" in optimized_response_in:
             discharge_allowed_arr = optimized_response_in["discharge_allowed"]
             self.last_control_data[0]["discharge_allowed"] = discharge_allowed_arr[
@@ -589,6 +693,11 @@ class OptimizationInterface:
                     ems_data = self.last_eos_request.get("ems", {})
                     pv_prognose = ems_data.get("pv_prognose_wh", [])
                     gesamtlast = ems_data.get("gesamtlast", [])
+                    managed_schedules = optimized_response_in.get(
+                        "managed_loads", {}
+                    )
+                    if not isinstance(managed_schedules, dict):
+                        managed_schedules = {}
 
                     if pv_prognose and gesamtlast:
                         # Check all slots for potential overrides
@@ -600,7 +709,15 @@ class OptimizationInterface:
                             )
                         ):
                             pv_forecast = pv_prognose[slot_idx]
-                            load_forecast = gesamtlast[slot_idx]
+                            # The optimizer schedules these separately from
+                            # gesamtlast, so include them when checking for PV surplus.
+                            managed_draw = sum(
+                                float(schedule[slot_idx] or 0)
+                                for schedule in managed_schedules.values()
+                                if isinstance(schedule, list)
+                                and slot_idx < len(schedule)
+                            )
+                            load_forecast = gesamtlast[slot_idx] + managed_draw
 
                             # Override applies if: PV > Load AND optimizer said no discharge
                             # BUT NOT if AC charging is requested (grid charging takes precedence)
@@ -627,6 +744,7 @@ class OptimizationInterface:
                                     logger.info(
                                         "[OPTIMIZATION] Dynamic PV>Load override ACTIVATED for "
                                         "step %s (%s): PV=%.0f Wh > Load=%.0f Wh "
+                                        "(managed loads %.0f Wh) "
                                         "- discharge allowed overridden to TRUE",
                                         slot_idx,
                                         (
@@ -637,8 +755,9 @@ class OptimizationInterface:
                                         ).strftime("%Y-%m-%d %H:%M"),
                                         pv_forecast,
                                         load_forecast,
+                                        managed_draw,
                                     )
-                except (KeyError, IndexError, TypeError) as e:
+                except (KeyError, IndexError, TypeError, ValueError) as e:
                     logger.warning(
                         "[OPTIMIZATION] Error calculating dynamic override array: %s",
                         str(e),
@@ -686,8 +805,10 @@ class OptimizationInterface:
             logger.error("[OPTIMIZATION] No control data in optimized response")
             response_error = True
 
-        self.last_control_data[0]["error"] = int(response_error)
-        self.last_control_data[1]["error"] = int(response_error)
+        # A bool, as the control loop tests it: stored as int(True) it read 1, which
+        # `is not True` let through, and a failed run was applied as 0/0/False.
+        self.last_control_data[0]["error"] = bool(response_error)
+        self.last_control_data[1]["error"] = bool(response_error)
         # The slot label is what the fast control loop matches against; "hour"
         # stays as a wall-clock mirror for anything external still reading it.
         next_step_time = (
@@ -817,13 +938,14 @@ class OptimizationInterface:
 
         next_quarter += timedelta(minutes=minutes_to_add)
 
-        quarter_aligned_start = next_quarter - timedelta(seconds=avg_runtime)
+        run_ahead = timedelta(seconds=avg_runtime + ALIGNED_RUN_LEAD_SECONDS)
+        quarter_aligned_start = next_quarter - run_ahead
 
         # **BUG FIX**: Check if quarter_aligned_start is in the past
         if quarter_aligned_start <= current_time:
             # Move to the next quarter-hour
             next_quarter += timedelta(minutes=15)
-            quarter_aligned_start = next_quarter - timedelta(seconds=avg_runtime)
+            quarter_aligned_start = next_quarter - run_ahead
             logger.debug(
                 "[OPTIMIZATION] Quarter start was in past, moved to next: %s",
                 next_quarter.strftime("%H:%M:%S"),
@@ -838,7 +960,7 @@ class OptimizationInterface:
             quarter_aligned_start - current_time
         ).total_seconds() < absolute_min_seconds:
             next_quarter += timedelta(minutes=15)
-            quarter_aligned_start = next_quarter - timedelta(seconds=avg_runtime)
+            quarter_aligned_start = next_quarter - run_ahead
             logger.debug(
                 "[OPTIMIZATION] Quarter too close, moved to next: %s",
                 next_quarter.strftime("%H:%M:%S"),
@@ -875,7 +997,9 @@ class OptimizationInterface:
         logger.info(
             "[OPTIMIZATION] Quarter-hour aligned run: start %s, finish at %s",
             quarter_aligned_start.strftime("%H:%M:%S"),
-            next_quarter.strftime("%H:%M:%S"),
+            (next_quarter - timedelta(seconds=ALIGNED_RUN_LEAD_SECONDS)).strftime(
+                "%H:%M:%S"
+            ),
         )
         return quarter_aligned_start
 

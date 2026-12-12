@@ -98,11 +98,37 @@ _DEFAULT_RESTORE_MIN_SOC_PCT = 5.0
 # register 2901 is a stored setting, not a volatile setpoint.
 _MIN_SOC_REFRESH_INTERVAL_S = 60.0
 
+# Register 2900 is a state machine the GX device runs, not a plain setting. Inside
+# each group below it moves on its own - 10 becomes 11 when the SoC falls to the
+# minimum and 10 again once the battery is above it - so the value read back before a
+# force charge is rarely the value that holds after one. Restoring it verbatim wrote
+# 11 into a freshly charged system, read 10 back and raised. What can be restored is
+# the group: the first member is the value to write, any member is a valid readback.
+_BATTERYLIFE_STATE_REG = Reg.SETTINGS_Settings_CGwacs_BatteryLife_State
+_BATTERYLIFE_STATE_GROUPS = (
+    (1, 2, 3, 4, 5, 6, 7, 8),  # BatteryLife enabled
+    (9,),  # keep batteries charged
+    # 0 is "unused, BatteryLife disabled": a GX that reports it is in the same group,
+    # so it is restored as 10 and read back without a warning.
+    (10, 11, 12, 0),  # BatteryLife disabled
+)
+
+
+def _batterylife_state_group(state: int) -> tuple[int, ...]:
+    """The states the GX device may show after *state* has been restored."""
+    for group in _BATTERYLIFE_STATE_GROUPS:
+        if state in group:
+            return group
+    return (state,)
+
 
 class VictronInverter(BaseInverter):
     """Victron inverter interface implementation."""
 
     supports_extended_monitoring_default = False
+    # A negative VE.Bus setpoint in external control makes the Multi discharge the
+    # battery into its AC input - the grid side.
+    supports_force_discharge = True
     max_grid_charge_rate: int | None
     max_pv_charge_rate: int | None
 
@@ -1121,6 +1147,69 @@ class VictronInverter(BaseInverter):
             setpoint_w,
         )
 
+    def set_mode_force_discharge(self, discharge_power_w, grid_export_w=None):
+        """
+        Discharge the battery into the grid at about *grid_export_w* (3-phase).
+
+        Same path as the forced charge - ESS external control and the VE.Bus
+        per-phase AcPowerSetpoints, kept alive every second - with a negative
+        setpoint. The setpoint sits at the Multi's AC input, the grid side, so it
+        takes the export share; loads on AC-out keep being supplied from the
+        battery on top of it. Without an export share the battery's whole planned
+        power is used. Nothing to export allows discharge instead.
+
+        The registers are int16: a negative setpoint goes out as its two's
+        complement, which is what the Modbus word carries.
+        """
+        power = grid_export_w if grid_export_w is not None else discharge_power_w
+        power = float(power or 0)
+        if power <= 0:
+            logger.info("[VictronModbus] Force discharge without power - allow discharge")
+            return self.set_mode_allow_discharge()
+
+        # A min_soc hold must not outlive the switch to discharging
+        if self._min_soc_override_active:
+            self._restore_min_soc()
+
+        self.save_ess_state(unit=100)
+
+        reg = Reg.SETTINGS_Settings_Cgwacs_Hub4Mode
+        rdef = REGISTERS[reg]
+        logger.info(
+            "[VictronModbus] Setting ESS Mode to External Control: %s=%d @ %d (%s)",
+            reg.name,
+            3,
+            rdef.address,
+            rdef.description,
+        )
+        self.write_register_verified(reg, 3, retries=8, delay_s=0.2)
+
+        per_phase_w = min(int(math.ceil(power / 3.0)), 32768)
+        setpoint_w = -per_phase_w  # negative = discharge / feed in
+        word = setpoint_w & 0xFFFF
+        targets = {
+            Reg.VEBUS_Hub4_L1_AcPowerSetpoint_37: word,
+            Reg.VEBUS_Hub4_L2_AcPowerSetpoint_40: word,
+            Reg.VEBUS_Hub4_L3_AcPowerSetpoint_41: word,
+        }
+        for r, v in targets.items():
+            rd = REGISTERS[r]
+            logger.info(
+                "[VictronModbus] VE.Bus ID %d (%s) -> %dW", rd.address, r.name, setpoint_w
+            )
+            self.write_holding_registers(unit=227, address=rd.address, values=v)
+
+        self.start_vebus_keepalive(targets, interval_s=1.0, unit=227)
+
+        logger.info(
+            "[VictronModbus] Force discharge active: total=%dW, per_phase=%dW"
+            " (setpoint=%dW each)",
+            int(power),
+            per_phase_w,
+            setpoint_w,
+        )
+        return True
+
     def save_ess_state(self, unit: int = 100, overwrite: bool = False) -> None:
         """
         Save current ESS state (Hub4Mode + BatteryLife) only once by default.
@@ -1203,6 +1292,10 @@ class VictronInverter(BaseInverter):
 
             val = int(state[reg])
             rdef = REGISTERS[reg]
+            accepted = None
+            if reg is _BATTERYLIFE_STATE_REG:
+                accepted = _batterylife_state_group(val)
+                val = accepted[0]
 
             logger.info(
                 "[VictronModbus] Restoring %s=%d @ %d (%s)",
@@ -1211,9 +1304,51 @@ class VictronInverter(BaseInverter):
                 rdef.address,
                 rdef.description,
             )
-            self.write_register_verified(reg, val, retries=retries, delay_s=delay_s)
+            if accepted is None:
+                self.write_register_verified(reg, val, retries=retries, delay_s=delay_s)
+            else:
+                self._write_batterylife_state(val, accepted, retries, delay_s)
 
         logger.info("[VictronModbus] ESS state restored")
+
+    def _write_batterylife_state(
+        self, value: int, accepted: tuple[int, ...], retries: int, delay_s: float
+    ) -> None:
+        """Write the BatteryLife state and accept any state of the same group.
+
+        Hub4Mode is already back by the time this runs, so the system is in normal
+        ESS operation whatever happens here. A readback outside the group is
+        therefore logged and not raised: nothing the caller could do about it is
+        worth leaving the inverter without further commands.
+        """
+        reg = _BATTERYLIFE_STATE_REG
+        res = self.write_register(unit=self.unit_id, reg=reg, value=value)
+        if hasattr(res, "isError") and res.isError():
+            logger.warning("[VictronModbus] Write failed for %s", reg.name)
+            return
+
+        last = None
+        for attempt in range(retries):
+            time.sleep(delay_s)
+            last = self._read_reg_value(reg)
+            if last in accepted:
+                logger.info(
+                    "[VictronModbus] Verified write %s=%s (reads %s) after %d attempt(s)",
+                    reg.name,
+                    value,
+                    last,
+                    attempt + 1,
+                )
+                return
+
+        logger.warning(
+            "[VictronModbus] %s reads %s after writing %s (expected one of %s)"
+            " - leaving it as the GX device set it",
+            reg.name,
+            last,
+            value,
+            list(accepted),
+        )
 
     def connect_inverter(self):
         """Connect to Victron Modbus device."""
@@ -1617,6 +1752,12 @@ class VictronInverter(BaseInverter):
         # Vorher gespeicherten ESS Zustand wiederherstellen (Hub4Mode + BatteryLife)
         # Fallbacks sind in restore_ess_state() drin, falls nie gespeichert wurde
         logger.info("[VictronModbus] Restoring ESS state before shutdown...")
+        # A running keepalive would go on writing its setpoint - a forced charge or
+        # discharge - over the restore; stop it and zero the setpoints first.
+        try:
+            self.stop_vebus_keepalive(write_zero=True)
+        except Exception as e:  # pylint: disable=broad-exception-caught
+            logger.warning("[VictronModbus] Could not stop the VE.Bus keepalive: %s", e)
         if self.avoid_discharge_method == AVOID_DISCHARGE_MIN_SOC:
             try:
                 self._restore_min_soc()
