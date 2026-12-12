@@ -286,6 +286,31 @@ def _clean_site_location(site_location):
     return (lat, lon)
 
 
+def evcc_solar_forecast(state):
+    """The solar forecast series and EVCC's scale from an ``/api/state`` document.
+
+    EVCC publishes two shapes. Up to now ``forecast.solar`` is an object that
+    holds the series under ``timeseries`` next to ``scale`` and the day totals.
+    evcc-io/evcc#36875 makes ``forecast.solar`` the series itself and moves
+    ``scale`` and the day totals to ``forecast.solarDetails``. Both are read, so
+    the forecast keeps working whichever EVCC version answers.
+
+    Returns:
+        ``(series, scale)``: the raw series as EVCC sent it (``[]`` when absent)
+        and the scale, ``"unknown"`` when EVCC sent none.
+    """
+    forecast = (state or {}).get("forecast") or {}
+    solar = forecast.get("solar")
+    if isinstance(solar, list):
+        details = forecast.get("solarDetails") or {}
+        series = solar
+    else:
+        details = solar if isinstance(solar, dict) else {}
+        series = details.get("timeseries") or []
+    scale = details.get("scale", "unknown") if isinstance(details, dict) else "unknown"
+    return series, scale
+
+
 def wants_temperature_forecast(eos_config, also_needed=False):
     """
     True when an outside-temperature curve should be fetched.
@@ -3163,10 +3188,7 @@ class PvInterface:
             """
             response = requests.get(url, timeout=5)
             response.raise_for_status()
-            data = response.json()
-            solar_forecast_all = data.get("forecast", {}).get("solar", {})
-            solar_forecast = solar_forecast_all.get("timeseries", [])
-            solar_forecast_scale = solar_forecast_all.get("scale", "unknown")
+            solar_forecast, solar_forecast_scale = evcc_solar_forecast(response.json())
             logger.debug(
                 "[PV-IF] EVCC API solar forecast received (%d entries, scale: %s)",
                 len(solar_forecast),
