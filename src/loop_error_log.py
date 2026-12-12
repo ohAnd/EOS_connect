@@ -1,8 +1,9 @@
 """
 Logging for a loop that keeps running through its errors.
 
-The control loop runs every second. When a pass fails for a lasting reason - the
-inverter offline, a register it refuses - a full traceback every second buries
+The background loops - control every second, data every 15 seconds, optimization at
+each run - catch every error and go on. When a pass fails for a lasting reason - the
+inverter offline, a register it refuses - a full traceback on every pass buries
 everything else in the log. This logs the traceback once per distinct error, a
 short reminder while the same error goes on, and one line when a pass succeeds again.
 """
@@ -15,9 +16,18 @@ REPEAT_INTERVAL_S = 600.0
 class LoopErrorLog:
     """Tracks the error of one loop and decides how much of it to log."""
 
-    def __init__(self, logger, prefix, repeat_interval_s=REPEAT_INTERVAL_S, clock=None):
+    def __init__(
+        self,
+        logger,
+        prefix,
+        loop_name,
+        *,
+        repeat_interval_s=REPEAT_INTERVAL_S,
+        clock=None,
+    ):
         self._logger = logger
-        self._prefix = prefix
+        # The log prefix, and the loop as the messages name it
+        self._names = (prefix, loop_name)
         self._repeat_interval_s = repeat_interval_s
         self._clock = clock or time.monotonic
         self._error = None
@@ -33,16 +43,17 @@ class LoopErrorLog:
             self._count = 1
             self._logged_at = now
             self._logger.exception(
-                "%s Unexpected error while running control loop - continuing",
-                self._prefix,
+                "%s Unexpected error while running %s - continuing",
+                *self._names,
             )
             return
         self._count += 1
         if now - self._logged_at >= self._repeat_interval_s:
             self._logged_at = now
             self._logger.error(
-                "%s Control loop still failing after %d passes: %s",
-                self._prefix,
+                "%s %s still failing after %d passes: %s",
+                self._names[0],
+                self._names[1].capitalize(),
                 self._count,
                 signature,
             )
@@ -52,8 +63,9 @@ class LoopErrorLog:
         if self._error is None:
             return
         self._logger.info(
-            "%s Control loop running again after %d failed pass(es)",
-            self._prefix,
+            "%s %s running again after %d failed pass(es)",
+            self._names[0],
+            self._names[1].capitalize(),
             self._count,
         )
         self._error = None
