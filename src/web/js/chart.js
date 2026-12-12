@@ -4,6 +4,9 @@
  * Extracted from legacy index.html
  */
 
+// localStorage: the profile key the user hid the Load Profile band for.
+const LOAD_PROFILE_BAND_HIDDEN = 'eos_load_profile_band_hidden';
+
 class ChartManager {
     constructor() {
         this.chartInstance = null;
@@ -175,11 +178,11 @@ class ChartManager {
         const forecastWh = ChartManager.managedLoadTotals(
             data_response["managed_load_forecast"], slot, length, timeFrameBase
         );
-        // What the load margin added to gesamtlast: out of the Load bar, into its own band.
-        const marginWh = align(data_response["load_margin_forecast"]);
-        const margin = marginWh.some(value => value > 0) ? marginWh : [];
+        // What a load profile added to gesamtlast: out of the Load bar, into its own band.
+        const profileWh = align(data_response["load_profile_forecast"]);
+        const loadProfile = profileWh.some(value => value > 0) ? profileWh : [];
         const load = household.map((value, i) =>
-            Math.max(0, value - (appliance[i] || 0) - (forecastWh[i] || 0) - (margin[i] || 0))
+            Math.max(0, value - (appliance[i] || 0) - (forecastWh[i] || 0) - (loadProfile[i] || 0))
         );
         // The band: what the solver placed plus what the forecast carries.
         const managed = ChartManager.managedLoadTotals(
@@ -248,7 +251,7 @@ class ChartManager {
             load,
             appliance: appliance.slice(0, length),
             managed,
-            margin,
+            loadProfile,
             pv: align(data_request["ems"]["pv_prognose_wh"]),
             pvChargeFlags,
             grid,
@@ -289,7 +292,7 @@ class ChartManager {
             load: fold(series.load, Slots.SUM),
             appliance: fold(series.appliance, Slots.SUM),
             managed: fold(series.managed, Slots.SUM),
-            margin: fold(series.margin, Slots.SUM),
+            loadProfile: fold(series.loadProfile, Slots.SUM),
             pv: fold(series.pv, Slots.SUM),
             pvChargeFlags: fold(series.pvChargeFlags, Slots.ANY),
             grid: fold(series.grid, Slots.SUM),
@@ -330,7 +333,7 @@ class ChartManager {
         // Empty rather than a zero line when there is nothing, so the legend entry
         // does not imply a load.
         datasets[13].data = kWh(series.managed);
-        datasets[14].data = kWh(series.margin);
+        datasets[14].data = kWh(series.loadProfile);
 
         datasets[2].data = kWh(series.pv);
         if (series.pvChargeFlags) {
@@ -383,6 +386,36 @@ class ChartManager {
         this.chartInstance.options.scales.y1.title.text = `Price (${unit})`;
     }
 
+    /** The profiles on today and tomorrow, as one key: "" when both are Standard. */
+    static loadProfileKey(state) {
+        return [...new Set([state?.today, state?.tomorrow].filter(Boolean))].sort().join('|');
+    }
+
+    /**
+     * The Load Profile band shows by itself when a profile is switched on. A user who
+     * hides it keeps it hidden - across reloads too - until the profiles change again.
+     */
+    syncLoadProfileBand(state) {
+        const key = ChartManager.loadProfileKey(state);
+        if (key !== this.loadProfileKey) {
+            const seen = this.loadProfileKey !== undefined;
+            this.loadProfileKey = key;
+            if (key) {
+                if (seen) {
+                    localStorage.removeItem(LOAD_PROFILE_BAND_HIDDEN);
+                }
+                const hidden = localStorage.getItem(LOAD_PROFILE_BAND_HIDDEN) === key;
+                this.chartInstance.setDatasetVisibility(14, !hidden);
+            }
+        }
+    }
+
+    /** After a profile was switched on: show the band, even for the same profile again. */
+    revealLoadProfileBand() {
+        localStorage.removeItem(LOAD_PROFILE_BAND_HIDDEN);
+        this.loadProfileKey = undefined;
+    }
+
     /**
      * Update existing chart with new data
      */
@@ -397,6 +430,7 @@ class ChartManager {
         this.applySeries(
             ViewResolution.get("chart") === "hour" ? ChartManager.foldSeriesToHours(series) : series
         );
+        this.syncLoadProfileBand(data_controls?.load_profiles);
         this.chartInstance.update('none'); // Update without animation
     }
 
@@ -429,7 +463,7 @@ class ChartManager {
                     // reads far too low. Appended rather than placed next to Load because
                     // forty-odd datasets[N] references index past it.
                     { label: 'Managed Loads', data: [], backgroundColor: 'rgba(57, 135, 229, 0.35)', borderColor: 'rgba(57, 135, 229, 1)', borderWidth: 1, stack: 'load' },
-                    { label: 'Load Margin', data: [], backgroundColor: 'rgba(75, 192, 192, 0.5)', borderColor: 'rgba(75, 192, 192, 1)', borderWidth: 1, stack: 'load' }
+                    { label: 'Load Profile', data: [], backgroundColor: 'rgba(75, 192, 192, 0.5)', borderColor: 'rgba(75, 192, 192, 1)', borderWidth: 1, stack: 'load' }
                 ]
             },
             options: {
@@ -443,7 +477,17 @@ class ChartManager {
                     x: { grid: { color: 'rgb(54, 54, 54)' }, ticks: { color: 'lightgray', font: { size: 10 } } }
                 },
                 plugins: {
-                    legend: { display: !isMobile(), labels: { color: 'lightgray', filter: item => {
+                    legend: { display: !isMobile(), onClick: (event, item, legend) => {
+                        Chart.defaults.plugins.legend.onClick.call(legend, event, item, legend);
+                        if (item.datasetIndex === 14) {
+                            if (legend.chart.isDatasetVisible(14)) {
+                                localStorage.removeItem(LOAD_PROFILE_BAND_HIDDEN);
+                            } else if (this.loadProfileKey) {
+                                localStorage.setItem(LOAD_PROFILE_BAND_HIDDEN, this.loadProfileKey);
+                            }
+                        }
+                    }, labels: { color: 'lightgray', filter: item => {
+                        if (item.datasetIndex === 14 && !this.loadProfileKey) return false;
                         if (item.text === 'PV Charge Planned') return false;
                         if (item.text === 'Dynamic Discharge Allowed (PV > Load)' &&
                             !(data_controls?.current_states?.dyn_override_discharge_allowed_enabled)) return false;
@@ -473,7 +517,7 @@ class ChartManager {
                                     return `${label}: ${value} kWh`;
                                 else if (label === 'Home Appliance')
                                     return `${label}: ${value} kWh`;
-                                else if (label === 'Managed Loads' || label === 'Load Margin')
+                                else if (label === 'Managed Loads' || label === 'Load Profile')
                                     return `${label}: ${value} kWh`;
                                 else if (label === 'PV forecast') {
                                     // Dark amber bar = PV may charge the battery (dc_charge=1)
@@ -511,6 +555,7 @@ class ChartManager {
         // Set global reference for legacy compatibility
         chartInstance = this.chartInstance;
 
+        this.loadProfileKey = undefined; // a new chart: the band follows the stored choice
         this.updateChart(data_request, data_response, data_controls, priceInfo); // Feed the content immediately after creation
     }
 

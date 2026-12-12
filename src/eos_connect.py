@@ -41,7 +41,7 @@ from interfaces.optimization_backends.optimization_backend_eos_genetic import (
     supports_genetic_optimize,
 )
 from interfaces.load_interface import LoadInterface
-from interfaces.load_margin import LoadMargin
+from interfaces.load_profiles import LoadProfiles, STANDARD, normalize_profiles
 from interfaces.battery_interface import BatteryInterface
 from interfaces.evcc_interface import EvccInterface
 from interfaces.price_interface import PriceInterface
@@ -420,8 +420,17 @@ load_interface = interface_factory.create_load_interface(
     places_additional_load=eos_interface.places_home_appliance,
 )
 
-load_margin = LoadMargin(
-    time_zone, config_manager.config.get("load", {}).get("margin_percent", 0)
+# The days a load profile is switched on are state, not settings: they are kept
+# under an internal key, so they survive a restart but stay out of the settings page.
+LOAD_PROFILE_DAYS_KEY = "_load_profile_days"
+load_profiles = LoadProfiles(
+    time_zone,
+    config_manager.config.get("load", {}).get("profiles"),
+    days=(
+        config_web.store.get(LOAD_PROFILE_DAYS_KEY, {})
+        if config_web.store is not None
+        else {}
+    ),
 )
 
 # Configured and ignored is the worst of the three states, so it gets said out loud
@@ -904,20 +913,32 @@ def battery_state_callback():
     change_control_state()
 
 
-def load_margin_topics():
-    """The load margin and load boosts as MQTT topic values."""
-    state = load_margin.state()
+LOAD_PROFILE_SELECTS = {"load/profile_today": "today", "load/profile_tomorrow": "tomorrow"}
+
+
+def load_profile_topics():
+    """The load profiles active today and tomorrow as MQTT topic values."""
+    state = load_profiles.state()
     return {
-        "load/margin": {"value": state["percent"]},
-        "load/boost": {"value": state["boost_tomorrow_percent"]},
-        "load/boost_today": {"value": state["boost_today_percent"]},
+        topic: {"value": state[day] or STANDARD}
+        for topic, day in LOAD_PROFILE_SELECTS.items()
     }
 
 
-def load_margin_changed():
-    """Publishes the load margin and plans again with it."""
-    mqtt_interface.update_publish_topics(load_margin_topics())
-    optimization_scheduler.request_immediate_run()
+def load_profiles_changed(what):
+    """
+    Keeps the rest in step with the load profiles. New days are stored, published
+    and planned with; new profiles change the MQTT choices - the hot reload that
+    brought them plans again on its own.
+    """
+    if what == "days":
+        if config_web.store is not None:
+            config_web.store.set(LOAD_PROFILE_DAYS_KEY, load_profiles.stored_days())
+        optimization_scheduler.request_immediate_run()
+    else:
+        for topic in LOAD_PROFILE_SELECTS:
+            mqtt_interface.update_options(topic, [STANDARD, *load_profiles.names()])
+    mqtt_interface.update_publish_topics(load_profile_topics())
 
 
 def mqtt_control_callback(mqtt_cmd):
@@ -1046,17 +1067,14 @@ def mqtt_control_callback(mqtt_cmd):
         )
         logger.info("[MAIN] MQTT Event - battery soc limit command: %s", mqtt_cmd)
 
-    for key, setter in (
-        ("load_margin", load_margin.set_percent),
-        ("load_boost", load_margin.set_boost),
-    ):
+    for topic, start in LOAD_PROFILE_SELECTS.items():
+        key = topic.replace("/", "_")
         if key in mqtt_cmd:
             try:
-                setter(mqtt_cmd[key])
-            except (TypeError, ValueError):
-                logger.warning("[MAIN] MQTT Event - invalid %s: %s", key, mqtt_cmd)
-                continue
-            load_margin_changed()
+                load_profiles.activate(mqtt_cmd[key], start)
+                logger.info("[MAIN] MQTT Event - %s: %s", key, mqtt_cmd[key])
+            except (TypeError, ValueError) as exc:
+                logger.warning("[MAIN] MQTT Event - %s: %s", key, exc)
 
 
 # wait for the interfaces to initialize - depend on entries for pv_forecast
@@ -1162,8 +1180,10 @@ def _deferred_inverter_initialization():
 # issue #362 reported. Set on every run of `create_optimize_request`.
 last_managed_forecast = {}
 
-# What the load margin added to the last request, in Wh per slot.
-last_load_margin = []
+# What the load profiles added to the last request, in Wh per slot, and the
+# household forecast they were added to, as average W per profile block.
+last_load_profile = []
+last_load_typical = {}
 
 
 # summarize all date
@@ -1225,7 +1245,8 @@ def create_optimize_request(run_now=None):
         )
         slots_per_hour = 3600 // time_frame_base
         gesamtlast = load_interface.get_load_profile(EOS_TGT_DURATION * slots_per_hour)
-        gesamtlast, margin_wh = load_margin.raise_profile(
+        typical = load_profiles.block_averages(gesamtlast, time_frame_base, run_now)
+        gesamtlast, profile_wh = load_profiles.raise_profile(
             gesamtlast, time_frame_base, run_now
         )
         # Managed loads join the household profile here, and nowhere else. Applied
@@ -1260,7 +1281,7 @@ def create_optimize_request(run_now=None):
             # optimizer run, decaying towards zero until the next provider fetch.
             pv_prognose_wh = list(pv_prognose_wh)
             gesamtlast = list(gesamtlast)
-            for ts in (pv_prognose_wh, gesamtlast, margin_wh):
+            for ts in (pv_prognose_wh, gesamtlast, profile_wh):
                 if ts and len(ts) > current_slot:
                     ts[current_slot] *= scale_factor
                     logger.debug(
@@ -1276,9 +1297,10 @@ def create_optimize_request(run_now=None):
                 if series and len(series) > current_slot:
                     series[current_slot] *= scale_factor
 
-        global last_managed_forecast, last_load_margin  # pylint: disable=global-statement
+        global last_managed_forecast, last_load_profile, last_load_typical  # pylint: disable=global-statement
         last_managed_forecast = managed_forecast
-        last_load_margin = margin_wh
+        last_load_profile = profile_wh
+        last_load_typical = typical
 
         return {
             "pv_prognose_wh": pv_prognose_wh,
@@ -1999,7 +2021,7 @@ class OptimizationScheduler:
         # solver placed. Attached here, after the request went out, because it is ours
         # alone: an EOS server validates what it is posted and would reject the key.
         optimized_response["managed_load_forecast"] = last_managed_forecast
-        optimized_response["load_margin_forecast"] = last_load_margin
+        optimized_response["load_profile_forecast"] = last_load_profile
         self.last_request_response["response"] = json.dumps(
             optimized_response, indent=4
         )
@@ -2396,7 +2418,7 @@ def change_control_state():
             "battery/pv_share": {"value": battery_interface.get_pv_share()},
             "battery/soc_min": {"value": battery_interface.get_min_soc()},
             "battery/soc_max": {"value": battery_interface.get_max_soc()},
-            **load_margin_topics(),
+            **load_profile_topics(),
             "status": {"value": "online"},
         }
     )
@@ -2560,6 +2582,8 @@ def change_control_state():
 battery_interface.on_bat_max_changed = battery_state_callback
 evcc_interface.on_charging_state_change = charging_state_callback
 mqtt_interface.on_mqtt_command = mqtt_control_callback
+load_profiles.on_change = load_profiles_changed
+load_profiles_changed("profiles")  # the MQTT choices carry the profile names
 
 # web server
 #
@@ -2603,7 +2627,7 @@ hot_reload_adapter = HotReloadAdapter(
     optimization_interface=eos_interface,
     feed_in_price_interface=feed_in_price_interface,
     load_manager=load_manager,
-    load_margin=load_margin,
+    load_profiles=load_profiles,
     config_provider=config_web.get_config,
 )
 # Wire the run trigger so hot-reload changes that affect optimizer behaviour
@@ -2781,7 +2805,7 @@ def get_controls():
             "currency_minor_unit": currency_minor_unit,
         },
         "state": optimization_scheduler.get_current_state(),
-        "load_margin": load_margin.state(),
+        "load_profiles": {**load_profiles.state(), "typical": last_load_typical},
         # Live day totals, so the header agrees with the PV auto-scaling overlay instead
         # of trailing it by up to one optimizer run.
         "pv_forecast": pv_forecast_totals,
@@ -3011,24 +3035,49 @@ def handle_mode_override():
         )
 
 
-@app.route("/controls/load_boost", methods=["POST"])
-def handle_load_boost():
+def _json_answer(payload, status=200):
+    return Response(
+        json.dumps(payload), status=status, content_type="application/json"
+    )
+
+
+@app.route("/controls/load_profile", methods=["POST"])
+def handle_load_profile():
     """
-    Sets the load boost for tomorrow: {"percent": <0-50>}. It raises tomorrow's
-    load forecast; 0 clears every boost.
+    Switches a load profile on: {"profile": <name>, "start": "today"|"tomorrow",
+    "days": <1-7>}. An empty profile or "Standard" switches those days back.
+    """
+    payload = request.get_json(silent=True) or {}
+    try:
+        load_profiles.activate(
+            payload.get("profile"),
+            payload.get("start", "today"),
+            payload.get("days", 1),
+        )
+    except (TypeError, ValueError) as exc:
+        logger.warning("[MAIN] Load profile not switched: %s", exc)
+        return _json_answer({"error": "Invalid load profile request"}, 400)
+    return _json_answer({"status": "success", **load_profiles.state()})
+
+
+@app.route("/controls/load_profiles", methods=["POST"])
+def handle_load_profiles():
+    """
+    Saves the load profiles: {"profiles": [{"name": str, "blocks": [12 x W]}]}.
+    They are stored as the load.profiles setting, whose hot reload applies them.
     """
     try:
-        load_margin.set_boost((request.get_json(silent=True) or {})["percent"])
-    except (KeyError, TypeError, ValueError):
-        return Response(
-            json.dumps({"error": "Invalid payload"}),
-            status=400,
-            content_type="application/json",
-        )
-    load_margin_changed()
-    return Response(
-        json.dumps({"status": "success"}), content_type="application/json"
-    )
+        profiles = normalize_profiles((request.get_json(silent=True) or {})["profiles"])
+    except (KeyError, TypeError, ValueError) as exc:
+        logger.warning("[MAIN] Load profiles not saved: %s", exc)
+        return _json_answer({"error": "Invalid load profiles"}, 400)
+    if config_web.store is not None:
+        config_web.store.set("load.profiles", profiles)
+        config_web.rebuild_config()
+    else:
+        load_profiles.set_profiles(profiles)
+        optimization_scheduler.request_immediate_run()
+    return _json_answer({"status": "success", **load_profiles.state()})
 
 
 # The /logs family lives in web_routes.py so the boot server can serve it too:

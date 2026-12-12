@@ -397,7 +397,7 @@ class ControlsManager {
 
                 </div>
 
-                ${ControlsManager.loadBoostSection()}
+                ${ControlsManager.loadProfileSection()}
 
                 ${overrideActive ? `
                     <!-- Back to Automatic Section -->
@@ -601,54 +601,31 @@ class ControlsManager {
     }
 
     /**
-     * The Load Boost section of the override menu
+     * The Load Profile section of the override menu: what is on, and the way to the
+     * Load Profile overlay, where profiles are switched and edited.
      */
-    static loadBoostSection() {
-        const state = (typeof data_controls !== 'undefined' && data_controls?.load_margin) || {};
-        const today = state.boost_today_percent || 0;
-        const active = state.boost_tomorrow_percent || (today ? null : 0);
-        const hint = "Raises tomorrow's load forecast" + (today ? ` · Today: +${today} %` : '');
-        const buttons = [0, 10, 25, 50].map(percent => `
-            <button id="load_boost_${percent}" onclick="controlsManager.handleLoadBoost(${percent})"
-                style="padding: 12px 22px; font-size: 1.1em; min-width: 90px; color: #4bc0c0; border: 2px solid #4bc0c0; border-radius: 10px; cursor: pointer; background-color: ${percent === active ? 'rgba(75, 192, 192, 0.3)' : 'rgba(58, 58, 58, 0.8)'};">
-                ${percent ? `+${percent} %` : 'Off'}
-            </button>`).join('');
+    static loadProfileSection() {
+        const state = (typeof data_controls !== 'undefined' && data_controls?.load_profiles) || {};
+        const escape = text => String(text).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+        const today = escape(state.today || 'Standard');
+        const tomorrow = escape(state.tomorrow || 'Standard');
         return `
-            <div style="background-color: rgba(0,0,0,0.3); border-radius: 8px; padding: 25px; margin-bottom: 20px; border-left: 4px solid #4bc0c0;">
-                <div style="font-size: 1.2em; font-weight: bold; color: #4bc0c0;">
-                    <i class="fas fa-arrow-trend-up" style="margin-right: 10px;"></i>Load Boost
+            <div style="background-color: rgba(0,0,0,0.3); border-radius: 8px; padding: 25px; margin-bottom: 20px; border-left: 4px solid lightgray;">
+                <div style="font-size: 1.2em; font-weight: bold; color: lightgray;">
+                    <i class="fas fa-house-signal" style="margin-right: 10px;"></i>Load Profile
                 </div>
-                <div id="load_boost_hint" style="font-size: 0.9em; color: #888; margin: 5px 0 15px;">${hint}</div>
-                <div style="display: flex; justify-content: center; gap: 15px; flex-wrap: wrap;">${buttons}</div>
-                <div id="load_boost_help" style="font-size: 0.85em; color: #888; margin-top: 15px;">
-                    For a day with more consumption than usual: the optimizer plans tomorrow with a
-                    higher load forecast and charges more while electricity is cheap. Off ends every boost.
+                <div id="override_load_profile_state" style="font-size: 0.9em; color: #888; margin: 5px 0 15px;">Today: ${today} · Tomorrow: ${tomorrow}</div>
+                <div style="display: flex; justify-content: center;">
+                    <button id="override_load_profile_open" onclick="loadProfilesManager.open()"
+                        style="padding: 12px 22px; font-size: 1.1em; color: white; border: 2px solid lightgray; border-radius: 10px; cursor: pointer; background-color: rgba(58, 58, 58, 0.8);">
+                        Choose or edit a profile
+                    </button>
+                </div>
+                <div style="font-size: 0.85em; color: #888; margin-top: 15px;">
+                    For a day with more consumption than usual: a profile adds load at the hours
+                    it happens, and the optimizer plans the battery and the grid for it.
                 </div>
             </div>`;
-    }
-
-    /**
-     * Set the load boost and close the override menu
-     */
-    async handleLoadBoost(percent) {
-        try {
-            const response = await fetch('controls/load_boost', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ percent })
-            });
-            if (!response.ok) {
-                throw new Error(`Error ${response.status}`);
-            }
-            this.showToast(percent ? `Load boost +${percent} % for tomorrow` : 'Load boost off', 'info', 3000);
-            closeFullScreenOverlay(250);
-            if (typeof init === 'function') {
-                setTimeout(init, 1500);
-            }
-        } catch (error) {
-            console.error('[ControlsManager] Error setting load boost:', error);
-            this.showToast('Failed to set load boost: ' + error.message, 'error', 4000);
-        }
     }
 
     /**
@@ -740,6 +717,9 @@ class ControlsManager {
         this.updateModeIcon(inverterModeNum, overrideActive, controlsData.battery.max_charge_power_dyn, isEVCCActive ? false : dynOverrideActive);
 
         this.updateManagedLoads(controlsData.managed_loads);
+        if (typeof loadProfilesManager !== 'undefined' && loadProfilesManager) {
+            loadProfilesManager.updateStatus(controlsData.load_profiles);
+        }
 
         // Show experimental banner if optimization source is ??? (t.b.d.) - was introduced in early phase of evopt
         if (controlsData.used_optimization_source === "tbd") {

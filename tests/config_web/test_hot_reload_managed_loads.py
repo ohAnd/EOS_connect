@@ -11,7 +11,7 @@ from src.config_web.hot_reload import HotReloadAdapter
 from src.config_web.merger import build_merged_config
 from src.config_web.schema import ConfigSchema
 from src.config_web.store import ConfigStore
-from src.interfaces.load_margin import LoadMargin
+from src.interfaces.load_profiles import DEFAULT_PROFILES, LoadProfiles
 from src.loads.manager import ManagedLoadManager
 
 BERLIN = ZoneInfo("Europe/Berlin")
@@ -188,23 +188,33 @@ def test_a_saved_target_temperature_reaches_the_running_model(live_save):
     assert manager.instance("pool").config["target_temp"] == 31.0
 
 
-def test_the_load_margin_is_hot_reloadable_and_plans_again():
-    margin = LoadMargin(BERLIN)
+def test_the_load_profiles_are_hot_reloadable_and_plan_again():
+    profiles = LoadProfiles(BERLIN)
     runs = []
-    adapter = HotReloadAdapter(load_margin=margin, on_run_trigger=lambda: runs.append(1))
+    adapter = HotReloadAdapter(
+        load_profiles=profiles, on_run_trigger=lambda: runs.append(1)
+    )
+    party = [{"name": "Party", "blocks": [0] * 9 + [800] * 3}]
 
-    adapter.on_config_changed("load.margin_percent", 0, 15)
-    assert (margin.percent, adapter.last_applied, runs) == (
-        15, ["load.margin_percent"], [1],
+    adapter.on_config_changed("load.profiles", DEFAULT_PROFILES, party)
+    assert (profiles.profiles, adapter.last_applied, runs) == (
+        party, ["load.profiles"], [1],
     )
 
-    adapter.on_config_changed("load.margin_percent", 15, "lots")
-    assert (margin.percent, adapter.last_applied, runs) == (15, [], [1])
+    # The settings page may hand the JSON field over as text.
+    adapter.on_config_changed("load.profiles", party, json.dumps(DEFAULT_PROFILES))
+    assert profiles.profiles == DEFAULT_PROFILES and runs == [1, 1]
 
-    HotReloadAdapter().on_config_changed("load.margin_percent", 0, 15)
+    adapter.on_config_changed("load.profiles", DEFAULT_PROFILES, [{"name": "x"}])
+    adapter.on_config_changed("load.profiles", DEFAULT_PROFILES, "{not json")
+    assert (profiles.profiles, adapter.last_applied, runs) == (
+        DEFAULT_PROFILES, [], [1, 1],
+    )
+
+    HotReloadAdapter().on_config_changed("load.profiles", [], party)
 
 
-def test_the_load_margin_field_is_bounded_and_hot_reloadable():
-    field = ConfigSchema().get("load.margin_percent")
-    assert field.validation == {"min": 0, "max": 50}
-    assert field.hot_reload is True and field.default == 0
+def test_the_load_profiles_field_is_hot_reloadable_json():
+    field = ConfigSchema().get("load.profiles")
+    assert (field.field_type, field.hot_reload) == ("json", True)
+    assert ConfigSchema().get("load.margin_percent") is None
