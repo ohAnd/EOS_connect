@@ -31,6 +31,7 @@ from interface_factory import InterfaceFactory
 from constants import CURRENCY_SYMBOL_MAP, CURRENCY_MINOR_UNIT_MAP
 from timeseries_grid import horizon_slots, local_midnight
 import input_readiness
+from loop_error_log import LoopErrorLog
 from interfaces.base_control import (
     BaseControl,
     calculate_tgt_dc_charge_power,
@@ -1646,6 +1647,7 @@ class OptimizationScheduler:
         self.__start_update_service_optimization_loop()
         self._update_thread_control_loop = None
         self._stop_event_control_loop = threading.Event()
+        self._control_loop_errors = LoopErrorLog(logger, "[OPTIMIZATION]")
         self.__start_update_service_control_loop()
         self._update_thread_data_loop = None
         self._stop_event_data_loop = threading.Event()
@@ -2098,8 +2100,18 @@ class OptimizationScheduler:
         while not self._stop_event_control_loop.is_set():
             try:
                 self.__run_control_loop()
+                self._control_loop_errors.succeeded()
             except (requests.exceptions.RequestException, ValueError, KeyError) as e:
                 logger.error("[OPTIMIZATION] Error while running control loop: %s", e)
+            except Exception as e:  # pylint: disable=broad-exception-caught
+                # This thread is the only one that writes to the inverter. Anything
+                # it does not catch ends it for good while the optimizer goes on
+                # planning, and every later charge or discharge decision is then
+                # computed, logged and never applied. An inverter driver raising
+                # RuntimeError did exactly that, so a failed pass is logged - in
+                # full the first time, see LoopErrorLog - and the next one runs a
+                # second later.
+                self._control_loop_errors.failed(e)
             # Wait in one-second chunks so a stop is acted on at once: Event.wait()
             # returns the moment the event is set, where the time.sleep() this used
             # to call could not be woken and held the thread for the rest of it.
