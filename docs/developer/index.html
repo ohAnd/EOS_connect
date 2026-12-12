@@ -77,7 +77,11 @@
                             <code>BOOT</code> (<code>src/boot_state.py</code>) as it goes, which is what
                             <code>/api/boot/status</code> serves.</li>
                         <li><strong>Start the scheduler.</strong> <code>OptimizationScheduler</code> spawns
-                            its three daemon threads.</li>
+                            its three daemon threads: optimization, control and data. Nothing restarts a
+                            thread that ends, so each loop catches every error and runs its next pass;
+                            <code>LoopErrorLog</code> (<code>src/loop_error_log.py</code>) logs the
+                            traceback once per distinct error, a reminder every ten minutes while it
+                            lasts, and one line when a pass succeeds again.</li>
                         <li><strong>Hand over.</strong> Once the last <code>@app.route</code> has run,
                             <code>boot_gate.target</code> is set to the real Flask app and
                             <code>BOOT.set_ready()</code> is called. The main thread then waits on

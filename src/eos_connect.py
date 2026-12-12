@@ -1644,13 +1644,19 @@ class OptimizationScheduler:
         self._immediate_run_event = threading.Event()
         self._last_avg_runtime = 120  # Initialize with a default value
         self._last_dyn_override_array = []  # Initialize override array for chart
+        self._optimization_loop_errors = LoopErrorLog(
+            logger, "[OPTIMIZATION]", "optimization loop"
+        )
         self.__start_update_service_optimization_loop()
         self._update_thread_control_loop = None
         self._stop_event_control_loop = threading.Event()
-        self._control_loop_errors = LoopErrorLog(logger, "[OPTIMIZATION]")
+        self._control_loop_errors = LoopErrorLog(
+            logger, "[OPTIMIZATION]", "control loop"
+        )
         self.__start_update_service_control_loop()
         self._update_thread_data_loop = None
         self._stop_event_data_loop = threading.Event()
+        self._data_loop_errors = LoopErrorLog(logger, "[OPTIMIZATION]", "data loop")
         self.__start_update_service_data_loop()
 
     def get_last_managed_loads(self):
@@ -1735,6 +1741,7 @@ class OptimizationScheduler:
         while not self._stop_event.is_set():
             try:
                 ran = self.__run_optimization_loop()
+                self._optimization_loop_errors.succeeded()
 
                 loop_now = datetime.now(time_zone)
                 if ran is False:
@@ -1775,6 +1782,12 @@ class OptimizationScheduler:
 
             except (requests.exceptions.RequestException, ValueError, KeyError) as e:
                 logger.error("[OPTIMIZATION] Error while updating state: %s", e)
+                actual_sleep_interval = self.update_interval  # Fallback on error
+            except Exception as e:  # pylint: disable=broad-exception-caught
+                # Like the control loop: an error this thread does not catch ends
+                # it, and no plan is made again until a restart. EOS 0.4 answering
+                # start_solution null did that (#430).
+                self._optimization_loop_errors.failed(e)
                 actual_sleep_interval = self.update_interval  # Fallback on error
 
             # Use the calculated sleep interval instead of fixed interval
@@ -2247,10 +2260,14 @@ class OptimizationScheduler:
         while not self._stop_event_data_loop.is_set():
             try:
                 self.__run_data_loop()
+                self._data_loop_errors.succeeded()
             except (requests.exceptions.RequestException, ValueError, KeyError) as e:
                 logger.error(
                     "[OPTIMIZATION] Error while running data control loop: %s", e
                 )
+            except Exception as e:  # pylint: disable=broad-exception-caught
+                # Like the control loop: an error this thread does not catch ends it.
+                self._data_loop_errors.failed(e)
             # Wait in one-second chunks so a stop is acted on at once: Event.wait()
             # returns the moment the event is set, where the time.sleep() this used
             # to call could not be woken and held the thread for the rest of it.

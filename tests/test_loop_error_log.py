@@ -31,7 +31,11 @@ def clock():
 @pytest.fixture
 def errors(clock):
     return LoopErrorLog(
-        logging.getLogger("test.loop"), "[TEST]", repeat_interval_s=600, clock=clock
+        logging.getLogger("test.loop"),
+        "[TEST]",
+        "control loop",
+        repeat_interval_s=600,
+        clock=clock,
     )
 
 
@@ -112,4 +116,23 @@ def test_after_recovery_the_same_failure_is_logged_in_full_again(errors, caplog)
         True,
         False,
         True,
+    ]
+
+
+def test_the_messages_name_the_loop(clock, caplog):
+    errors = LoopErrorLog(
+        logging.getLogger("test.loop"),
+        "[TEST]",
+        "optimization loop",
+        repeat_interval_s=0,
+        clock=clock,
+    )
+    with caplog.at_level(logging.INFO, logger="test.loop"):
+        _fail(errors, RuntimeError("boom"))
+        _fail(errors, RuntimeError("boom"))
+        errors.succeeded()
+    assert [message for _, message, _ in _records(caplog)] == [
+        "[TEST] Unexpected error while running optimization loop - continuing",
+        "[TEST] Optimization loop still failing after 2 passes: RuntimeError: boom",
+        "[TEST] Optimization loop running again after 2 failed pass(es)",
     ]
