@@ -41,8 +41,9 @@ import time
 import threading
 
 from ..base_inverter import BaseInverter  # pylint: disable=relative-beyond-top-level
+from ..state_source import fetch_remote_state_details
 
-from .ccgx_registers_all import Reg, REGISTERS, RegisterDef
+from .ccgx_registers_all import Reg, REGISTERS, RegisterDef, decode_int16
 
 # pylint: disable=duplicate-code
 
@@ -60,7 +61,26 @@ except ImportError as e:
 
 AVOID_DISCHARGE_EXTERNAL_CONTROL = "external_control"
 AVOID_DISCHARGE_MIN_SOC = "min_soc"
-AVOID_DISCHARGE_METHODS = (AVOID_DISCHARGE_EXTERNAL_CONTROL, AVOID_DISCHARGE_MIN_SOC)
+AVOID_DISCHARGE_PV_PRIORITY = "pv_priority"
+_HUB4_MODE = Reg.SETTINGS_Settings_Cgwacs_Hub4Mode
+_EXTERNAL_CONTROL_MODE = 3
+_VE_BUS_SETPOINTS = (
+    Reg.VEBUS_Hub4_L1_AcPowerSetpoint_37,
+    Reg.VEBUS_Hub4_L2_AcPowerSetpoint_40,
+    Reg.VEBUS_Hub4_L3_AcPowerSetpoint_41,
+)
+_AC_OUT_LOADS = (
+    Reg.SYSTEM_Ac_ConsumptionOnOutput_L1_Power,
+    Reg.SYSTEM_Ac_ConsumptionOnOutput_L2_Power,
+    Reg.SYSTEM_Ac_ConsumptionOnOutput_L3_Power,
+)
+_DRY_RUN_MAX_BATTERY_DISCHARGE_W = 50
+_DRY_RUN_INTERVAL_S = 10.0
+AVOID_DISCHARGE_METHODS = (
+    AVOID_DISCHARGE_EXTERNAL_CONTROL,
+    AVOID_DISCHARGE_MIN_SOC,
+    AVOID_DISCHARGE_PV_PRIORITY,
+)
 
 # Register 2901 carries the ESS minimum SoC in tenths of a percent. Victron's
 # scalefactor divides (value = raw / 10), while RegisterDef.decode() multiplies,
@@ -118,6 +138,11 @@ class VictronInverter(BaseInverter):
 
         # --- Configuration values ---
 
+        self.pv_priority_dry_run = bool(config.get("victron_pv_priority_dry_run", False))
+        self._dry_run_hold = False
+        self.write_blocked = self.pv_priority_dry_run or bool(
+            config.get("victron_write_lock", False)
+        )
         self.initialize()
 
         self._vebus_keepalive_thread: threading.Thread | None = None
@@ -127,14 +152,18 @@ class VictronInverter(BaseInverter):
 
         # welche Regs zyklisch geschrieben werden + ihre aktuellen Zielwerte (W)
         self._vebus_targets: dict[Reg, int] = {}
+        self._vebus_target_reader = None
         self._vebus_interval_s: float = 1.0  # 500ms
 
         # ESS state management
         self._saved_ess_state: dict[Reg, int] | None = None
+        self._pv_priority_restore_pending = False
         # True while "avoid discharge" holds the battery via a raised ESS min SoC
         self._min_soc_override_active: bool = False
         # The minimum this hold has written, so the refresh only ever ratchets up
         self._min_soc_target: float | None = None
+        # Last valid GX minimum SoC, for planning through a failed read.
+        self._last_gx_min_soc_pct: float | None = None
         self._min_soc_refresh_thread: threading.Thread | None = None
         self._min_soc_refresh_stop = threading.Event()
         # One modbus session, two writers: the refresh thread and whichever mode
@@ -143,8 +172,35 @@ class VictronInverter(BaseInverter):
         # because the hold takes the lock and then raises the minimum under it.
         self._min_soc_lock = threading.RLock()
 
+        if self.write_blocked:
+            logger.info("[VictronModbus] Victron register writes are disabled")
+        # Checked once here: a bad setting must not stop the inverter from starting.
+        self._pv_priority_error: str | None = None
+        if (
+            self.pv_priority_dry_run
+            or self.avoid_discharge_method == AVOID_DISCHARGE_PV_PRIORITY
+        ):
+            try:
+                self._house_load_limits()
+            except ValueError as exc:
+                self._pv_priority_error = str(exc)
+                logger.error("[VictronModbus] PV priority disabled: %s", exc)
+        if self.pv_priority_dry_run and self._pv_priority_error:
+            logger.error("[VictronModbus] PV priority dry run not started")
+        elif self.pv_priority_dry_run:
+            logger.info("[VictronModbus] PV priority dry run enabled (read-only)")
+            self.start_vebus_keepalive(
+                dict.fromkeys(_VE_BUS_SETPOINTS, 0),
+                interval_s=_DRY_RUN_INTERVAL_S,
+                target_reader=self._pv_priority_reader(_VE_BUS_SETPOINTS),
+            )
+
     def start_vebus_keepalive(
-        self, targets: dict[Reg, int], interval_s: float = 1.0, unit: int = 227
+        self,
+        targets: dict[Reg, int],
+        interval_s: float = 1.0,
+        unit: int = 227,
+        target_reader=None,
     ):
         """Start or update a VE.Bus keepalive thread that cyclically writes setpoints."""
 
@@ -156,6 +212,7 @@ class VictronInverter(BaseInverter):
         # targets/interval immer aktualisieren
         with self._vebus_keepalive_lock:
             self._vebus_targets = {k: int(v) for k, v in targets.items()}
+            self._vebus_target_reader = target_reader
             self._vebus_interval_s = interval_s
             self._vebus_keepalive_unit = int(unit)
 
@@ -172,22 +229,56 @@ class VictronInverter(BaseInverter):
             return
 
         # ensure stop flag is cleared before starting
-        self._vebus_keepalive_stop.clear()
+        stop = threading.Event()
+        self._vebus_keepalive_stop = stop
 
         def _loop():
             logger.info("[VictronModbus] VE.Bus keepalive loop entered")
-            while not self._vebus_keepalive_stop.is_set():
+            failed_cycles = 0
+            previous_reader = None
+            while not stop.is_set():
                 with self._vebus_keepalive_lock:
                     snapshot = dict(self._vebus_targets)
+                    expected_registers = snapshot.keys()
                     interval = float(self._vebus_interval_s)
                     u = int(self._vebus_keepalive_unit)
+                    reader = self._vebus_target_reader
 
+                if reader is not previous_reader:
+                    failed_cycles = 0
+                    previous_reader = reader
+                if reader is not None:
+                    try:
+                        snapshot = reader()
+                    except Exception as exc:  # pylint: disable=broad-exception-caught
+                        logger.warning(
+                            "[VictronModbus] PV priority sample failed: %s", exc
+                        )
+                        snapshot = {}
+                    with self._vebus_keepalive_lock:
+                        if reader is not self._vebus_target_reader:
+                            continue
+
+                if stop.is_set():
+                    break
+
+                if self.write_blocked:
+                    stop.wait(timeout=interval)
+                    continue
+
+                cycle_failed = reader is not None and snapshot.keys() != expected_registers
                 for reg, watts in snapshot.items():
                     try:
                         rdef = REGISTERS[reg]
-                        self.write_holding_registers(
+                        response = self.write_holding_registers(
                             unit=u, address=rdef.address, values=int(watts)
                         )
+                        if reader is not None and (
+                            response is None
+                            or response is False
+                            or (hasattr(response, "isError") and response.isError())
+                        ):
+                            raise RuntimeError("Modbus did not acknowledge the setpoint")
                         # logger.info(
                         #   "[VictronModbus] VE.Bus keepalive write: unit=%d "
                         #   "reg=%s addr=%d value=%dW",
@@ -197,6 +288,7 @@ class VictronInverter(BaseInverter):
                         # int(watts),
                         # )
                     except Exception as e:  # pylint: disable=broad-exception-caught
+                        cycle_failed = True
                         logger.warning(
                             "[VictronModbus] VE.Bus keepalive write failed for %s (unit %d): %s",
                             getattr(reg, "name", str(reg)),
@@ -204,11 +296,25 @@ class VictronInverter(BaseInverter):
                             e,
                         )
 
-                    if self._vebus_keepalive_stop.is_set():
+                    if stop.is_set():
+                        break
+
+                if reader is not None:
+                    failed_cycles = failed_cycles + 1 if cycle_failed else 0
+                    if failed_cycles >= 3:
+                        with self._vebus_keepalive_lock:
+                            if stop.is_set() or reader is not self._vebus_target_reader:
+                                continue
+                            stop.set()
+                            self._pv_priority_restore_pending = True
+                        logger.warning(
+                            "[VictronModbus] PV priority stopped after three failed "
+                            "cycles. The battery may discharge."
+                        )
                         break
 
                 # wait() reacts immediately when stop is set (better than sleep)
-                self._vebus_keepalive_stop.wait(timeout=interval)
+                stop.wait(timeout=interval)
 
             logger.info("[VictronModbus] VE.Bus keepalive loop exited")
 
@@ -243,7 +349,7 @@ class VictronInverter(BaseInverter):
         # which unit to use for fail-safe writes
         unit = getattr(self, "_vebus_keepalive_unit", 227)
 
-        if write_zero:
+        if write_zero and not self.write_blocked:
             with self._vebus_keepalive_lock:
                 regs = list(self._vebus_targets.keys())
 
@@ -261,7 +367,7 @@ class VictronInverter(BaseInverter):
 
         # reset state so a future start works cleanly
         self._vebus_keepalive_thread = None
-        self._vebus_keepalive_stop.clear()
+        self._vebus_target_reader = None
 
         logger.info("[VictronModbus] VE.Bus keepalive stopped")
 
@@ -324,6 +430,50 @@ class VictronInverter(BaseInverter):
     def _read_min_soc_pct(self) -> float:
         """Read the ESS minimum SoC in percent (register 2901)."""
         return self._read_raw_word(_MIN_SOC_REG) / _MIN_SOC_RAW_PER_PCT
+
+    def get_planning_min_soc(self, configured_min_pct: float) -> float:
+        """Respect both the EOS and GX minimum when planning battery discharge.
+
+        During our own min_soc hold, register 2901 holds the current SoC. Planning
+        with it would leave no usable energy, so the optimizer could never plan
+        the discharge that ends the hold. The hold gives 2901 back to
+        restore_min_soc_pct, so that is the GX minimum to plan with.
+
+        A failed read falls back to the last value read, then to the EOS
+        minimum: one Modbus hiccup must not block discharge for a whole run.
+        """
+        with self._min_soc_lock:
+            if self._min_soc_override_active:
+                gx_min_pct = self.restore_min_soc_pct
+            else:
+                try:
+                    gx_min_pct = self._read_min_soc_pct()
+                    if not 0 <= gx_min_pct <= 100:
+                        raise ValueError(f"invalid value {gx_min_pct:g}%")
+                    self._last_gx_min_soc_pct = gx_min_pct
+                except Exception as exc:  # pylint: disable=broad-exception-caught
+                    gx_min_pct = self._last_gx_min_soc_pct
+                    logger.warning(
+                        "[VictronModbus] Cannot read GX ESS minimum SoC (%s). "
+                        "Planning with %s.",
+                        exc,
+                        (
+                            "the EOS minimum"
+                            if gx_min_pct is None
+                            else f"the last GX value {gx_min_pct:g}%"
+                        ),
+                    )
+                    if gx_min_pct is None:
+                        return configured_min_pct
+
+        minimum = max(configured_min_pct, gx_min_pct)
+        logger.debug(
+            "[VictronModbus] Planning minimum SoC %.1f%% (GX %.1f%%, EOS %.1f%%)",
+            minimum,
+            gx_min_pct,
+            configured_min_pct,
+        )
+        return minimum
 
     def _write_min_soc_pct(
         self, pct: float, retries: int = 8, delay_s: float = 0.2
@@ -509,6 +659,194 @@ class VictronInverter(BaseInverter):
             self._min_soc_override_active = False
             self._min_soc_target = None
 
+    def _house_load_limits(self) -> tuple[float, float]:
+        """Return the plausible household load range, or raise ValueError."""
+        try:
+            min_load_w = float(self.config.get("victron_house_load_min_w", 0))
+            max_load_w = float(self.config.get("victron_house_load_max_w", 30000))
+        except (TypeError, ValueError):
+            min_load_w = max_load_w = math.nan
+        if not (
+            math.isfinite(min_load_w)
+            and math.isfinite(max_load_w)
+            and 0 <= min_load_w < max_load_w
+        ):
+            raise ValueError(
+                "Victron house load limits must satisfy 0 <= min < max "
+                f"(min {self.config.get('victron_house_load_min_w')}, "
+                f"max {self.config.get('victron_house_load_max_w')})"
+            )
+        return min_load_w, max_load_w
+
+    def _pv_priority_reader(self, registers):
+        """Create a fresh load-based controller for one hold period."""
+        load = self.config.get("victron_load_config", {})
+        min_load_w, max_load_w = self._house_load_limits()
+        correction_w = 0.0
+        first_sample = True
+        previous_mode = None
+
+        def read_targets():
+            nonlocal correction_w, first_sample, previous_mode
+            mode = self._read_raw_word(_HUB4_MODE)
+            if not self.pv_priority_dry_run and mode != _EXTERNAL_CONTROL_MODE:
+                if mode != previous_mode:
+                    # Nothing else holds the battery: in its own ESS mode the GX
+                    # discharges as usual, whatever EOS Connect has planned.
+                    logger.warning(
+                        "[VictronModbus] PV priority cannot hold: GX ESS mode %d, "
+                        "External Control (3) required. The battery may discharge "
+                        "until the GX is switched to External Control.",
+                        mode,
+                    )
+                previous_mode = mode
+                first_sample = True
+                correction_w = 0.0
+                return {}
+            if not self.pv_priority_dry_run and mode != previous_mode:
+                logger.info("[VictronModbus] External Control confirmed; PV priority active")
+            previous_mode = mode
+            sample = fetch_remote_state_details(
+                load.get("source"),
+                load.get("load_sensor"),
+                load.get("url"),
+                access_token=str(load.get("access_token") or "").strip(),
+                request_timeout=1.0,
+                ssl_ignore=load.get("ssl_ignore", False),
+            )
+            parts = sample["state"].split(maxsplit=1)
+            unit = (parts[1] if len(parts) == 2 else sample["unit"]).lower()
+            if not parts or unit not in ("", "w", "kw"):
+                raise ValueError("load.load_sensor must report live power in W or kW")
+            load_w = float(parts[0]) * (1000 if unit == "kw" else 1)
+            if not min_load_w <= load_w <= max_load_w:
+                raise ValueError(
+                    f"load.load_sensor returned {load_w:g} W outside the configured "
+                    f"household load range [{min_load_w:g}, {max_load_w:g}] W"
+                )
+
+            available_pv_w = self._read_raw_word(Reg.SYSTEM_Dc_Pv_Power)
+            if available_pv_w == 0xFFFF:
+                raise ValueError("GX DC PV power is unavailable (register 850)")
+            phase_loads = self._read_gx_ac_out_loads()
+            pv_budget_w = min(load_w, available_pv_w)
+            battery_w = 0.0
+            # The first sample still sees the previous ESS mode.
+            if first_sample and not self.pv_priority_dry_run:
+                first_sample = False
+            else:
+                battery_reg = Reg.SYSTEM_Dc_Battery_Power
+                battery_w = REGISTERS[battery_reg].decode(
+                    [self._read_raw_word(battery_reg)]
+                )
+            discharge_w = max(0.0, -battery_w)
+            if self.pv_priority_dry_run:
+                # Preview one correction for a target the device never receives.
+                inverter_w = max(0.0, pv_budget_w - 0.25 * discharge_w)
+            else:
+                # Discharge reduces the shared inverter target. Charging can
+                # restore it, up to the measured PV budget.
+                correction_w = max(0.0, min(pv_budget_w, correction_w - 0.25 * battery_w))
+                inverter_w = pv_budget_w - correction_w
+            inverter_per_phase_w = inverter_w / len(registers)
+            setpoints = [
+                max(-32768, min(32767, round(phase_w - inverter_per_phase_w)))
+                for phase_w in phase_loads
+            ]
+            if self.pv_priority_dry_run:
+                over_limit = discharge_w > _DRY_RUN_MAX_BATTERY_DISCHARGE_W
+                battery_check = (
+                    f"battery discharge {discharge_w:.0f} W exceeds "
+                    f"{_DRY_RUN_MAX_BATTERY_DISCHARGE_W} W"
+                    if over_limit
+                    else f"battery discharge {discharge_w:.0f} W within limit"
+                )
+                logger.log(
+                    logging.WARNING if over_limit else logging.INFO,
+                    "[VictronModbus] DRY RUN: live DC PV=%.0f W, "
+                    "house load=%.0f W, "
+                    "battery=%+.0f W, register 37 (L1)=%d W, register 40 (L2)=%d W, "
+                    "register 41 (L3)=%d W | DC contribution target=%.1f W per phase | "
+                    "%s | GX AC-Out total=%.0f W (L1=%.0f W, L2=%.0f W, L3=%.0f W) | "
+                    "%s | %s | GX ESS mode=%d (%s) | %s | Preview only, nothing sent",
+                    available_pv_w,
+                    load_w,
+                    battery_w,
+                    *setpoints,
+                    inverter_per_phase_w,
+                    battery_check,
+                    sum(phase_loads),
+                    *phase_loads,
+                    self._read_vebus_balance(),
+                    self._read_ess_min_soc_summary(),
+                    mode,
+                    "External Control" if mode == _EXTERNAL_CONTROL_MODE else "GX control",
+                    (
+                        "Discharge not allowed: would send these AC-In setpoints"
+                        if self._dry_run_hold
+                        else "Outside discharge hold: GX controls operation"
+                    ),
+                )
+            return dict(zip(registers, setpoints))
+
+        return read_targets
+
+    def _read_ess_min_soc_summary(self) -> str:
+        """Report the minimum currently configured on the GX in the preview."""
+        try:
+            min_soc_pct = self._read_min_soc_pct()
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            return f"GX ESS minimum SoC unavailable ({exc})"
+        if not 0 <= min_soc_pct <= 100:
+            return "GX ESS minimum SoC unavailable"
+        return f"GX ESS minimum SoC={min_soc_pct:g}%"
+
+    def _read_gx_ac_out_loads(self) -> list[float]:
+        """Return the GX critical-load measurements in phase order."""
+        response = self.read_registers(REGISTERS[_AC_OUT_LOADS[0]].address, count=6)
+        if response is None or response.isError() or len(response.registers) != 6:
+            raise RuntimeError("invalid GX AC-Out response")
+        phase_loads = [
+            REGISTERS[reg].decode(response.registers[index * 2:index * 2 + 2])
+            for index, reg in enumerate(_AC_OUT_LOADS)
+        ]
+        if any(watts == 0x7FFFFFFF for watts in phase_loads):
+            raise RuntimeError("GX AC-Out phase reading unavailable")
+        return phase_loads
+
+    def _read_vebus_balance(self) -> str:
+        """Estimate the DC contribution using actual VE.Bus AC power readings."""
+        totals = []
+        try:
+            for reg in (Reg.VEBUS_Ac_ActiveIn_L1_P, Reg.VEBUS_Ac_Out_L1_P):
+                definition = REGISTERS[reg]
+                response = self.read_registers(
+                    definition.address, count=3, unit=self._vebus_keepalive_unit
+                )
+                if response is None or response.isError() or len(response.registers) != 3:
+                    raise RuntimeError(f"invalid VE.Bus response at {definition.address}")
+                if 0x7FFF in response.registers:
+                    raise RuntimeError(f"VE.Bus phase unavailable at {definition.address}")
+                # Victron's factor is a divisor: one raw count represents 10 W.
+                totals.append(
+                    sum(decode_int16([word]) for word in response.registers)
+                    / definition.scale
+                )
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            return f"VE.Bus AC balance unavailable ({exc})"
+        ac_in_w, ac_out_w = totals
+        dc_contribution_w = ac_out_w - ac_in_w
+        # The three VE.Bus phase readings are reported in 10 W steps.
+        summary = (
+            f"DC supplies about {dc_contribution_w:.0f} W to the critical loads"
+            if dc_contribution_w > 30
+            else "No clear DC contribution to the critical loads"
+        )
+        return (
+            f"VE.Bus AC-In={ac_in_w:.0f} W, AC-Out={ac_out_w:.0f} W, "
+            f"AC-Out minus AC-In={dc_contribution_w:+.0f} W | {summary}"
+        )
+
     def set_mode_avoid_discharge(self):
         """Set the inverter to avoid discharging the battery.
 
@@ -517,6 +855,19 @@ class VictronInverter(BaseInverter):
             Battery may charge from PV
             Grid absorbs difference
         """
+        if self.write_blocked:
+            if (
+                self.pv_priority_dry_run
+                and not self._pv_priority_error
+                and not self._dry_run_hold
+            ):
+                self._dry_run_hold = True
+                logger.info(
+                    "[VictronModbus] DRY RUN: Discharge not allowed. Would save the "
+                    "GX ESS mode, switch register 2902 to External Control (3) if "
+                    "needed, and send dynamic setpoints to registers 37, 40 and 41."
+                )
+            return
         if self.avoid_discharge_method == AVOID_DISCHARGE_MIN_SOC:
             logger.info(
                 "[VictronModbus] Setting hold mode, avoid discharge (ESS minimum SoC)"
@@ -526,9 +877,36 @@ class VictronInverter(BaseInverter):
 
         logger.info("[VictronModbus] Setting hold mode, avoid discharge")
 
-        # ESS Externe Regelung ES Mode auf 3 und setzen dann ID 37,41 und 42
-        # auf 0W -> es werden 0 W aus oder in richtung Grid geschoben kein Laden
-        # kein Entladen
+        targets = dict.fromkeys(_VE_BUS_SETPOINTS, 0)
+        if self.avoid_discharge_method == AVOID_DISCHARGE_PV_PRIORITY:
+            if self._pv_priority_restore_pending:
+                return
+            if self._pv_priority_error:
+                # Raising here would escape change_control_state() and take the
+                # battery and EVCC callbacks with it; the hold just stays off.
+                logger.error(
+                    "[VictronModbus] PV priority cannot hold: %s",
+                    self._pv_priority_error,
+                )
+                return
+            if self._vebus_target_reader is None:
+                self.stop_vebus_keepalive(write_zero=False)
+            try:
+                mode = self._read_raw_word(_HUB4_MODE)
+                if mode != _EXTERNAL_CONTROL_MODE:
+                    self.save_ess_state(unit=100, overwrite=True)
+                    if not self._saved_ess_state or self._saved_ess_state.get(_HUB4_MODE) != mode:
+                        raise RuntimeError("could not save the previous GX ESS mode")
+                    self._pv_priority_restore_pending = True
+                    self.write_register_verified(_HUB4_MODE, _EXTERNAL_CONTROL_MODE)
+                    self._pv_priority_restore_pending = False
+            except Exception as exc:  # pylint: disable=broad-exception-caught
+                logger.warning("[VictronModbus] PV priority cannot hold: %s", exc)
+                self.retry_pv_priority_restore()
+                return
+            reader = self._pv_priority_reader(tuple(targets))
+            self.start_vebus_keepalive(targets, target_reader=reader)
+            return
 
         # TODO: Read old state of battery life modus
         # Save current ESS state
@@ -548,13 +926,6 @@ class VictronInverter(BaseInverter):
 
         self.write_register_verified(reg, target_value, retries=8, delay_s=0.2)
 
-        # 2) VE.Bus Setpoints zyklisch halten (unit 227)
-        targets = {
-            Reg.VEBUS_Hub4_L1_AcPowerSetpoint_37: 0,
-            Reg.VEBUS_Hub4_L2_AcPowerSetpoint_40: 0,
-            Reg.VEBUS_Hub4_L3_AcPowerSetpoint_41: 0,
-        }
-
         # optional: einmalig initial schreiben (kurz)
         for r, v in targets.items():
             rdef = REGISTERS[r]
@@ -570,23 +941,50 @@ class VictronInverter(BaseInverter):
         self.start_vebus_keepalive(targets, interval_s=1.0, unit=227)
 
         logger.info(
-            "[VictronModbus] Hold mode active (setpoints kept at 0W on L1/L2/L3)"
-        )
-
-        logger.info(
             "[VictronModbus] Hold mode active (discharge disabled, %s=%s)",
             reg.name,
             target_value,
         )
 
+    def retry_pv_priority_restore(self):
+        """Release PV priority and restore the previous ESS mode when reachable."""
+        if not self._pv_priority_restore_pending or self.write_blocked:
+            return
+        self.stop_vebus_keepalive(write_zero=False)
+        try:
+            if self._saved_ess_state and self._read_raw_word(_HUB4_MODE) == _EXTERNAL_CONTROL_MODE:
+                previous_mode = self._saved_ess_state[_HUB4_MODE]
+                self.write_register_verified(_HUB4_MODE, previous_mode)
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            logger.warning("[VictronModbus] PV priority ESS restore pending: %s", exc)
+            return
+        self._saved_ess_state = None
+        self._pv_priority_restore_pending = False
+
     def set_mode_allow_discharge(self):
         """Set the inverter back to normal ESS operation (allow discharge)."""
+        if self.write_blocked:
+            if self._dry_run_hold:
+                self._dry_run_hold = False
+                logger.info(
+                    "[VictronModbus] DRY RUN: Discharge allowed. Would stop sending "
+                    "setpoints and restore the previous ESS mode if EOS Connect had "
+                    "switched it, so the GX can resume its own regulation."
+                )
+            return
         logger.info("[VictronModbus] Setting discharge mode, allow discharge")
 
         # Release a min_soc hold first: it lives in normal ESS mode, so the
         # early return below would otherwise skip it
         if self.avoid_discharge_method == AVOID_DISCHARGE_MIN_SOC:
             self._restore_min_soc()
+
+        if self.avoid_discharge_method == AVOID_DISCHARGE_PV_PRIORITY:
+            # Restore a mode EOS took over. If the GX was already in External
+            # Control or the operator has since changed the mode, leave it alone.
+            self._pv_priority_restore_pending = True
+            self.retry_pv_priority_restore()
+            return
 
         # If neither External Control is active nor Keepalive is running, do nothing
         if not self._external_control_active():
@@ -672,13 +1070,25 @@ class VictronInverter(BaseInverter):
         Force charging from grid with approx. charge power in W (3-phase).
         Uses ESS External Control + VE.Bus per-phase AcPowerSetpoints with keepalive.
         """
+        if self.write_blocked:
+            if self._dry_run_hold:
+                self._dry_run_hold = False
+                logger.info(
+                    "[VictronModbus] DRY RUN: Grid charging requested. "
+                    "Would stop the PV-priority discharge hold."
+                )
+            return
         if charge_power_w is None:
             raise TypeError("charge_power_w must be a number")
+        if self._pv_priority_restore_pending:
+            return
 
         charge_power_w = float(charge_power_w)
 
         if charge_power_w <= 0:
             logger.info("[VictronModbus] Force grid charge disabled (P<=0).")
+            if self._vebus_target_reader is not None:
+                self.set_mode_allow_discharge()
             # optional: keepalive stoppen + setpoints auf 0
             # self.stop_vebus_keepalive(unit=227, write_zero=True)
             return
@@ -686,6 +1096,9 @@ class VictronInverter(BaseInverter):
         # A min_soc hold must not outlive the switch to grid charging
         if self._min_soc_override_active:
             self._restore_min_soc()
+
+        if self._vebus_target_reader is not None:
+            self.stop_vebus_keepalive(write_zero=False)
 
         # Save current ESS state
         self.save_ess_state(unit=100)
@@ -748,6 +1161,20 @@ class VictronInverter(BaseInverter):
         The registers are int16: a negative setpoint goes out as its two's
         complement, which is what the Modbus word carries.
         """
+        # The same guards as set_mode_force_charge: the write lock and the dry run
+        # write nothing, and nothing new is switched on while the ESS mode a PV
+        # priority hold took over is still to be restored.
+        if self.write_blocked:
+            if self._dry_run_hold:
+                self._dry_run_hold = False
+                logger.info(
+                    "[VictronModbus] DRY RUN: Discharge to grid requested. "
+                    "Would stop the PV-priority discharge hold."
+                )
+            return False
+        if self._pv_priority_restore_pending:
+            return False
+
         power = grid_export_w if grid_export_w is not None else discharge_power_w
         power = float(power or 0)
         if power <= 0:
@@ -757,6 +1184,10 @@ class VictronInverter(BaseInverter):
         # A min_soc hold must not outlive the switch to discharging
         if self._min_soc_override_active:
             self._restore_min_soc()
+
+        # Nor may a PV priority hold: its live setpoints would run on next to these
+        if self._vebus_target_reader is not None:
+            self.stop_vebus_keepalive(write_zero=False)
 
         self.save_ess_state(unit=100)
 
@@ -851,6 +1282,8 @@ class VictronInverter(BaseInverter):
         self, unit: int = 100, retries: int = 8, delay_s: float = 0.2
     ) -> None:
         """Restore previously saved ESS-related settings."""
+        if self.write_blocked:
+            return
         state = getattr(self, "_saved_ess_state", None)
 
         if not state:
@@ -994,7 +1427,7 @@ class VictronInverter(BaseInverter):
             real_count = int(regdef.count)
             name = getattr(address, "value", f"addr={real_address}")
 
-        logger.info(
+        logger.debug(
             "[VictronModbus] Reading unit %s address %s count %s",
             slave,
             name,
@@ -1026,6 +1459,8 @@ class VictronInverter(BaseInverter):
 
     def write_holding_registers(self, unit, address, values):
         """Write one or multiple holding registers."""
+        if self.write_blocked:
+            raise RuntimeError("Victron register writes are disabled")
         slave = int(unit) if unit else 1
         # logger.info(
         #     "[VictronModbus] Writing unit %s address %s values %s",
@@ -1036,8 +1471,11 @@ class VictronInverter(BaseInverter):
 
         # Einzelwert schreiben (Function Code 0x06)
         if isinstance(values, (int, float)):
+            word = int(values)
+            if -32768 <= word < 0:
+                word &= 0xFFFF
             return self.client.write_register(
-                address=address, value=int(values), device_id=slave
+                address=address, value=word, device_id=slave
             )
 
         # Mehrere Werte schreiben (Function Code 0x10)
@@ -1051,6 +1489,8 @@ class VictronInverter(BaseInverter):
 
     def write_holding_registers_new(self, unit, address, values):
         """Write one or multiple holding registers (Victron Modbus TCP)."""
+        if self.write_blocked:
+            raise RuntimeError("Victron register writes are disabled")
         slave = int(unit) if unit is not None else 1
 
         # For CCGX offsets (2600, 2705, 800, ...), this is already correct.
@@ -1317,6 +1757,16 @@ class VictronInverter(BaseInverter):
 
     def shutdown(self):
         """Restore ESS state and close modbus session on shutdown."""
+        if self.write_blocked:
+            self.stop_vebus_keepalive(write_zero=False)
+            self.disconnect()
+            return
+        if self.avoid_discharge_method == AVOID_DISCHARGE_PV_PRIORITY:
+            try:
+                self.set_mode_allow_discharge()
+            finally:
+                self.disconnect()
+            return
         # Vorher gespeicherten ESS Zustand wiederherstellen (Hub4Mode + BatteryLife)
         # Fallbacks sind in restore_ess_state() drin, falls nie gespeichert wurde
         logger.info("[VictronModbus] Restoring ESS state before shutdown...")

@@ -1,10 +1,10 @@
 """
 Unit tests for VictronInverter.
 
-Tests Victron-specific functionality:
-- Modbus operations and register handling
-- Force charge calculations
-- Register encoding/decoding
+The tests use simulated Modbus to check register reads, writes and encoding,
+forced grid charging, and discharge prevention in External Control, min_soc,
+and pv_priority modes. PV priority tests cover ESS mode switching and
+restoration, dynamic per-phase setpoints, keepalive writes, and read-only dry runs.
 
 Common interface compliance tests are inherited from BaseInverterTestSuite.
 """
@@ -751,6 +751,495 @@ class TestVictronAvoidDischargeMinSoc:
         # pylint: disable-next=protected-access
         assert inv._min_soc_refresh_thread.is_alive()
         assert "Could not refresh ESS minimum SoC" in caplog.text
+
+
+def test_pv_priority_updates_hold_targets(make_min_soc_victron, monkeypatch):
+    """Use live PV and load, then increase import on discharge."""
+    inv = make_min_soc_victron(
+        victron_avoid_discharge_method="pv_priority",
+        victron_house_load_min_w=100,
+        victron_house_load_max_w=2000,
+        victron_load_config={"load_sensor": "sensor.house_power"},
+    )
+    sample = {"state": "0.8", "unit": "kW"}
+    monkeypatch.setattr(
+        victron_mod, "fetch_remote_state_details", lambda *args, **kwargs: sample
+    )
+    phases = [0, 100, 700]
+    inv.client.store[850] = 500
+    monkeypatch.setattr(inv, "_read_gx_ac_out_loads", lambda: phases)
+    keepalive = {}
+
+    def capture(targets, **kwargs):
+        keepalive.update(kwargs, targets=targets)
+
+    monkeypatch.setattr(inv, "start_vebus_keepalive", capture)
+    inv.set_mode_avoid_discharge()
+
+    reader = keepalive["target_reader"]
+    assert inv.client.store[ADDR_HUB4MODE] == 3
+    assert inv.client.store[ADDR_MIN_SOC] == 100
+    assert list(reader().values()) == [-167, -67, 533]
+    inv.write_holding_registers(227, 37, -167)
+    assert inv.client.store[37] == (-167) & 0xFFFF
+
+    sample.update(state="1.1")
+    phases[-1] = 1000
+    assert list(reader().values()) == [-167, -67, 833]
+    inv.client.store[842] = (-120) & 0xFFFF
+    assert list(reader().values()) == [-157, -57, 843]
+
+    inv.client.store[842] = 0
+    for invalid_state in ("0.05", "2.01", "nan", "inf"):
+        sample.update(state=invalid_state)
+        with pytest.raises(ValueError, match="outside the configured"):
+            reader()
+    sample.update(state="1.1")
+    assert list(reader().values()) == [-157, -57, 843]
+    inv.client.store[850] = 200
+    assert list(reader().values()) == [-57, 43, 943]
+    inv.client.store[850] = 0xFFFF
+    with pytest.raises(ValueError, match="GX DC PV power is unavailable"):
+        reader()
+
+    sample.update(unit="kWh")
+    with pytest.raises(ValueError, match="live power"):
+        reader()
+    inv.set_mode_allow_discharge()
+    assert inv.client.store[ADDR_HUB4MODE] == 1
+    assert ADDR_MIN_SOC not in [address for address, _ in inv.client.writes]
+    assert [value for address, value in inv.client.writes if address == ADDR_HUB4MODE] == [3, 1]
+
+
+def test_pv_priority_keepalive_writes_setpoints(make_min_soc_victron, monkeypatch):
+    """Run the keepalive and verify the Modbus setpoint written for each phase."""
+    inv = make_min_soc_victron(
+        victron_avoid_discharge_method="pv_priority",
+        victron_load_config={"load_sensor": "sensor.house_power"},
+    )
+    inv.client.store[850] = 500
+    monkeypatch.setattr(inv, "_read_gx_ac_out_loads", lambda: [0, 100, 700])
+    monkeypatch.setattr(
+        victron_mod,
+        "fetch_remote_state_details",
+        lambda *args, **kwargs: {"state": "800", "unit": "W"},
+    )
+    all_phases_written = threading.Event()
+    write_register = inv.client.write_register
+    expected = {37: (-167) & 0xFFFF, 40: (-67) & 0xFFFF, 41: 533}
+
+    def track_write(address, value, device_id=None, unit=None):
+        response = write_register(address, value, device_id, unit)
+        if all(register in inv.client.store for register in expected):
+            all_phases_written.set()
+        return response
+
+    monkeypatch.setattr(inv.client, "write_register", track_write)
+    try:
+        inv.set_mode_avoid_discharge()
+        assert all_phases_written.wait(2)
+        assert {register: inv.client.store[register] for register in expected} == expected
+    finally:
+        inv.set_mode_allow_discharge()
+
+
+@pytest.mark.parametrize("failure", ["sample", "write"])
+def test_pv_priority_stops_after_consecutive_failed_cycles(
+    make_min_soc_victron, monkeypatch, caplog, failure
+):
+    """Abort after three bad cycles and restore the GX mode on the control loop."""
+    inv = make_min_soc_victron(victron_avoid_discharge_method="pv_priority")
+    inv.client.store[850] = 500
+    monkeypatch.setattr(inv, "_read_gx_ac_out_loads", lambda: [0, 100, 700])
+    samples = []
+
+    def read_load(*args, **kwargs):
+        samples.append(None)
+        return {"state": "unavailable" if failure == "sample" else "800", "unit": "W"}
+
+    monkeypatch.setattr(victron_mod, "fetch_remote_state_details", read_load)
+    if failure == "write":
+        write_register = inv.client.write_register
+
+        def reject_l2(address, value, device_id=None, unit=None):
+            if address == 40 and len(samples) != 3:
+                return DummyResponse([], error=True)
+            return write_register(address, value, device_id, unit)
+
+        monkeypatch.setattr(inv.client, "write_register", reject_l2)
+
+    start = inv.start_vebus_keepalive
+    monkeypatch.setattr(
+        inv, "start_vebus_keepalive",
+        lambda targets, **kwargs: start(targets, interval_s=0.01, **kwargs),
+    )
+    try:
+        inv.set_mode_avoid_discharge()
+        inv._vebus_keepalive_thread.join(timeout=2)
+        assert not inv._vebus_keepalive_thread.is_alive()
+        assert len(samples) == (3 if failure == "sample" else 6)
+        assert "PV priority stopped after three failed cycles" in caplog.text
+        inv.retry_pv_priority_restore()
+        assert inv.client.store[ADDR_HUB4MODE] == 1
+    finally:
+        inv.set_mode_allow_discharge()
+
+
+def test_pv_priority_leaves_existing_external_control(make_min_soc_victron, monkeypatch):
+    """Start the keepalive in existing External Control and preserve that ESS mode."""
+    inv = make_min_soc_victron(victron_avoid_discharge_method="pv_priority")
+    inv.client.store[ADDR_HUB4MODE] = 3
+    keepalive = []
+    monkeypatch.setattr(
+        inv, "start_vebus_keepalive", lambda targets, **kwargs: keepalive.append(targets)
+    )
+
+    inv.set_mode_avoid_discharge()
+    inv.set_mode_allow_discharge()
+
+    assert len(keepalive) == 1
+    assert inv.client.store[ADDR_HUB4MODE] == 3
+    assert not inv.client.writes
+
+
+@pytest.mark.parametrize("failure", ["save_ess_state", "write_register_verified"])
+def test_pv_priority_aborts_failed_takeover(
+    make_min_soc_victron, monkeypatch, caplog, failure
+):
+    """Warn and skip the keepalive if saving or switching the ESS mode fails."""
+    inv = make_min_soc_victron(victron_avoid_discharge_method="pv_priority")
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("GX unavailable")
+
+    def unexpected_keepalive(*args, **kwargs):
+        pytest.fail("Keepalive started without a successful ESS takeover")
+
+    monkeypatch.setattr(inv, failure, fail)
+    monkeypatch.setattr(inv, "start_vebus_keepalive", unexpected_keepalive)
+
+    inv.set_mode_avoid_discharge()
+
+    assert "PV priority cannot hold: GX unavailable" in caplog.text
+    assert inv.client.store[ADDR_HUB4MODE] == 1
+    assert not inv.client.writes
+
+
+def test_pv_priority_restores_unconfirmed_takeover(make_min_soc_victron, monkeypatch):
+    """Retry restoring the ESS mode after a successful write loses its readback."""
+    inv = make_min_soc_victron(victron_avoid_discharge_method="pv_priority")
+    read_raw_word = inv._read_raw_word
+    verify = inv.write_register_verified
+
+    def lose_readback(reg, value):
+        inv.client.store[ADDR_HUB4MODE] = value
+        monkeypatch.setattr(inv, "_read_raw_word", offline)
+        raise RuntimeError("GX disconnected after the write")
+
+    def offline(reg):
+        raise RuntimeError("GX disconnected")
+
+    monkeypatch.setattr(inv, "write_register_verified", lose_readback)
+    inv.set_mode_avoid_discharge()
+    assert inv.client.store[ADDR_HUB4MODE] == 3
+    assert inv._vebus_keepalive_thread is None
+
+    monkeypatch.setattr(inv, "_read_raw_word", read_raw_word)
+    monkeypatch.setattr(inv, "write_register_verified", verify)
+    inv.retry_pv_priority_restore()
+    assert inv.client.store[ADDR_HUB4MODE] == 1
+    assert not inv._pv_priority_restore_pending
+
+
+@pytest.mark.parametrize("failure", ["_read_raw_word", "write_register_verified"])
+def test_pv_priority_retries_restore_after_release(
+    make_min_soc_victron, monkeypatch, caplog, failure
+):
+    """Release the hold even when reading or restoring the GX mode fails."""
+    inv = make_min_soc_victron(victron_avoid_discharge_method="pv_priority")
+
+    def offline(*args, **kwargs):
+        raise RuntimeError("GX unavailable")
+
+    try:
+        inv.set_mode_avoid_discharge()
+        assert inv.client.store[ADDR_HUB4MODE] == 3
+        assert inv._vebus_keepalive_thread is not None
+        with monkeypatch.context() as unavailable:
+            unavailable.setattr(inv, failure, offline)
+            inv.set_mode_allow_discharge()
+            assert inv._vebus_keepalive_thread is None
+            assert inv._pv_priority_restore_pending
+            assert inv.client.store[ADDR_HUB4MODE] == 3
+            assert "PV priority ESS restore pending: GX unavailable" in caplog.text
+
+        inv.retry_pv_priority_restore()
+        assert inv.client.store[ADDR_HUB4MODE] == 1
+        assert not inv._pv_priority_restore_pending
+    finally:
+        inv.set_mode_allow_discharge()
+
+
+def test_pv_priority_rejects_reversed_load_limits(make_min_soc_victron, caplog):
+    """Reject invalid limits without writing, and without raising into the
+    control loop: an exception there would end change_control_state()."""
+    inv = make_min_soc_victron(
+        victron_avoid_discharge_method="pv_priority",
+        victron_house_load_min_w=2000,
+        victron_house_load_max_w=1000,
+    )
+    with caplog.at_level(logging.ERROR):
+        inv.set_mode_avoid_discharge()
+        inv.set_mode_avoid_discharge()
+    assert not inv.client.writes
+    assert inv._vebus_keepalive_thread is None  # pylint: disable=protected-access
+    holds = [r for r in caplog.records if "PV priority cannot hold" in r.getMessage()]
+    assert len(holds) == 2
+    assert "0 <= min < max" in holds[0].getMessage()
+
+
+@pytest.mark.parametrize(
+    "limits",
+    [
+        {"victron_house_load_min_w": 2000, "victron_house_load_max_w": 1000},
+        {"victron_house_load_min_w": 500, "victron_house_load_max_w": 500},
+        {"victron_house_load_min_w": -1},
+        {"victron_house_load_max_w": "lots"},
+    ],
+)
+def test_pv_priority_dry_run_with_bad_limits_still_starts(
+    make_min_soc_victron, caplog, limits
+):
+    """A bad setting used to stop the inverter from being created at all."""
+    with caplog.at_level(logging.ERROR):
+        inv = make_min_soc_victron(
+            victron_avoid_discharge_method="pv_priority",
+            victron_pv_priority_dry_run=True,
+            **limits,
+        )
+    assert inv._vebus_keepalive_thread is None  # pylint: disable=protected-access
+    assert "PV priority dry run not started" in caplog.text
+    assert not inv.client.writes
+
+
+def test_load_limits_are_not_checked_for_other_methods(make_min_soc_victron, caplog):
+    """min_soc users never see the pv_priority fields; their values do not matter."""
+    with caplog.at_level(logging.ERROR):
+        make_min_soc_victron(
+            victron_house_load_min_w=2000, victron_house_load_max_w=1000
+        )
+    assert "PV priority" not in caplog.text
+
+
+def test_victron_planning_uses_gx_minimum_read_only(make_min_soc_victron):
+    """Use the higher of the GX and configured SoC floors under the write lock."""
+    inv = make_min_soc_victron(victron_write_lock=True)
+    inv.client.store[ADDR_MIN_SOC] = 750
+    assert inv.get_planning_min_soc(15) == 75
+    assert inv.get_planning_min_soc(80) == 80
+    assert not inv.client.writes
+
+
+def test_planning_ignores_our_own_min_soc_hold(make_min_soc_victron):
+    """The hold lifts 2901 to the SoC; planning with that would never end it."""
+    inv = make_min_soc_victron()
+    inv.client.store[ADDR_SOC] = 62
+    inv.set_mode_avoid_discharge()
+    assert inv.client.store[ADDR_MIN_SOC] == 620  # the hold is in force
+
+    assert inv.get_planning_min_soc(10) == 15  # restore target, not 62
+
+    inv.set_mode_allow_discharge()
+    assert inv.get_planning_min_soc(10) == 15  # read back from the GX
+
+
+def test_planning_falls_back_to_the_last_gx_minimum(make_min_soc_victron):
+    """An unreadable 2901 must not pin the floor to the current SoC."""
+    inv = make_min_soc_victron(victron_write_lock=True)
+    inv.client.store[ADDR_MIN_SOC] = 300
+    assert inv.get_planning_min_soc(15) == 30
+
+    inv.client.store[ADDR_MIN_SOC] = 0xFFFF
+    assert inv.get_planning_min_soc(15) == 30
+
+
+def test_planning_uses_the_eos_minimum_without_any_gx_reading(make_min_soc_victron):
+    """With no GX value seen yet, the EOS minimum is the floor."""
+    inv = make_min_soc_victron(victron_write_lock=True)
+    inv.client.store[ADDR_MIN_SOC] = 0xFFFF
+    assert inv.get_planning_min_soc(15) == 15
+
+
+def test_pv_priority_dry_run_logs_without_writing(
+    make_min_soc_victron, monkeypatch, caplog
+):
+    """The live preview runs from startup and leaves the Modbus device read-only."""
+    sampled = threading.Event()
+
+    class DryRunClient(StatefulModbusClient):
+        """Report 500 W live PV before the preview thread starts."""
+
+        def __init__(self, host, port=502):
+            super().__init__(host, port)
+            self.store[850] = 500
+            self.store[842] = (-60) & 0xFFFF
+            self.store[ADDR_MIN_SOC] = 750
+
+        def read_holding_registers(self, address, count, device_id=None, unit=None):
+            if address == 878 and count == 6:
+                return DummyResponse([0, 100, 0, 200, 0, 97])
+            if address == 12 and count == 3 and device_id == 227:
+                return DummyResponse([9, 20, 6])
+            if address == 23 and count == 3 and device_id == 227:
+                return DummyResponse([10, 20, 10])
+            return super().read_holding_registers(address, count, device_id, unit)
+
+    def read_load(*args, **kwargs):
+        sampled.set()
+        return {"state": "800", "unit": "W"}
+
+    monkeypatch.setattr(victron_mod, "fetch_remote_state_details", read_load)
+    monkeypatch.setattr(victron_mod, "ModbusTcpClient", DryRunClient)
+    inv = make_min_soc_victron(
+        victron_avoid_discharge_method="pv_priority",
+        victron_pv_priority_dry_run=True,
+    )
+    try:
+        assert sampled.wait(2)
+        inv.set_mode_avoid_discharge()
+        inv.set_mode_avoid_discharge()
+        inv.set_mode_allow_discharge()
+        inv.set_mode_force_charge(3000)
+        with pytest.raises(RuntimeError, match="register writes are disabled"):
+            inv.write_holding_registers(227, 37, 100)
+    finally:
+        inv.shutdown()
+
+    assert "live DC PV=500 W, house load=800 W" in caplog.text
+    for register, phase, watts in ((37, "L1", -62), (40, "L2", 38), (41, "L3", -65)):
+        assert f"register {register} ({phase})={watts} W" in caplog.text
+    assert "DC contribution target=161.7 W per phase" in caplog.text
+    assert "Preview only, nothing sent" in caplog.text
+    assert caplog.text.count("Discharge not allowed. Would save") == 1
+    assert "switch register 2902 to External Control (3)" in caplog.text
+    assert "Discharge allowed. Would stop sending setpoints and restore" in caplog.text
+    assert inv.client.store[ADDR_HUB4MODE] == 1
+    assert "GX ESS minimum SoC=75%" in caplog.text
+    assert "GX ESS mode=1 (GX control)" in caplog.text
+    assert "DC supplies about 50 W to the critical loads" in caplog.text
+    assert "GX AC-Out total=397 W" in caplog.text
+    assert "VE.Bus AC-In=350 W, AC-Out=400 W, AC-Out minus AC-In=+50 W" in caplog.text
+    assert "battery discharge 60 W exceeds 50 W" in caplog.text
+    assert "Reading unit" not in caplog.text
+    assert not inv.client.writes
+    assert inv.client.closed
+
+
+def test_victron_write_lock_is_independent_of_dry_run(make_min_soc_victron):
+    """Allow Modbus reads while blocking writes even with dry run disabled."""
+    inv = make_min_soc_victron(victron_write_lock=True)
+    assert inv.read_registers(ADDR_SOC).registers == [62]
+    inv.set_mode_avoid_discharge()
+    inv.set_mode_force_charge(3000)
+    inv.set_mode_allow_discharge()
+    with pytest.raises(RuntimeError, match="register writes are disabled"):
+        inv.write_holding_registers_new(100, ADDR_MIN_SOC, 200)
+    inv.shutdown()
+    assert not inv.client.writes
+    assert inv.client.closed
+
+
+def test_pv_priority_warns_on_every_hold_it_cannot_enforce(
+    make_min_soc_victron, monkeypatch, caplog
+):
+    """Warn once per hold if the GX leaves External Control."""
+    inv = make_min_soc_victron(victron_avoid_discharge_method="pv_priority")
+    keepalive = {}
+    monkeypatch.setattr(
+        inv,
+        "start_vebus_keepalive",
+        lambda targets, **kwargs: keepalive.update(kwargs),
+    )
+    inv.client.store[ADDR_HUB4MODE] = 1
+
+    with caplog.at_level(logging.WARNING):
+        for _ in range(2):
+            inv.client.store[ADDR_HUB4MODE] = 3
+            inv.set_mode_avoid_discharge()
+            inv.client.store[ADDR_HUB4MODE] = 1
+            reader = keepalive["target_reader"]
+            assert reader() == {}
+            assert reader() == {}  # repeated samples stay quiet
+
+    warnings = [
+        r for r in caplog.records if "PV priority cannot hold" in r.getMessage()
+    ]
+    assert len(warnings) == 2
+    assert all(r.levelno == logging.WARNING for r in warnings)
+    assert not inv.client.writes
+
+
+@pytest.mark.parametrize(
+    "blocking", [{"victron_write_lock": True}, {"victron_pv_priority_dry_run": True}]
+)
+def test_discharge_to_grid_writes_nothing_while_writes_are_blocked(
+    make_min_soc_victron, blocking
+):
+    """The write lock and the dry run cover discharging into the grid too.
+
+    Without the guard the verified ESS-mode write raised "register writes are
+    disabled" on every switch to discharge to grid.
+    """
+    inv = make_min_soc_victron(victron_avoid_discharge_method="pv_priority", **blocking)
+    assert inv.set_mode_force_discharge(3000) is False
+    inv.set_mode_allow_discharge()
+    assert not inv.client.writes
+
+
+def test_dry_run_discharge_to_grid_ends_the_previewed_hold(
+    make_min_soc_victron, caplog
+):
+    """Like grid charging, a discharge to grid ends the hold the dry run previews."""
+    inv = make_min_soc_victron(
+        victron_avoid_discharge_method="pv_priority", victron_pv_priority_dry_run=True
+    )
+    inv.set_mode_avoid_discharge()
+    with caplog.at_level(logging.INFO, logger=victron_mod.logger.name):
+        inv.set_mode_force_discharge(3000)
+    assert "DRY RUN: Discharge to grid requested" in caplog.text
+    # pylint: disable-next=protected-access
+    assert not inv._dry_run_hold
+
+
+def test_discharge_to_grid_waits_for_a_pending_pv_priority_restore(
+    make_min_soc_victron,
+):
+    """While the previous ESS mode is not back, nothing new is switched on."""
+    inv = make_min_soc_victron(victron_avoid_discharge_method="pv_priority")
+    # pylint: disable-next=protected-access
+    inv._pv_priority_restore_pending = True
+    assert inv.set_mode_force_discharge(3000) is False
+    assert ADDR_HUB4MODE not in [address for address, _ in inv.client.writes]
+
+
+def test_discharge_to_grid_stops_the_pv_priority_hold_first(
+    make_min_soc_victron, monkeypatch
+):
+    """The hold's live setpoints must not run on next to the discharge setpoint."""
+    inv = make_min_soc_victron(victron_avoid_discharge_method="pv_priority")
+    calls = []
+    # pylint: disable-next=protected-access
+    inv._vebus_target_reader = lambda: {}
+    monkeypatch.setattr(
+        inv,
+        "stop_vebus_keepalive",
+        lambda **kwargs: calls.append(("stop", kwargs.get("write_zero"))),
+    )
+    monkeypatch.setattr(
+        inv, "start_vebus_keepalive", lambda *args, **kwargs: calls.append(("start",))
+    )
+    inv.set_mode_force_discharge(3000)
+    assert calls == [("stop", False), ("start",)]
 
 
 class TestVictronForceDischarge:
