@@ -58,6 +58,7 @@ class BatteryPriceHandler:
     MAX_GAP_MINUTES_MERGE = 30  # Gap tolerance when merging fetch ranges
     BUFFER_HOURS_LOOKBACK = 12  # Extra history to fetch for session reconstruction
     DEFAULT_DELTA_SECONDS = 300  # Fallback time delta between points
+    SENSOR_FETCH_TIMEOUT_S = 120  # Wait per sensor before analysing without it
 
     def __init__(self, config: Dict[str, Any], load_interface=None, timezone=None):
         """
@@ -148,9 +149,11 @@ class BatteryPriceHandler:
                 "[BATTERY-PRICE] EVCC source: conventions fixed (battery "
                 "positive_charging, grid positive_import) - detection skipped"
             )
-        else:  # auto-detect later from data
+        else:  # detected from the data on every analysis
             self.battery_power_convention = None
             self.grid_power_convention = None
+        self._detection_settled = False
+        self._ambiguity_reported = False
 
         self.last_analysis_results = {
             "stored_energy_price": self.price_euro_per_wh_accu,
@@ -591,20 +594,27 @@ class BatteryPriceHandler:
                 thread.start()
 
             # Wait for all threads to complete with timeout
-            for thread in threads:
-                thread.join(timeout=120)  # 2 minute timeout per thread
+            for thread, (sensor, key) in zip(threads, sensors):
+                thread.join(timeout=self.SENSOR_FETCH_TIMEOUT_S)
                 if thread.is_alive():
                     logger.warning(
-                        "[BATTERY-PRICE] Thread timeout waiting for sensor fetch"
+                        "[BATTERY-PRICE] Timeout fetching %s (%s) - analysing without it",
+                        key,
+                        sensor,
                     )
+
+            # A copy taken now: a fetch that timed out may still finish later, and
+            # it must not change the data under an analysis that already started.
+            with fetch_lock:
+                results = dict(fetch_results)
 
             logger.debug(
                 "[BATTERY-PRICE] Parallel fetch completed, retrieved %d/%d sensors",
-                sum(1 for v in fetch_results.values() if v),
+                sum(1 for v in results.values() if v),
                 len(sensors),
             )
 
-            return fetch_results
+            return results
 
         except Exception as e:  # pylint: disable=broad-exception-caught
             logger.error("[BATTERY-PRICE] LoadInterface fetch failed: %s", e)
@@ -657,7 +667,13 @@ class BatteryPriceHandler:
         Tests 4 combinations and selects the one with the smallest average error
         across 100–200 recent, significant sample points.
         Returns a tuple: (battery_power_convention, grid_power_convention).
+
+        Sets ``_detection_settled``: True only when the balance fit decided with
+        enough samples and a clear margin. A default, a fallback or a close call
+        is a guess, and _resolve_conventions does not let a guess replace an
+        earlier answer.
         """
+        self._detection_settled = False
         battery_data = historical_data.get("battery_power", [])
         pv_data = historical_data.get("pv_power", [])
         grid_data = historical_data.get("grid_power", [])
@@ -717,7 +733,19 @@ class BatteryPriceHandler:
         c1 = c2 = c3 = c4 = 0
         valid_samples = 0
 
+        # A series knows nothing about the time before its first sample. Right after
+        # a Home Assistant restart its history can start there, and the aligner would
+        # stand that first value in for the whole window: the balance then fits the
+        # wrong battery sign. Such candidates are left out.
+        covered_from = max(
+            series[0]["timestamp"]
+            for series in (pv_data, grid_data, load_data, battery_data)
+            if series
+        )
+
         for ts in candidates:
+            if ts < covered_from:
+                continue
             pv = self._get_aligned_value(pv_data, ts, indices, "pv")
             grid_raw = self._get_aligned_value(grid_data, ts, indices, "grid")
             load = self._get_aligned_value(load_data, ts, indices, "load")
@@ -772,7 +800,7 @@ class BatteryPriceHandler:
             # Not enough data; fall back
             battery_sample = battery_data[-max(100, len(battery_data) // 5) :]
             battery_conv = self._fallback_convention_detection(battery_sample)
-            logger.warning(
+            logger.debug(
                 "[BATTERY-PRICE] Convention detection fallback due to limited samples (%d)",
                 valid_samples,
             )
@@ -783,12 +811,17 @@ class BatteryPriceHandler:
         max_count = max(counts)
         # Ambiguity check: warn if close
         sorted_counts = sorted(counts, reverse=True)
-        if len(sorted_counts) >= 2 and max_count > 0:
-            if (sorted_counts[0] - sorted_counts[1]) / max_count <= 0.10:
-                logger.warning(
-                    "[BATTERY-PRICE] Convention detection ambiguous: counts=%s",
-                    counts,
-                )
+        ambiguous = (
+            max_count == 0
+            or (sorted_counts[0] - sorted_counts[1]) / max_count <= 0.10
+        )
+        if ambiguous and not self._ambiguity_reported:
+            # Detection runs on every analysis; once is enough to tell the user.
+            self._ambiguity_reported = True
+            logger.warning(
+                "[BATTERY-PRICE] Convention detection ambiguous: counts=%s",
+                counts,
+            )
 
         if c1 == max_count:
             battery_conv = "negative_charging"  # discharge=+, charge=-
@@ -803,7 +836,8 @@ class BatteryPriceHandler:
             battery_conv = "positive_charging"  # discharge=-, charge=+
             grid_conv = "negative_import"  # import=-, export=+
 
-        logger.info(
+        self._detection_settled = not ambiguous
+        logger.debug(
             "[BATTERY-PRICE] Detected conventions: battery=%s grid=%s "
             "(counts: %d,%d,%d,%d from %d samples)",
             battery_conv,
@@ -855,21 +889,78 @@ class BatteryPriceHandler:
             else "positive_charging"
         )
 
+    @staticmethod
+    def _one_sided(data: List[Dict], threshold: float) -> Optional[str]:
+        """``"positive"`` or ``"negative"`` when a series only ever leaves zero one way.
+
+        Values within *threshold* of zero are noise and do not count. A series that
+        never leaves zero, or leaves it both ways, says nothing about its sign.
+        """
+        positive = negative = False
+        for point in data:
+            value = point.get("value", 0.0)
+            positive = positive or value > threshold
+            negative = negative or value < -threshold
+            if positive and negative:
+                return None
+        if positive:
+            return "positive"
+        if negative:
+            return "negative"
+        return None
+
+    def _resolve_conventions(self, historical_data: Dict) -> None:
+        """Set the battery and grid sign conventions for this analysis.
+
+        Decided anew on every analysis from the data it works on, never pinned for
+        the life of the process: one run on an incomplete history, right after a
+        Home Assistant restart, used to fix a wrong sign until the next restart,
+        and every charging session disappeared with it.
+
+        - A battery sensor that only ever leaves zero one way has charging that
+          way: read the other way it would show no charging at all. A charge-power
+          sensor that is never negative is the common case. The balance fit cannot
+          overrule that. (The grid has no such rule: a two-way meter that only
+          exported for days looks like a one-way meter with the opposite sign.)
+        - Otherwise the balance fit decides. A guess (too few samples, a close
+          call) does not replace an earlier answer; it is used only when there is
+          none yet.
+        """
+        battery_conv, grid_conv = self._detect_sensor_conventions(historical_data)
+        settled = self._detection_settled
+
+        battery_side = self._one_sided(
+            historical_data.get("battery_power", []), self.charging_threshold_w
+        )
+        if battery_side:
+            battery_conv = f"{battery_side}_charging"
+        elif not settled and self.battery_power_convention is not None:
+            battery_conv = self.battery_power_convention
+        if not settled and self.grid_power_convention is not None:
+            grid_conv = self.grid_power_convention
+
+        if (battery_conv, grid_conv) != (
+            self.battery_power_convention,
+            self.grid_power_convention,
+        ):
+            logger.info(
+                "[BATTERY-PRICE] Sensor conventions: battery=%s grid=%s "
+                "(was battery=%s grid=%s)",
+                battery_conv,
+                grid_conv,
+                self.battery_power_convention,
+                self.grid_power_convention,
+            )
+        self.battery_power_convention = battery_conv
+        self.grid_power_convention = grid_conv
+
     def _identify_charging_periods(self, historical_data: Dict) -> List[Dict]:
         """Identify periods when battery was charging."""
         if not historical_data or "battery_power" not in historical_data:
             return []
 
-        # Auto-detect conventions if not already detected
-        if self.battery_power_convention is None or self.grid_power_convention is None:
-            bat_conv, grid_conv = self._detect_sensor_conventions(historical_data)
-            self.battery_power_convention = bat_conv
-            self.grid_power_convention = grid_conv
-            logger.info(
-                "[BATTERY-PRICE] Auto-detected conventions: battery=%s grid=%s",
-                self.battery_power_convention,
-                self.grid_power_convention,
-            )
+        if self.source != "evcc":  # EVCC's conventions are fixed in __init__
+            self._resolve_conventions(historical_data)
 
         charging_events: List[Dict[str, Any]] = []
         battery_data = historical_data["battery_power"]

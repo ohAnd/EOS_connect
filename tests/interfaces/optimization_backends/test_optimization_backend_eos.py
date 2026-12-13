@@ -19,6 +19,7 @@ import pytest
 import pytz
 import requests
 from src.interfaces.optimization_backends.optimization_backend_eos import EOSBackend
+from src.interfaces.optimization_interface import ALIGNED_RUN_LEAD_SECONDS
 
 
 @pytest.fixture(name="base_url")
@@ -854,6 +855,7 @@ def test_is_eos_version_at_least(current_version, compare_to, expected):
 # ---------------------------------------------------------------------------
 from datetime import (
     datetime as _real_datetime,
+    timedelta as _timedelta,
 )  # noqa: E402 – used only in this section
 
 
@@ -1314,3 +1316,13 @@ class TestPlanStart:
         # The grid the arrays are laid on: the request's midnight, result from 04:00.
         assert result["plan_anchor"] == "2026-11-23T00:00:00+01:00"
         assert result["plan_slot"] == 4
+
+    def test_run_the_scheduler_ends_early_is_planned_from_the_next_hour(
+        self, base_url, berlin_timezone
+    ):
+        """The aligned run ends ALIGNED_RUN_LEAD_SECONDS early, inside the margin."""
+        backend = self._backend(base_url, berlin_timezone)
+        boundary = berlin_timezone.localize(_real_datetime(2026, 11, 23, 4, 0, 0))
+        started = boundary - _timedelta(seconds=58 + ALIGNED_RUN_LEAD_SECONDS)
+
+        assert backend._plan_start(started) == boundary

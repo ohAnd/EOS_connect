@@ -619,3 +619,76 @@ class TestShutdown:
 
     def test_shutdown_does_not_raise(self, inverter):
         inverter.shutdown()  # should not raise
+
+
+# =========================================================================
+# Discharging into the grid (#249)
+# =========================================================================
+
+
+DISCHARGE_TO_GRID = [
+    {
+        "service": "number.set_value",
+        "entity_id": "number.inverter_discharge_power",
+        "data_template": {"value": "{{ power }}"},
+    },
+    {
+        "service": "number.set_value",
+        "entity_id": "number.inverter_export_limit",
+        "data_template": {"value": "{{ export_power }}"},
+    },
+    {
+        "service": "select.select_option",
+        "entity_id": "select.inverter_mode",
+        "data": {"option": "Force Discharge"},
+    },
+]
+
+
+class TestDischargeToGrid:
+    """The optional discharge_to_grid sequence, with the planned power."""
+
+    def test_without_the_sequence_it_cannot_force_a_discharge(self, inverter):
+        assert inverter.supports_force_discharge is False
+
+    def test_the_sequence_makes_it_able_to(self, default_config):
+        default_config["discharge_to_grid"] = DISCHARGE_TO_GRID
+        assert InverterHA(default_config).supports_force_discharge is True
+
+    def test_a_sequence_given_as_json_text_counts(self, default_config):
+        import json  # pylint: disable=import-outside-toplevel
+
+        default_config["discharge_to_grid"] = json.dumps(DISCHARGE_TO_GRID)
+        assert InverterHA(default_config).supports_force_discharge is True
+
+    @patch("src.interfaces.inverters.inverter_ha.requests.post")
+    def test_the_sequence_gets_both_powers(self, mock_post, default_config):
+        mock_post.return_value = Mock(raise_for_status=Mock())
+        default_config["discharge_to_grid"] = DISCHARGE_TO_GRID
+        inverter = InverterHA(default_config)
+
+        assert inverter.set_mode_force_discharge(3000, 2400) is True
+
+        payloads = [call[1]["json"] for call in mock_post.call_args_list]
+        assert payloads[0]["value"] == 3000
+        assert payloads[1]["value"] == 2400
+        assert payloads[2]["option"] == "Force Discharge"
+        assert inverter.current_mode == "force_discharge"
+
+    @patch("src.interfaces.inverters.inverter_ha.requests.post")
+    def test_without_an_export_share_both_are_the_battery_power(
+        self, mock_post, default_config
+    ):
+        mock_post.return_value = Mock(raise_for_status=Mock())
+        default_config["discharge_to_grid"] = DISCHARGE_TO_GRID
+        InverterHA(default_config).set_mode_force_discharge(1800)
+        payloads = [call[1]["json"] for call in mock_post.call_args_list]
+        assert payloads[0]["value"] == payloads[1]["value"] == 1800
+
+    @patch("src.interfaces.inverters.inverter_ha.requests.post")
+    def test_without_the_sequence_discharge_is_allowed(self, mock_post, inverter):
+        mock_post.return_value = Mock(raise_for_status=Mock())
+        inverter.set_mode_force_discharge(3000, 2400)
+        payloads = [call[1]["json"] for call in mock_post.call_args_list]
+        assert payloads == [{"entity_id": "select.inverter_mode", "option": "Self Use"}]
+        assert inverter.current_mode == "allow_discharge"

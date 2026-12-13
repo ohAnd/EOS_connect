@@ -522,3 +522,25 @@ class TestDynamicOverridePVGreaterLoad:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+class TestModeOverrideModes:
+    """``set_mode_override`` takes only the modes an override may set."""
+
+    @pytest.mark.parametrize("mode", [0, 1, 2, 4, 5])
+    def test_an_overridable_mode_is_applied(self, config_base, berlin_timezone, mode):
+        base_control = BaseControl(config_base, berlin_timezone, 3600)
+        base_control.set_override_duration(30)
+        base_control.set_mode_override(mode)
+        assert base_control.get_override_active_and_endtime()[0] is True
+        assert base_control.get_current_overall_state_number() == mode
+
+    @pytest.mark.parametrize("mode", [-1, 3, 6, 42])
+    def test_any_other_mode_is_refused(self, config_base, berlin_timezone, mode):
+        # `mode >= 0 or mode <= 2` let every integer through, -1 and 42 included.
+        base_control = BaseControl(config_base, berlin_timezone, 3600)
+        base_control.set_override_duration(30)
+        before = base_control.get_current_overall_state_number()
+        base_control.set_mode_override(mode)
+        assert base_control.get_override_active_and_endtime()[0] is False
+        assert base_control.get_current_overall_state_number() == before

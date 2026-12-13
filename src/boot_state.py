@@ -50,7 +50,6 @@ STEPS = (
     ("pv_autoscale", "PV auto-scaling"),
     ("load_sensors", "Managed load sensors"),
     ("settle", "Waiting for interfaces"),
-    ("pv_wait", "Waiting for PV forecast"),
     ("battery_price", "Battery price"),
     ("update_checker", "Update check"),
     ("scheduler", "Optimization scheduler"),

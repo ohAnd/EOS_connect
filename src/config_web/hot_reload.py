@@ -11,6 +11,12 @@ Supported fields (Priority 1 — Price):
 - ``price.feed_in_price``  (also triggers immediate run via ``_PRICE_RUN_TRIGGERS``)
 - ``price.negative_price_switch``
 
+Supported fields (Grid fees, §14a module 3 — re-applied without a fetch, then a run):
+- ``price.grid_fee_schedule_enabled``
+- ``price.grid_fee_standard_ct``, ``price.grid_fee_high_ct``, ``price.grid_fee_low_ct``
+- ``price.grid_fee_vat_pct``
+- ``price.grid_fee_windows_q1`` … ``price.grid_fee_windows_q4``
+
 Supported fields (Price data source reload — immediate data fetch):
 - ``price.source``  (triggers immediate fetch if switching TO timeseries; 
     defers if switching FROM timeseries)
@@ -43,6 +49,8 @@ Supported fields (Priority 1 — Optimizer):
 - ``eos.dyn_override_discharge_allowed_pv_greater_load``
   (also triggers immediate run via ``_OPTIMIZER_RUN_TRIGGERS``)
 - ``eos.pv_battery_charge_control_enabled``
+- ``eos.battery_charge_from_grid`` (also triggers an immediate run)
+- ``eos.battery_discharge_to_grid`` (also triggers an immediate run)
 
 Supported fields (Local EVopt strategies):
 - ``eos.local_evopt_charging_strategy``
@@ -51,6 +59,9 @@ Supported fields (Local EVopt strategies):
 - ``eos.local_evopt_terminal_soc_value``
 - ``eos.local_evopt_plan_stability_scope``
 - ``eos.local_evopt_plan_stability_weight``
+
+Supported fields (Load profiles):
+- ``load.profiles``  (also triggers an immediate run)
 
 Supported fields (External EVopt):
 - ``eos.external_evopt_terminal_soc_value``
@@ -65,6 +76,7 @@ Reloading would cause redundant API fetches (one per installation). Background u
 handles these sources more efficiently.
 """
 
+import json
 import logging
 import threading
 
@@ -81,6 +93,20 @@ _PRICE_FIELD_MAP = {
     "price.fixed_price_adder_ct": ("fixed_price_adder_ct", float),
     "price.relative_price_multiplier": ("relative_price_multiplier", float),
     "price.feed_in_price": ("feed_in_tariff_price", float),
+}
+
+# Module 3 grid fees: the whole schedule is rebuilt from the price section and
+# served on the last fetched prices, so any of them changes the plan's input.
+_GRID_FEE_FIELDS = {
+    "price.grid_fee_schedule_enabled",
+    "price.grid_fee_standard_ct",
+    "price.grid_fee_high_ct",
+    "price.grid_fee_low_ct",
+    "price.grid_fee_vat_pct",
+    "price.grid_fee_windows_q1",
+    "price.grid_fee_windows_q2",
+    "price.grid_fee_windows_q3",
+    "price.grid_fee_windows_q4",
 }
 
 # Price data source fields that require reload (timeseries URL/path/token/unit)
@@ -130,6 +156,8 @@ _OPTIMIZER_FIELD_MAP = {
     "eos.timeout": ("timeout", int),
     "eos.dyn_override_discharge_allowed_pv_greater_load": ("dyn_override_discharge_allowed", bool),
     "eos.pv_battery_charge_control_enabled": ("pv_battery_charge_control_enabled", bool),
+    "eos.battery_charge_from_grid": ("battery_charge_from_grid", bool),
+    "eos.battery_discharge_to_grid": ("battery_discharge_to_grid", bool),
 }
 
 # Map of local_evopt strategy keys to (backend_attr_name, coerce_fn)
@@ -150,6 +178,8 @@ _EXTERNAL_EVOPT_FIELD_MAP = {
 # Optimizer keys whose change immediately invalidates the current result
 _OPTIMIZER_RUN_TRIGGERS = {
     "eos.dyn_override_discharge_allowed_pv_greater_load",
+    "eos.battery_charge_from_grid",
+    "eos.battery_discharge_to_grid",
 }
 
 # Price keys whose change immediately invalidates the current optimization result
@@ -243,6 +273,7 @@ class HotReloadAdapter:
         pv_interface: Running PvInterface instance (or None).
         optimization_interface: Running OptimizationInterface instance (or None).
         load_manager: Running ManagedLoadManager instance (or None).
+        load_profiles: Running LoadProfiles instance (or None).
         config_provider: Callable that returns the current merged config dict (or None).
         on_run_trigger: Optional callable() invoked after a hot-reload that makes the
             current optimization result stale (e.g. strategy change).  Typically wired
@@ -262,6 +293,7 @@ class HotReloadAdapter:
         on_run_trigger=None,
         pv_reload_debounce_seconds=0.3,
         load_manager=None,
+        load_profiles=None,
     ):
         self._price = price_interface
         self._battery = battery_interface
@@ -269,6 +301,7 @@ class HotReloadAdapter:
         self._optimizer = optimization_interface
         self._feed_in_price = feed_in_price_interface
         self._load_manager = load_manager
+        self._load_profiles = load_profiles
         self._config_provider = config_provider
         self.on_run_trigger = on_run_trigger
         self._pv_reload_debounce_seconds = pv_reload_debounce_seconds
@@ -296,6 +329,8 @@ class HotReloadAdapter:
 
         if key in _PRICE_FIELD_MAP:
             self._apply_price(key, new_value)
+        elif key in _GRID_FEE_FIELDS:
+            self._apply_grid_fees(key)
         elif key in _PRICE_DATA_FIELDS:
             # If price.source changed, pass the new source to avoid stale config
             force_source = new_value if key == "price.source" else None
@@ -322,8 +357,33 @@ class HotReloadAdapter:
             self._schedule_pv_reload(key, new_value)
         elif key.startswith(_MANAGED_LOAD_PREFIX) or key in _MANAGED_LOAD_GLOBAL_KEYS:
             self._apply_managed_load(key)
+        elif key == "load.profiles":
+            self._apply_load_profiles(key, new_value)
         else:
             return  # Not a hot-reloadable key — skip silently
+
+    def _apply_load_profiles(self, key, new_value):
+        """Apply the load profiles and plan again with them."""
+        if self._load_profiles is None:
+            return
+        if isinstance(new_value, str):
+            try:
+                new_value = json.loads(new_value)
+            except ValueError:
+                pass  # set_profiles names the problem below
+        try:
+            self._load_profiles.set_profiles(new_value)
+        except (TypeError, ValueError) as exc:
+            logger.warning(
+                "[HotReload] Keeping the load profiles, %s is unusable: %s", key, exc
+            )
+            return
+        self._applied_keys.append(key)
+        logger.info(
+            "[HotReload] Updated load profiles: %s",
+            ", ".join(self._load_profiles.names()) or "none",
+        )
+        self._fire_run_trigger(key)
 
     def _apply_managed_load(self, key):
         """
@@ -398,6 +458,32 @@ class HotReloadAdapter:
         # Feed-in price change invalidates the current optimization result
         if key in _PRICE_RUN_TRIGGERS:
             self._fire_run_trigger(key)
+
+    def _apply_grid_fees(self, key):
+        """
+        Rebuild the module 3 schedule and serve the last prices with it.
+
+        Read from the merged config rather than the changed value alone: the
+        schedule needs every fee and window, and a PUT of several of them
+        notifies once per key after the config is rebuilt.
+        """
+        if self._price is None or self._config_provider is None:
+            logger.debug("[HotReload] No price interface/config provider — skipping %s", key)
+            return
+        try:
+            config = self._config_provider()
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.warning("[HotReload] Cannot read merged config for grid fees: %s", exc)
+            return
+        if not isinstance(config, dict):
+            return
+        try:
+            self._price.configure_grid_fees(config.get("price", {}) or {})
+        except AttributeError:
+            return
+        self._applied_keys.append(key)
+        logger.info("[HotReload] Grid fees (module 3) re-applied after %s", key)
+        self._fire_run_trigger(key)
 
     def _apply_feed_in_price(self, key, new_value):
         """Apply a feed-in price related config change."""

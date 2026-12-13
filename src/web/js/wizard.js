@@ -1040,7 +1040,7 @@ class SetupWizard {
         if (v.pattern && typeof value === "string") {
             try {
                 if (!new RegExp(v.pattern).test(value)) {
-                    return `Invalid format`;
+                    return v.pattern_message || `Invalid format`;
                 }
             } catch {
                 // skip broken regex

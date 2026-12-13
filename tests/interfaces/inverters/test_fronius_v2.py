@@ -228,3 +228,51 @@ class TestFroniusV2TimeOfUseModes(FroniusTimeOfUseTestSuite):
             instance = FroniusV2(config)
         instance.set_time_of_use = MagicMock(return_value=True)
         return instance
+
+
+class TestFroniusV2ForceDischarge:
+    """
+    Discharging into the grid (#249): one DISCHARGE_MIN rule at the planned power.
+
+    The rule sits on the battery side, so it takes the battery's whole planned
+    power - house and export - and a house drawing more is still covered.
+    """
+
+    @pytest.fixture
+    def fronius(self):
+        config = {
+            "address": "192.168.1.102",
+            "type": "fronius_gen24",
+            "max_pv_charge_rate": 5000,
+            "max_grid_charge_rate": 3000,
+        }
+        with patch("src.interfaces.inverters.fronius_v2.requests.Session"):
+            instance = FroniusV2(config)
+        instance.set_time_of_use = MagicMock(return_value=True)
+        return instance
+
+    def test_the_gen24_can_force_a_discharge(self, fronius):
+        assert fronius.supports_force_discharge is True
+
+    def test_one_discharge_min_rule_at_the_battery_power(self, fronius):
+        fronius.set_mode_force_discharge(3000, 2700)
+
+        fronius.set_time_of_use.assert_called_once()
+        rules = fronius.set_time_of_use.call_args[0][0]
+        assert len(rules) == 1
+        assert rules[0]["ScheduleType"] == "DISCHARGE_MIN"
+        assert rules[0]["Power"] == 3000
+        assert rules[0]["Active"] is True
+        assert rules[0]["TimeTable"] == {"Start": "00:00", "End": "23:59"}
+        assert all(rules[0]["Weekdays"].values())
+
+    def test_no_rule_of_another_mode_survives(self, fronius):
+        # The list replaces every rule: no DISCHARGE_MAX 0 or CHARGE_MIN left over.
+        fronius.set_mode_force_discharge(1500)
+        types = {rule["ScheduleType"] for rule in fronius.set_time_of_use.call_args[0][0]}
+        assert types == {"DISCHARGE_MIN"}
+
+    def test_without_a_power_discharge_is_simply_allowed(self, fronius):
+        fronius.set_mode_force_discharge(0)
+        rules = fronius.set_time_of_use.call_args[0][0]
+        assert [rule["ScheduleType"] for rule in rules] == ["CHARGE_MAX"]

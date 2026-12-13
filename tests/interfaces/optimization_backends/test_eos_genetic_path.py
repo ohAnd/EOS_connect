@@ -630,7 +630,7 @@ class TestPathSelection:
     EOS_MODULE = "src.interfaces.optimization_backends.optimization_backend_eos"
 
     @staticmethod
-    def _backend(time_frame_base, supported, profiles=False):
+    def _backend(time_frame_base, supported, profiles=False, feed_in=False):
         """Build an EOSBackend against a mocked EOS, with capability forced."""
         from src.interfaces.optimization_backends.optimization_backend_eos import (
             EOSBackend,
@@ -664,6 +664,8 @@ class TestPathSelection:
             module + ".supports_genetic_optimize", return_value=supported
         ) as probe, patch(
             module + ".supports_device_profiles", return_value=profiles
+        ), patch(
+            module + ".supports_battery_feed_in", return_value=feed_in
         ):
             backend = EOSBackend(
                 "http://eos:8503", time_frame_base, BERLIN

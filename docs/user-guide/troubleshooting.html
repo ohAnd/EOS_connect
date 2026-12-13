@@ -337,6 +337,49 @@ KeyError: 0</code></pre>
                             successful run has stored a price curve. If it persists, check that
                             energyforecast.de is reachable from the container.</p>
 
+                        <h3 id="tb-waiting-for-input">"Waiting for input data" after a start</h3>
+                        <p><strong>Symptom:</strong> right after a start the dashboard shows
+                            <em>Waiting for input data</em> instead of the chart: a list of the
+                            input series, each marked <em>ready</em> or <em>loading</em>, and a
+                            bar that runs down to the next check. Once everything is there it
+                            reads <em>Calculating the first plan</em> until the chart appears. The
+                            log reports:</p>
+                        <pre><code>[OPTIMIZATION] Waiting for input data (PV forecast) - next check in 15 s</code></pre>
+                        <p><strong>Cause:</strong> the PV forecast, the electricity prices and the
+                            feed-in prices are fetched in the background once EOS Connect is up. The
+                            optimization needs all of them and does not run on an empty series: no
+                            optimizer can plan with it, and a PV forecast taken as zero would be a
+                            plan for a day without sun. Until each source has delivered once, the
+                            optimization checks again every 15&nbsp;seconds and leaves the inverter
+                            as it is. MQTT publishes <code>waiting for input data</code> on
+                            <code>optimization/state</code> meanwhile.</p>
+                        <p><strong>What to do:</strong> usually nothing &mdash; the first optimization
+                            follows within seconds of the last missing source, typically well under a
+                            minute after the start. If the wait lasts five minutes, the dashboard
+                            names the missing series with a link to the configuration, and the log
+                            says so once:</p>
+                        <pre><code>[OPTIMIZATION] Still no PV forecast after 5 min - no optimization until it is there; check the source's configuration and the log</code></pre>
+                        <p>Then that source is not answering at all: look further up in the log for
+                            its own error messages, and check its settings. Without PV configured,
+                            nothing is waited for &mdash; the optimization plans with no PV.</p>
+
+                        <h3 id="tb-no-battery-feed-in">The plan no longer sells battery energy at night</h3>
+                        <p><strong>Symptom:</strong> with a dynamic feed-in tariff the built-in optimizer or
+                            EVopt used to plan feeding the battery into the grid when that paid, and now it
+                            only discharges for the house. On the EOS server, direct marketing turned on in
+                            EOSdash is off again after the next run.</p>
+                        <p><strong>Cause:</strong> discharging into the grid is a setting of its own,
+                            <code>eos.battery_discharge_to_grid</code>, and off by default. The plan only
+                            contains it where the inverter can be made to deliver it &mdash; otherwise it
+                            would count feed-in revenue for energy the inverter keeps for the house. On the
+                            EOS server, EOS Connect sets <code>feedintariff.direct_marketing_enabled</code>
+                            from this setting on every run.</p>
+                        <p><strong>What to do:</strong> if you want the battery to feed in, turn the setting
+                            on &mdash; it needs Fronius GEN24, Victron, or Home Assistant with a
+                            <code>discharge_to_grid</code> sequence. See
+                            <a href="config-optimizer.html#grid-permissions">Charging from and discharging into
+                            the grid</a>.</p>
+
                         <h3 id="tb-optimization-pause">The optimization pauses for a whole quarter hour</h3>
                         <p><strong>Symptom:</strong> in quarter-hourly mode the optimization usually runs
                             several times per slot, but now and then the log shows a pause of a full
@@ -358,12 +401,13 @@ KeyError: 0</code></pre>
 04:00:01 [Main] Inverter mode set to MODE CHARGE FROM GRID with 1500 W (_____|||||_____)</code></pre>
                         <p><strong>Cause:</strong> this endpoint plans whole hours only, and assumes the hour
                             it starts with is still fully ahead. EOS Connect therefore plans the run that is
-                            timed to end on the full hour from the new hour. That run usually finishes a
-                            moment after the hour; until it arrives, what the previous run planned for the
-                            new hour applies, and that run was still booking the remaining charge into the
-                            hour that was ending. A run that finishes a few seconds early leaves the running
-                            hour as the previous run decided, and logs
-                            <code>Run ended before the slot it was planned from</code>.</p>
+                            timed to end on the full hour from the new hour, and times it to finish 20 seconds
+                            before the hour: the running hour keeps what the previous run decided, logged as
+                            <code>Run ended before the slot it was planned from</code>, and the new plan is
+                            ready on the boundary. A run that takes more than 20 seconds longer than usual
+                            still finishes after the hour; until it arrives, what the previous run planned for
+                            the new hour applies, and that run was still booking the remaining charge into the
+                            hour that was ending.</p>
                         <p>The run that ends at midnight is the exception: <code>start_hour</code> cannot name
                             the first hour of the next day, so it is planned from 23:00, and a charge running
                             past midnight can pause until the next run.</p>

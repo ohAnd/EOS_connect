@@ -55,6 +55,12 @@ _SERIES = {
         None,
         "mdi:battery-arrow-down",
     ),
+    "discharge_to_grid": (
+        "Forecast Discharge To Grid",
+        "W",
+        "power",
+        "mdi:home-export-outline",
+    ),
     "cost": ("Forecast Cost", "CURRENCY", None, "mdi:cash-minus"),
     "revenue": ("Forecast Revenue", "CURRENCY", None, "mdi:cash-plus"),
 }
@@ -131,6 +137,16 @@ def build_values(response, request, time_frame_base, dyn_override=None):
     ems = (request or {}).get("ems") or {}
 
     charge_from_grid, discharge = _control_flags(response, dyn_override)
+    # The battery's planned discharge power where it feeds in, in W. The response
+    # holds each slot's energy as a share of an hour at the battery's limit (the
+    # ac_charge convention), so a quarter-hour slot is scaled up by four.
+    pv_akku = (request or {}).get("pv_akku") or {}
+    watts_per_share = (
+        float(pv_akku.get("max_charge_power_w") or 0) * 3600 / time_frame_base
+    )
+    discharge_to_grid = [
+        (value or 0) * watts_per_share for value in response.get("discharge_to_grid") or []
+    ]
 
     grid = (current, anchor_ts, time_frame_base)
 
@@ -148,6 +164,7 @@ def build_values(response, request, time_frame_base, dyn_override=None):
         "pv": midnight(ems.get("pv_prognose_wh"), 1),
         "charge_from_grid": midnight(charge_from_grid, 0),
         "discharge_allowed": midnight(discharge, 0),
+        "discharge_to_grid": midnight(discharge_to_grid, 0),
         "cost": from_run(result.get("Kosten_Euro_pro_Stunde"), 4),
         "revenue": from_run(result.get("Einnahmen_Euro_pro_Stunde"), 4),
     }

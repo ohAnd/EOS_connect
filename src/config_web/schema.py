@@ -157,6 +157,18 @@ MANAGED_LOAD_VALUE_UNITS = ["W", "kW", "Wh", "kWh"]
 # Types for which a cover, and a swimming season, mean anything.
 MANAGED_LOAD_COVER_TYPES = ["pool_heatpump"]
 
+# One quarter's module 3 windows, e.g. "NT 00:00-06:00, HT 17:00-20:00", or empty.
+# Same as interfaces.grid_fees.WINDOWS_PATTERN (pinned by test_grid_fee_settings).
+GRID_FEE_WINDOWS_PATTERN = (
+    r"^\s*$|^\s*(?:[HhNn][Tt]\s+\d{1,2}:\d{2}\s*-\s*\d{1,2}:\d{2})"
+    r"(?:\s*,\s*[HhNn][Tt]\s+\d{1,2}:\d{2}\s*-\s*\d{1,2}:\d{2})*\s*$"
+)
+
+GRID_FEE_WINDOWS_MESSAGE = (
+    "Windows like 'NT 00:00-06:00, HT 17:00-20:00' (HT or NT, start-end, comma-separated)"
+    " - or empty"
+)
+
 # Placement strategies offered to the user.
 MANAGED_LOAD_STRATEGIES = ["combined", "cheapest_slots", "pv_surplus"]
 
@@ -761,6 +773,27 @@ _ALL_FIELDS: list[FieldDef] = [
         display_group="Managed Loads",
     ),
     FieldDef(
+        key="load.profiles",
+        field_type="json",
+        default=[
+            {"name": "Home office", "blocks": [0] * 4 + [300] * 5 + [0] * 3},
+            {"name": "Guests evening", "blocks": [0] * 9 + [500] * 3},
+            {"name": "Visitors all day", "blocks": [0] * 4 + [200] * 8},
+        ],
+        section="load",
+        level="expert",
+        description=(
+            "Named load profiles: up to 8, each 12 blocks of 2 h with an extra "
+            "average power in W, from 00-02 to 22-24. A profile is switched on for "
+            "a day in the dashboard or over MQTT and raises that day's household "
+            "load forecast; managed loads are not raised. Easiest to edit in the "
+            "dashboard's Load Profile overlay"
+        ),
+        hot_reload=True,
+        help_url="config-data.html#load",
+        display_group="Load Profiles",
+    ),
+    FieldDef(
         key="load.managed_loads_cycle_seconds",
         field_type="int",
         default=300,
@@ -872,13 +905,66 @@ _ALL_FIELDS: list[FieldDef] = [
         display_group="Optimization",
         hot_reload=True,
     ),
+    # --- What the EVopt plans may do with the grid (#249) ---
+    FieldDef(
+        key="eos.battery_charge_from_grid",
+        field_type="bool",
+        default=True,
+        section="eos",
+        level="standard",
+        description=(
+            "Let the plan charge the battery from the grid when power is cheap."
+            " Off keeps the battery on PV only, for example to keep battery"
+            " feed-in eligible for the feed-in tariff"
+        ),
+        labels=[],
+        help_url="config-optimizer.html#grid-permissions",
+        depends_on={"eos.source": ["evopt", "local_evopt"]},
+        display_group="Optimization",
+        hot_reload=True,
+    ),
+    FieldDef(
+        key="eos.battery_discharge_to_grid",
+        field_type="bool",
+        default=False,
+        section="eos",
+        level="standard",
+        description=(
+            "Let the plan discharge the battery into the grid when feeding in pays."
+            " Needs an inverter that can force a discharge - and with the EOS"
+            " server a build that plans battery feed-in"
+        ),
+        labels=[],
+        help_url="config-optimizer.html#grid-permissions",
+        depends_on={"eos.source": ["eos_server", "evopt", "local_evopt"]},
+        display_group="Optimization",
+        hot_reload=True,
+        notice_when={
+            # The plan only sells battery energy where the inverter can be made to
+            # deliver it (OptimizationInterface.apply_grid_permissions).
+            "when": {
+                "eos.battery_discharge_to_grid": [True],
+                "inverter.type": [
+                    "fronius_gen24_legacy",
+                    "evcc",
+                    "default",
+                ],
+            },
+            "text": (
+                "This inverter cannot force a discharge, so the setting has no"
+                " effect: the plan keeps the battery for the house. With Home"
+                " Assistant it needs a discharge_to_grid sequence."
+            ),
+            "link": "inverter",
+        },
+    ),
     FieldDef(
         key="eos.dyn_override_discharge_allowed_pv_greater_load",
         field_type="bool",
         default=False,
         section="eos",
         level="standard",
-        description="Allow discharge when PV forecast exceeds load, even if optimizer says avoid",
+        description="Allow discharge when PV forecast exceeds load (incl. scheduled managed loads), even if optimizer says avoid",
         labels=[],
         help_url="config-optimizer.html#dyn-override",
         display_group="Advanced",
@@ -1167,6 +1253,161 @@ _ALL_FIELDS: list[FieldDef] = [
         help_url="config-price.html#price",
         hot_reload=True,
         display_group="Grid Price - Adjustments",
+    ),
+    # --- Time-variable grid fees, §14a EnWG module 3 (#51) ---
+    FieldDef(
+        key="price.grid_fee_schedule_enabled",
+        field_type="bool",
+        default=False,
+        section="price",
+        level="standard",
+        description=(
+            "Apply your grid operator's module 3 windows (§14a EnWG) to the price:"
+            " in an HT or NT window the standard grid fee is swapped for the window's."
+            " Leave off if your price already includes them"
+        ),
+        labels=[],
+        help_url="config-price.html#grid-fees",
+        hot_reload=True,
+        display_group="Grid Fees (§14a Module 3)",
+    ),
+    FieldDef(
+        key="price.grid_fee_standard_ct",
+        field_type="float",
+        default=0.0,
+        section="price",
+        level="standard",
+        description="Standard grid fee (ST) in ct/kWh, net as on the price sheet",
+        labels=[],
+        help_url="config-price.html#grid-fees",
+        validation={"min": 0},
+        depends_on={"price.grid_fee_schedule_enabled": [True]},
+        hot_reload=True,
+        display_group="Grid Fees (§14a Module 3)",
+    ),
+    FieldDef(
+        key="price.grid_fee_high_ct",
+        field_type="float",
+        default=0.0,
+        section="price",
+        level="standard",
+        description="High-load grid fee (HT) in ct/kWh, net as on the price sheet",
+        labels=[],
+        help_url="config-price.html#grid-fees",
+        validation={"min": 0},
+        depends_on={"price.grid_fee_schedule_enabled": [True]},
+        hot_reload=True,
+        display_group="Grid Fees (§14a Module 3)",
+    ),
+    FieldDef(
+        key="price.grid_fee_low_ct",
+        field_type="float",
+        default=0.0,
+        section="price",
+        level="standard",
+        description="Low-load grid fee (NT) in ct/kWh, net as on the price sheet",
+        labels=[],
+        help_url="config-price.html#grid-fees",
+        validation={"min": 0},
+        depends_on={"price.grid_fee_schedule_enabled": [True]},
+        hot_reload=True,
+        display_group="Grid Fees (§14a Module 3)",
+    ),
+    FieldDef(
+        key="price.grid_fee_vat_pct",
+        field_type="float",
+        default=19.0,
+        section="price",
+        level="standard",
+        description="VAT in percent, applied to the difference between the fees",
+        labels=[],
+        help_url="config-price.html#grid-fees",
+        validation={"min": 0, "max": 100},
+        depends_on={"price.grid_fee_schedule_enabled": [True]},
+        hot_reload=True,
+        display_group="Grid Fees (§14a Module 3)",
+    ),
+    # The pattern is grid_fees.WINDOWS_PATTERN - copied, as this module imports
+    # nothing cross-package; test_grid_fee_settings pins the two equal.
+    FieldDef(
+        key="price.grid_fee_windows_q1",
+        field_type="str",
+        default="",
+        section="price",
+        level="standard",
+        description=(
+            "Q1 windows, e.g. 'NT 00:00-06:00, HT 17:00-20:00'. Empty: no module 3"
+            " in this quarter"
+        ),
+        labels=[],
+        help_url="config-price.html#grid-fees",
+        validation={
+            "pattern": GRID_FEE_WINDOWS_PATTERN,
+            "pattern_message": GRID_FEE_WINDOWS_MESSAGE,
+        },
+        depends_on={"price.grid_fee_schedule_enabled": [True]},
+        hot_reload=True,
+        display_group="Grid Fees (§14a Module 3)",
+    ),
+    FieldDef(
+        key="price.grid_fee_windows_q2",
+        field_type="str",
+        default="",
+        section="price",
+        level="standard",
+        description=(
+            "Q2 windows, e.g. 'NT 00:00-06:00, HT 17:00-20:00'. Empty: no module 3"
+            " in this quarter"
+        ),
+        labels=[],
+        help_url="config-price.html#grid-fees",
+        validation={
+            "pattern": GRID_FEE_WINDOWS_PATTERN,
+            "pattern_message": GRID_FEE_WINDOWS_MESSAGE,
+        },
+        depends_on={"price.grid_fee_schedule_enabled": [True]},
+        hot_reload=True,
+        display_group="Grid Fees (§14a Module 3)",
+    ),
+    FieldDef(
+        key="price.grid_fee_windows_q3",
+        field_type="str",
+        default="",
+        section="price",
+        level="standard",
+        description=(
+            "Q3 windows, e.g. 'NT 00:00-06:00, HT 17:00-20:00'. Empty: no module 3"
+            " in this quarter"
+        ),
+        labels=[],
+        help_url="config-price.html#grid-fees",
+        validation={
+            "pattern": GRID_FEE_WINDOWS_PATTERN,
+            "pattern_message": GRID_FEE_WINDOWS_MESSAGE,
+        },
+        depends_on={"price.grid_fee_schedule_enabled": [True]},
+        hot_reload=True,
+        display_group="Grid Fees (§14a Module 3)",
+    ),
+    FieldDef(
+        key="price.grid_fee_windows_q4",
+        field_type="str",
+        default="",
+        section="price",
+        level="standard",
+        description=(
+            "Q4 windows, e.g. 'NT 00:00-06:00, HT 17:00-20:00'. Empty: no module 3"
+            " in this quarter"
+        ),
+        labels=[],
+        help_url="config-price.html#grid-fees",
+        validation={
+            "pattern": GRID_FEE_WINDOWS_PATTERN,
+            "pattern_message": GRID_FEE_WINDOWS_MESSAGE,
+        },
+        depends_on={"price.grid_fee_schedule_enabled": [True]},
+        hot_reload=True,
+        display_group="Grid Fees (§14a Module 3)",
     ),
     FieldDef(
         key="price.fixed_24h_array",
@@ -2239,6 +2480,24 @@ _ALL_FIELDS: list[FieldDef] = [
         display_group="Hardware",
     ),
     FieldDef(
+        key="inverter.victron_avoid_discharge_method",
+        field_type="select",
+        default="external_control",
+        section="inverter",
+        level="standard",
+        description=(
+            "How Victron holds the battery in 'avoid discharge': external_control "
+            "writes a 0 W AC setpoint (suits AC-coupled PV); min_soc keeps ESS "
+            "running and raises its minimum SoC to the current SoC (use when most "
+            "PV is DC-coupled via MPPT)"
+        ),
+        labels=["restart_required"],
+        help_url="config-battery.html#victron-avoid-discharge",
+        validation={"choices": ["external_control", "min_soc"]},
+        depends_on={"inverter.type": ["victron"]},
+        display_group="Hardware",
+    ),
+    FieldDef(
         key="inverter.user",
         field_type="str",
         default="customer",
@@ -2325,6 +2584,23 @@ _ALL_FIELDS: list[FieldDef] = [
         section="inverter",
         level="standard",
         description="Array of Home Assistant service calls for discharge-allowed mode",
+        labels=["restart_required"],
+        help_url="config-battery.html#inverter",
+        depends_on={"inverter.type": ["homeassistant"]},
+        display_group="Home Assistant Service Calls",
+    ),
+    FieldDef(
+        key="inverter.discharge_to_grid",
+        field_type="json",
+        default=[],
+        section="inverter",
+        level="standard",
+        description=(
+            "Optional array of Home Assistant service calls that make the inverter"
+            " discharge the battery into the grid; {{ power }} is the battery's"
+            " planned discharge power in W, {{ export_power }} the part of it for"
+            " the grid. Needed for 'discharge battery to grid'"
+        ),
         labels=["restart_required"],
         help_url="config-battery.html#inverter",
         depends_on={"inverter.type": ["homeassistant"]},
