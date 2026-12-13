@@ -1247,14 +1247,24 @@ python scripts/timeseries_doctor.py \
                         charging positive, some negative; some report import positive, some export positive.
                         Getting it backwards silently inverts your stored-energy costing.</p>
 
-                    <p>So EOS Connect works it out. On the first run of the battery price handler it takes the
+                    <p>So EOS Connect works it out, on every run of the battery price handler. It takes the
                         last 48 hours of battery, PV, grid and load history, tests all four sign combinations
                         against the energy balance PV + grid + battery = load, and keeps whichever produces the
-                        smallest average error. The result is cached for the session and logged, so you can
-                        confirm it:</p>
+                        smallest average error. Only moments that every one of those histories covers count:
+                        right after a Home Assistant restart a history can start at the restart, and the time
+                        before it says nothing.</p>
+
+                    <p>A battery sensor that only ever goes one way settles the battery sign by itself. A
+                        charge-power sensor that is never negative has charging positive, whatever the balance
+                        says &mdash; read the other way, it would show no charging at all. The grid sign is
+                        always left to the balance.</p>
+
+                    <p>A run with too few samples or a close call is a guess. It keeps the answer of an
+                        earlier run and is used only when there is none yet. A change is logged, so you can
+                        confirm the result:</p>
 
                     <pre><code>curl -s "http://localhost:8081/logs?limit=500" \
-  | jq -r '.logs[] | select(.message | test("Detected conventions")) | .message'</code></pre>
+  | jq -r '.logs[] | select(.message | test("Sensor conventions")) | .message'</code></pre>
 
                     <p>Detection needs battery, grid and load history to work with. Without them it falls back
                         to the common convention &mdash; charging positive, import positive &mdash; which is
