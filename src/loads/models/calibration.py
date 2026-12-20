@@ -255,7 +255,8 @@ class ThermalCalibrator:
                  air_coefficient=0.0, cover_loss_factor=1.0, idle_power_w=None,
                  loss_coefficient_min=LOSS_COEFFICIENT_MIN,
                  loss_coefficient_max=LOSS_COEFFICIENT_MAX,
-                 learn_cop=True, min_window_change_k=0.0):
+                 learn_cop=True, min_window_change_k=0.0,
+                 learn_solar=True):
         self.volume_m3 = float(volume_m3 or 0.0)
         self.surface_m2 = float(surface_m2 or 0.0)
         # The plausibility band for the loss coefficient belongs to the kind of store,
@@ -269,6 +270,10 @@ class ThermalCalibrator:
         # temperature alone, and must hold the COP rather than let it absorb the sun.
         # A heat meter, where there is one, measures it regardless of this flag.
         self.learn_cop = bool(learn_cop)
+        # Whether the fit may credit the sun. No sunshine reaches a store indoors, so
+        # a gain fitted to the PV forecast there is heat from somewhere else - and
+        # spending it as free heat cancelled the demand of a hot water tank.
+        self.learn_solar = bool(learn_solar)
         # The smallest temperature change a window must span, on top of the sensor's
         # resolution. A pool's noise is its thermometer's rounding, so three ticks is
         # enough. A house's noise is the house: a floor still giving off the heat of the
@@ -612,7 +617,8 @@ class ThermalCalibrator:
         bright = sum(1 for value in solars if brightest > 0 and value >= threshold)
         dark = len(solars) - bright
         self.solar_identified = (
-            brightest > 0 and bright >= SOLAR_MIN_ROWS and dark >= SOLAR_MIN_ROWS
+            self.learn_solar
+            and brightest > 0 and bright >= SOLAR_MIN_ROWS and dark >= SOLAR_MIN_ROWS
         )
         return covered_share
 
@@ -914,6 +920,9 @@ class ThermalCalibrator:
             "slope_identified": self.slope_identified,
             "cover_identified": self.cover_identified,
             "solar_identified": self.solar_identified,
+            # Whether this store may learn the sun at all, so the overlay can say
+            # nothing about it for one that never will, rather than "not yet".
+            "learn_solar": self.learn_solar,
             "residual_w": self.residual_w,
             "signal_w": self.signal_w,
             "fit_quality": self.fit_quality(),
@@ -938,7 +947,8 @@ class ThermalCalibrator:
         if isinstance(cover, (int, float)) and COVER_FACTOR_MIN <= cover <= 1.0:
             self.cover_loss_factor = float(cover)
         solar = state.get("solar_gain")
-        if isinstance(solar, (int, float)) and 0.0 <= solar <= SOLAR_GAIN_MAX:
+        if (self.learn_solar and isinstance(solar, (int, float))
+                and 0.0 <= solar <= SOLAR_GAIN_MAX):
             self.solar_gain = float(solar)
         air = state.get("air_coefficient")
         if cop_restorable and isinstance(air, (int, float)):
