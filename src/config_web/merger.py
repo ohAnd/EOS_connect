@@ -499,7 +499,9 @@ def _apply_evcc_battery_entities(
     result: dict, all_settings: dict[str, Any]
 ) -> dict[str, Any]:
     """
-    Switch the battery section's stale Home Assistant names to EVCC equivalents.
+    Point the battery section's sensor names at EVCC's own readings.
+
+    Stale Home Assistant names are switched, and empty names are filled.
 
     The SOC sensor moves onto the live state (``battery.soc``); the five price
     calculation sensors move onto the history groups they measure. A sensor name
@@ -517,8 +519,11 @@ def _apply_evcc_battery_entities(
     if not isinstance(battery, dict) or battery.get("source") != "evcc":
         return {}
 
+    # An empty name is filled too: a fresh EVCC setup starts with the schema's
+    # empty default, and the field is EVCC-managed - read-only in the UI - so
+    # nobody could fill it by hand (#437).
     soc = str(battery.get("soc_sensor", "") or "").strip()
-    if soc and not is_evcc_reference(soc) and not soc.startswith("battery."):
+    if not is_evcc_reference(soc) and not soc.startswith("battery."):
         battery["soc_sensor"] = "battery.soc"
 
     # The second connection is copied in by the caller, for this section and
@@ -534,7 +539,7 @@ def _apply_evcc_battery_entities(
     }
     for key, virtual in price_sensors.items():
         current = str(battery.get(key, "") or "").strip()
-        if current and not is_evcc_reference(current):
+        if not is_evcc_reference(current):
             battery[key] = virtual
 
     # Capacity is a physical fact EVCC's meter knows better than a hand-typed

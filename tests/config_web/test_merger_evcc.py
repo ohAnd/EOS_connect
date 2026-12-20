@@ -247,6 +247,41 @@ def test_battery_stale_names_move_to_evcc_equivalents():
     assert result["battery"]["price_sensor"] == "tariff:grid"
 
 
+def test_battery_empty_names_are_filled_on_a_fresh_evcc_setup():
+    """A fresh EVCC setup starts with empty sensor names and gets EVCC's own.
+
+    The fields are EVCC-managed and read-only in the UI, so an empty name left
+    in place could never be filled - the SOC stayed at the default 5% (#437).
+    """
+    result, resolved = _run(
+        EVCC_SETTINGS,
+        battery={
+            "source": "default",
+            "url": "",
+            "access_token": "",
+            "soc_sensor": "",
+            "battery_power_sensor": "",
+            "pv_power_sensor": "",
+            "grid_power_sensor": "",
+            "load_power_sensor": "",
+            "price_sensor": "",
+        },
+    )
+    assert result["battery"]["soc_sensor"] == "battery.soc"
+    assert result["battery"]["battery_power_sensor"] == "group:battery"
+    assert result["battery"]["pv_power_sensor"] == "group:pv"
+    assert result["battery"]["grid_power_sensor"] == "group:grid"
+    assert result["battery"]["load_power_sensor"] == "group:home"
+    assert result["battery"]["price_sensor"] == "tariff:grid"
+    assert resolved["battery.soc_sensor"] == "battery.soc"
+
+
+def test_battery_missing_soc_name_is_filled():
+    """A config without the key at all gets the same EVCC reading."""
+    result, _resolved = _run(EVCC_SETTINGS, battery={"source": "default"})
+    assert result["battery"]["soc_sensor"] == "battery.soc"
+
+
 def test_battery_existing_virtual_entities_are_kept():
     result, _resolved = _run(
         EVCC_SETTINGS,
