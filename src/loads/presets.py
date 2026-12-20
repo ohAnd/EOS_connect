@@ -94,6 +94,8 @@ PRESETS = {
         "label": "Sauna",
         "model": ThermalStorageModel,
         "ambient": AMBIENT_INDOOR,
+        # No sunshine reaches it - see ThermalCalibrator.learn_solar.
+        "calibration": {"learn_solar": False},
         "default_ambient_c": 20.0,
         "defaults": {
             # A sauna heats air and stones, not water. The volume is a water-equivalent
@@ -125,6 +127,8 @@ PRESETS = {
         "label": "Hot water tank",
         "model": ThermalStorageModel,
         "ambient": AMBIENT_INDOOR,
+        # No sunshine reaches it - see ThermalCalibrator.learn_solar.
+        "calibration": {"learn_solar": False},
         "default_ambient_c": 18.0,
         "defaults": {
             "volume_m3": 0.3,
@@ -151,6 +155,8 @@ PRESETS = {
         "label": "Buffer tank",
         "model": ThermalStorageModel,
         "ambient": AMBIENT_INDOOR,
+        # No sunshine reaches it - see ThermalCalibrator.learn_solar.
+        "calibration": {"learn_solar": False},
         "default_ambient_c": 18.0,
         "defaults": {
             "volume_m3": 0.8,
