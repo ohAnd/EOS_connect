@@ -760,9 +760,9 @@
                         the insulation, or on the heater delivering less than it does, and
                         spreads it evenly over a day in which it is anything but even.</p>
                     <p>So the <a href="#profile-hot-water-tank">hot water tank</a> recognises a
-                        draw by itself: the tank fell clearly faster than its insulation
-                        allows, or rose clearly slower than its heater should make it. Such a
-                        stretch is kept out of the calibration and learned instead, per hour
+                        draw by itself: at rest, the tank fell clearly faster than its
+                        insulation allows, and did not get the heat back. Such a stretch is
+                        kept out of the calibration and learned instead, per hour
                         of the day, with recent days counting most. The plan then counts the
                         hot water you usually use in each hour, so the tank is hot
                         <em>before</em> the morning shower rather than after it. With
@@ -781,12 +781,23 @@
                             what the model expected. That is well clear of a tank's standing
                             loss, and small draws &mdash; washing hands &mdash; stay in the
                             losses.</p>
-                        <p>A tank stratifies while it heats, and a single sensor sees the layers
-                            settle after the heater stops: the reading can fall for a while with
-                            no tap open. Nothing in the first hour after a run counts as a draw.
-                            A draw that starts the heater &mdash; the tank's own thermostat seeing
-                            the fall &mdash; is recognised from the heater delivering less than
-                            half of what it should.</p>
+                        <p>Only a tank at rest is judged, because a single sensor does not read
+                            the tank's mean temperature while it heats. Mounted part-way up a
+                            tank heated through a coil, it drops by 2&ndash;5&nbsp;K the moment a
+                            charge starts, and then rises by less than the heat put in would
+                            warm the whole tank. Both look like hot water drawn, at the hour the
+                            charge was planned for. After a run the layers settle, and the
+                            reading can fall for a while with no tap open, so nothing in the
+                            first hour after a run counts either.</p>
+                        <p>A fall is booked only once the tank has not given it back. Water
+                            drawn is gone; a tank that climbs again at rest by half of what it
+                            fell was heated by something the power reading did not see &mdash;
+                            for instance a heat pump's own anti-legionella run.</p>
+                        <p>So a draw the heater answers at once &mdash; a tank on its own
+                            thermostat, heating as soon as the tap opens &mdash; is not
+                            learned. It stays in the calibration, as it would without draw
+                            recognition. A tank whose charges EOS Connect releases is not
+                            answered at once, and its draws are learned.</p>
                         <p>An hour of the day plans nothing for hot water until it has been
                             watched on two days; until then its draws are where they always
                             were, in the heat loss coefficient. The habit is rebuilt from the

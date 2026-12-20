@@ -15,13 +15,25 @@ decayed towards recent days. What is kept per hour is how much was drawn and for
 long that hour was watched, so the answer is a mean draw in watts and an hour that was
 never observed says so rather than claiming nobody uses water then.
 
-The calibrator says what a window should have done under its current estimate - heat
-in from the heater, losses out - and this module judges whether what is left over was
-a draw. Kept out of the fit, a draw is learned here instead.
+The calibrator says what an idle window should have done under its current estimate -
+losses out - and this module judges whether what is left over was a draw. Kept out of
+the fit, a draw is learned here instead.
+
+Only a tank at rest is judged. A real tank's sensor does not read its mean temperature:
+mounted part-way up a store heated by a coil, it drops by kelvins the moment a charge
+begins, as cold water is stirred past it, and rises during the charge by less than the
+heat put in would warm the whole tank. Both look like hot water drawn, and both happen
+at the hour the charge was planned for - which a learned draw would then plan the next
+charge ahead of, and so on. A draw that the heater answers at once is not learned
+here: it stays in the fit, as heat the heater seemed not to deliver.
+
+Hours are kept in UTC. A sample is stamped in local time while it is recorded and in
+UTC when the history is replayed at startup; bucketing by either one's own hour would
+file the same morning under two different hours.
 """
 
 import logging
-from datetime import timedelta
+from datetime import timedelta, timezone
 
 logger = logging.getLogger("__main__")
 
@@ -43,11 +55,9 @@ MIN_K = 0.5
 # that start this soon after a run are not taken as draws.
 SETTLE_HOURS = 1.0
 
-# A draw often starts the heater - the tank's own thermostat sees the fall - so it has
-# to be recognised while heating too. There what is missing must also be at least this
-# share of the heat the heater should have delivered, so an efficiency guessed a little
-# wrong is not taken for a tap.
-RUNNING_SHARE = 0.5
+# A fall the tank regains this much of at rest was not water drawn - see
+# `DrawHabit._settle_pending`.
+REGAINED_SHARE = 0.5
 
 # How quickly an old habit stops counting - the same week as the cover's. A household
 # that changes its routine should see the plan follow within days.
@@ -62,6 +72,13 @@ MIN_OBSERVED_HOURS = 2.0
 MAX_GAP_HOURS = 1.0
 
 
+def _hour(timestamp):
+    """The UTC hour a moment falls in - see the module note on hours."""
+    if timestamp.tzinfo is None:
+        return timestamp.hour
+    return timestamp.astimezone(timezone.utc).hour
+
+
 class DrawHabit:
     """Mean hot water draw per hour of the day, decayed towards recent days."""
 
@@ -71,6 +88,8 @@ class DrawHabit:
         self._observed_h = [0.0] * 24
         self._last_seen = None
         self._last_running_at = None
+        # A fall judged a draw and not yet booked: see `judge`.
+        self._pending = None
 
     def observe(self, timestamp):
         """
@@ -78,7 +97,7 @@ class DrawHabit:
 
         The time since the previous sample is booked to the hour it started in. Fed with
         every sample, idle or not: a draw while the heater runs goes unseen, but the hour
-        was still watched, and leaving it out would overstate the hours that were.
+        was still watched, and leaving it out would understate the hours that were.
         """
         if timestamp is None:
             return False
@@ -89,7 +108,7 @@ class DrawHabit:
                 return False
             self._decay(elapsed_h / 24.0)
             if elapsed_h <= MAX_GAP_HOURS:
-                self._observed_h[previous.hour] += elapsed_h
+                self._observed_h[_hour(previous)] += elapsed_h
         self._last_seen = timestamp
         return True
 
@@ -97,27 +116,63 @@ class DrawHabit:
         """Note that the heater ran at this moment - the start of a settling time."""
         self._last_running_at = timestamp
 
-    def judge(self, row, heat_w, expected_w, capacity_wh_per_k, closing_k):
+    def judge(self, row, running, expected_w, capacity_wh_per_k, closing_k):
         """
-        Thermal Wh drawn over one calibration window, booked if it was a draw.
+        Thermal Wh drawn over one calibration window; 0 if it was not a draw.
 
-        *row* is the calibrator's window; *heat_w* what the heater should have put in
-        and *expected_w* what the tank should have gained net, both under the current
-        estimate. Returns 0 for a window that was not a draw, which then stays in the
-        fit.
+        *row* is the calibrator's window, *running* whether the heater ran in it, and
+        *expected_w* what the tank should have gained net under the current estimate -
+        negative at rest. A window judged a draw is kept out of the fit either way, but
+        it is booked only once the windows after it have not undone it: see
+        `_settle_pending`.
         """
         span = row["span_hours"]
         if span <= 0 or capacity_wh_per_k <= 0:
             return 0.0
-        if heat_w <= 0 and self._settling(row["timestamp"] - timedelta(hours=span)):
+        self._settle_pending(row, running, capacity_wh_per_k, closing_k)
+        if running:
             return 0.0
-        missing_w = expected_w - row["stored_w"]
-        drawn_wh = missing_w * span
-        floor_wh = max(MIN_K, MIN_STEPS * closing_k) * capacity_wh_per_k
-        if drawn_wh < floor_wh or missing_w < RUNNING_SHARE * heat_w:
+        if self._settling(row["timestamp"] - timedelta(hours=span)):
             return 0.0
-        self.record(row["timestamp"], drawn_wh)
+        drawn_wh = (expected_w - row["stored_w"]) * span
+        if drawn_wh < max(MIN_K, MIN_STEPS * closing_k) * capacity_wh_per_k:
+            return 0.0
+        self._pending = {
+            "timestamp": row["timestamp"],
+            "drawn_wh": drawn_wh,
+            "fall_k": max(0.0, -row["stored_w"] * span / capacity_wh_per_k),
+            "regained_k": 0.0,
+        }
         return drawn_wh
+
+    def _settle_pending(self, row, running, capacity_wh_per_k, closing_k):
+        """
+        Decide on the fall held back from an earlier window, in the light of this one.
+
+        Water drawn is gone; a tank at rest does not get it back. A reading that falls
+        by kelvins and then climbs most of the way again with the heater off is
+        something else - most often heat put in by a run the power reading did not see,
+        such as a heat pump's own anti-legionella program, whose start drops the sensor
+        just as a charge's does. A real draw may give a little back as the layers mix
+        around the sensor, so only half of the fall regained dismisses it. Any rise at
+        rest also starts a settling time, as a run does.
+
+        The fall is booked once the tank falls again at rest or the heater runs.
+        """
+        change_k = row["stored_w"] * row["span_hours"] / capacity_wh_per_k
+        rose = not running and change_k > closing_k
+        if rose:
+            self._last_running_at = row["timestamp"]
+        pending = self._pending
+        if pending is None:
+            return
+        if not running and change_k > 0:
+            pending["regained_k"] += change_k
+            if pending["regained_k"] >= REGAINED_SHARE * pending["fall_k"]:
+                self._pending = None
+            return
+        self._pending = None
+        self.record(pending["timestamp"], pending["drawn_wh"])
 
     def _settling(self, started):
         """Whether a window starting then is inside the settling time after a run."""
@@ -129,7 +184,7 @@ class DrawHabit:
         """Book a draw the calibrator recognised, to the hour it ended in."""
         if timestamp is None or not drawn_wh or drawn_wh <= 0:
             return False
-        self._drawn_wh[timestamp.hour] += float(drawn_wh)
+        self._drawn_wh[_hour(timestamp)] += float(drawn_wh)
         return True
 
     def _decay(self, elapsed_days):
@@ -142,7 +197,8 @@ class DrawHabit:
 
     def mean_w(self, hour):
         """
-        Mean draw at this hour of the day, in thermal watts, or None when it cannot say.
+        Mean draw at this UTC hour of the day, in thermal watts, or None when it cannot
+        say.
 
         None is not zero: the caller plans nothing for it, but an overlay should not
         report an unwatched hour as one in which nobody draws water.

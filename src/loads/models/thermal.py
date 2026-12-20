@@ -22,7 +22,7 @@ is off, or a pump that hunts around its setpoint.
 """
 
 import logging
-from datetime import timedelta
+from datetime import timedelta, timezone
 
 from .. import efficiency as slot_efficiency
 from .base import KIND_CONTINGENT, BaseDemandModel, EnergyDemand
@@ -523,10 +523,11 @@ class ThermalStorageModel(BaseDemandModel):
         """
         Thermal Wh the household is expected to draw in every slot of the horizon.
 
-        From the learned habit, by the hour each slot actually starts at - see
-        `cover_series` for why not by index. An hour the habit cannot speak for yet
-        plans nothing: until then its draws are still where they always were, in the
-        loss coefficient. All zeros for a store without a tap.
+        From the learned habit, by the UTC hour each slot actually starts at - the
+        habit keeps UTC hours (see `draw_habit`), and `cover_series` says why not by
+        index. An hour the habit cannot speak for yet plans nothing: until then its
+        draws are still where they always were, in the loss coefficient. All zeros for
+        a store without a tap.
         """
         if not self.calibrator.learn_draws:
             return [0.0] * ctx.slot_count
@@ -535,7 +536,7 @@ class ThermalStorageModel(BaseDemandModel):
         for index in range(ctx.slot_count):
             hour = (
                 ctx.anchor + timedelta(seconds=index * ctx.time_frame_base)
-            ).astimezone(ctx.anchor.tzinfo).hour
+            ).astimezone(timezone.utc).hour
             series.append((self.calibrator.draws.mean_w(hour) or 0.0) * hours)
         return series
 

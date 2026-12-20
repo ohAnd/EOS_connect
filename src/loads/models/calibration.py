@@ -51,7 +51,6 @@ from .thermal_physics import (
     COP_MIN,
     COP_REFERENCE_AMBIENT_C,
     WH_PER_M3_PER_K,
-    cop_at,
 )
 
 logger = logging.getLogger("__main__")
@@ -377,15 +376,8 @@ class ThermalCalibrator:
         if self._window and self._window_state_changed(self._window[-1], sample):
             # The transition itself describes neither state, so close what came before
             # it and begin again from the new one.
-            # Too short a remainder is dropped by the close, and the draw that started
-            # the heater may be in it, so the switch is judged from where it began.
-            pending = self._window
-            self._learn_resolution(pending[-1], sample)
-            remainder = self._span_hours(pending[0], pending[-1]) < MIN_SAMPLE_HOURS
+            self._learn_resolution(self._window[-1], sample)
             closed = self._close_window()
-            self._record_transition_draw(
-                pending[0] if remainder else pending[-1], sample
-            )
             self._window = [sample]
         else:
             if self._window:
@@ -401,29 +393,6 @@ class ThermalCalibrator:
         if closed and refit:
             self.refit()
         return closed
-
-    def _record_transition_draw(self, previous, current):
-        """
-        A draw across the switch-on it caused, counted as if the heater had not run.
-
-        The step in which a tap starts the heater is the one the fit has to discard,
-        and at a five-minute poll it can hold most of the draw. Taking no heat in gives
-        the least that can have been drawn, which keeps it on the safe side. A switch-off
-        is the start of the settling time and never counts.
-        """
-        if not self.learn_draws:
-            return
-        idle = [dict(sample, power_w=0.0) for sample in (previous, current)]
-        # No minimum span: a poll every minute makes the step a minute long, and what a
-        # draw does in it is kelvins, far above a sensor's tick.
-        row = self._row_from(idle[0], idle[1], idle, min_hours=0.0)
-        if row is not None:
-            self._judge_draw(row)
-
-    @staticmethod
-    def _span_hours(first, last):
-        """Hours between two samples."""
-        return (last["timestamp"] - first["timestamp"]).total_seconds() / 3600.0
 
     def _window_state_changed(self, previous, current):
         """Whether the appliance switched on or off between two samples.
@@ -544,33 +513,28 @@ class ThermalCalibrator:
         """
         Thermal Wh drawn over this window, as the draw habit judged it; 0 if none.
 
-        What this module contributes is what the window should have done under the
-        current estimate: the heater's heat in, the losses - and the sun, where a store
-        may learn it - out. A loss coefficient still inflated by draws hides part of a
-        draw rather than inventing one, so the estimate converges from the safe side.
+        What this module contributes is what the window should have done at rest under
+        the current estimate: the losses out, and the sun in where a store may learn
+        it. A loss coefficient still inflated by draws hides part of a draw rather than
+        inventing one, so the estimate converges from the safe side.
         """
         if not self.learn_draws:
             return 0.0
-        heat_w = 0.0
-        if self._is_running_reading(row["power_w"]):
-            heat_w = row["power_w"] * cop_at(
-                row["ambient_c"], self.cop_nominal, self.air_coefficient
-            )
         share = row["covered_share"]
         cover = (1.0 - share) + share * self.cover_loss_factor
         loss_w = max(
             0.0, self.loss_coefficient * self.surface_m2 * row["drive_k"] * cover
         )
-        expected_w = heat_w - loss_w + self.solar_gain * row.get("solar_w", 0.0)
+        expected_w = self.solar_gain * row.get("solar_w", 0.0) - loss_w
         return self.draws.judge(
-            row, heat_w, expected_w,
+            row, self._is_running_reading(row["power_w"]), expected_w,
             capacity_wh_per_k=WH_PER_M3_PER_K * self.volume_m3,
             closing_k=max(
                 RESOLUTION_MULTIPLE * self._resolution_k, self.min_window_change_k
             ),
         )
 
-    def _row_from(self, first, last, window, min_hours=MIN_SAMPLE_HOURS):
+    def _row_from(self, first, last, window):
         """
         One equation, from the whole span rather than from two adjacent readings.
 
@@ -582,7 +546,7 @@ class ThermalCalibrator:
             span = (last["timestamp"] - first["timestamp"]).total_seconds() / 3600.0
         except (KeyError, TypeError, AttributeError):
             return None
-        if not (span > 0 and min_hours <= span <= MAX_WINDOW_HOURS * 1.5):
+        if not MIN_SAMPLE_HOURS <= span <= MAX_WINDOW_HOURS * 1.5:
             return None
 
         try:
