@@ -2112,6 +2112,26 @@ def test_a_sunny_horizon_needs_less_from_the_pump(make_manager, installation):
     assert withsun < without
 
 
+def test_a_sunny_day_does_not_cancel_an_indoor_tank(make_manager, installation):
+    """
+    No sunshine reaches a tank in the house. A gain learned there from the PV forecast
+    netted the whole standing loss off on a sunny day, and the tank was left below its
+    deadband with nothing planned until frost protection let it go (#440).
+    """
+    tank = {"id": "dhw", "type": "hot_water_tank", "temp_sensor": "sensor.dhw",
+            "target_temp": 50.0, "deadband_k": 3.0}
+    manager = make_manager([tank])
+    installation.pv = [8000.0] * 48
+    installation.sensors["sensor.dhw"] = 46.0
+    manager.run_cycle()
+    manager.instance("dhw").model.calibrator.restore({"solar_gain": 1.86})
+    manager.run_cycle()
+
+    load = manager.instance("dhw")
+    assert load.model.calibrator.solar_gain == 0.0
+    assert load.last_demand.total_wh > 0
+
+
 def test_no_learned_gain_changes_nothing(make_manager, installation):
     """Until the fit can separate the sun, the forecast is what it always was."""
     manager = make_manager([POOL])

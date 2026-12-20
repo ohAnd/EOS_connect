@@ -738,6 +738,7 @@ def test_unbroken_overcast_does_not_invent_a_gain():
         sun=lambda moment: 40.0))
 
     assert cal.solar_identified is False
+    assert cal.solar_gain == pytest.approx(0.0, abs=1e-6)
 
 
 def test_a_store_that_may_not_learn_the_sun_leaves_it_at_zero():
@@ -759,7 +760,13 @@ def test_a_gain_learned_before_the_rule_is_not_restored():
     cal.restore({"solar_gain": 1.86})
 
     assert cal.solar_gain == 0.0
-    assert cal.solar_gain == pytest.approx(0.0, abs=1e-6)
+
+
+def test_the_state_says_whether_the_store_may_learn_the_sun():
+    """The overlay needs it to stay silent about a sun that never reaches the store."""
+    assert ThermalCalibrator(VOLUME, SURFACE, 25.0, 3.0).state()["learn_solar"] is True
+    indoors = ThermalCalibrator(VOLUME, SURFACE, 25.0, 3.0, learn_solar=False)
+    assert indoors.state()["learn_solar"] is False
 
 
 def test_the_gain_is_never_negative():

@@ -1267,6 +1267,16 @@ def test_a_store_with_no_solar_term_says_nothing_about_the_sun(page):
     assert _sun_note(page, {}, False) == ""
 
 
+def test_a_store_indoors_says_nothing_about_the_sun(page):
+    """
+    No sunshine reaches a tank in the house, so it never learns the sun. "Not yet
+    separated" and a hint at a PV counter would promise something that never comes.
+    """
+    _open_overlay(page)
+    model = {"solar_gain": 0.0, "solar_identified": False, "learn_solar": False}
+    assert _sun_note(page, model, False) == ""
+
+
 # ----------------------------------------------------------------------
 # Calibration: a state, not a percentage
 # ----------------------------------------------------------------------

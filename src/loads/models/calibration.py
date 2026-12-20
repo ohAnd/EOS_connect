@@ -920,6 +920,9 @@ class ThermalCalibrator:
             "slope_identified": self.slope_identified,
             "cover_identified": self.cover_identified,
             "solar_identified": self.solar_identified,
+            # Whether this store may learn the sun at all, so the overlay can say
+            # nothing about it for one that never will, rather than "not yet".
+            "learn_solar": self.learn_solar,
             "residual_w": self.residual_w,
             "signal_w": self.signal_w,
             "fit_quality": self.fit_quality(),

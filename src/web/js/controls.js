@@ -1482,7 +1482,8 @@ class ControlsManager {
         // Only worth saying for a store that can see the sky. What the number means is
         // not something anyone can act on, so this says whether the sun has been
         // separated from everything else and, if not, what would help.
-        if (model.solar_gain === undefined || model.solar_gain === null) {
+        if (model.solar_gain === undefined || model.solar_gain === null
+            || model.learn_solar === false) {
             return '';
         }
         if (model.solar_identified) {

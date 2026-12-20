@@ -94,8 +94,6 @@ PRESETS = {
         "label": "Sauna",
         "model": ThermalStorageModel,
         "ambient": AMBIENT_INDOOR,
-        # No sunshine reaches it - see ThermalCalibrator.learn_solar.
-        "calibration": {"learn_solar": False},
         "default_ambient_c": 20.0,
         "defaults": {
             # A sauna heats air and stones, not water. The volume is a water-equivalent
@@ -127,8 +125,6 @@ PRESETS = {
         "label": "Hot water tank",
         "model": ThermalStorageModel,
         "ambient": AMBIENT_INDOOR,
-        # No sunshine reaches it - see ThermalCalibrator.learn_solar.
-        "calibration": {"learn_solar": False},
         "default_ambient_c": 18.0,
         "defaults": {
             "volume_m3": 0.3,
@@ -155,8 +151,6 @@ PRESETS = {
         "label": "Buffer tank",
         "model": ThermalStorageModel,
         "ambient": AMBIENT_INDOOR,
-        # No sunshine reaches it - see ThermalCalibrator.learn_solar.
-        "calibration": {"learn_solar": False},
         "default_ambient_c": 18.0,
         "defaults": {
             "volume_m3": 0.8,
@@ -352,10 +346,16 @@ def build_model(entry):
             entry.get("id", "?"), entry.get("type"), ", ".join(TYPES),
         )
         return None
-    options = preset.get("calibration")
-    if options:
-        return preset["model"](entry.get("id"), entry, calibration=options)
-    return preset["model"](entry.get("id"), entry)
+    if preset["model"] is not ThermalStorageModel:
+        return preset["model"](entry.get("id"), entry)
+    # The sun is learned only where it reaches the store: outdoors. Indoors a gain
+    # fitted to the PV forecast is heat from somewhere else - see
+    # ThermalCalibrator.learn_solar. A preset's own calibration still has the last word.
+    options = {
+        "learn_solar": preset["ambient"] == AMBIENT_OUTDOOR,
+        **preset.get("calibration", {}),
+    }
+    return preset["model"](entry.get("id"), entry, calibration=options)
 
 
 def pulls_its_profile(entry):
