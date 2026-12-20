@@ -342,8 +342,11 @@ class ThermalStorageModel(BaseDemandModel):
         losses_wh, mean_cop = self._horizon_losses(
             ctx, target, cover, feasible, until=deadline_slot
         )
+        draws = self.draw_series(ctx)
+        last = ctx.slot_count if deadline_slot is None else deadline_slot + 1
+        draws_wh = sum(draws[max(0, ctx.current_slot):last])
 
-        thermal_wh = max(0.0, heat_up_wh + losses_wh)
+        thermal_wh = max(0.0, heat_up_wh + losses_wh + draws_wh)
         total_wh = thermal_to_electrical_wh(thermal_wh, mean_cop)
 
         # With a COP per slot the solver can prefer the warm hours, and the demand is
@@ -398,6 +401,10 @@ class ThermalStorageModel(BaseDemandModel):
                 "target_temperature_c": round(target, 2),
                 "heat_up_wh_thermal": round(heat_up_wh, 1),
                 "standing_losses_wh_thermal": round(losses_wh, 1),
+                # Hot water the household is expected to draw over the same span, from
+                # the learned habit. Apart from the losses because it is not one: it
+                # follows the day, and the overlay names it.
+                "draws_wh_thermal": round(draws_wh, 1),
                 "mean_cop": round(mean_cop, 2),
                 "cover_factor": cover_now,
                 "cover_habit_hours": self.cover_habit.hours_known(),
@@ -433,22 +440,26 @@ class ThermalStorageModel(BaseDemandModel):
 
         The same physics as the demand and the projection - losses against the air
         through the calibrated coefficient and the cover, heat in through the COP at
-        each slot's air temperature, the sun through the fitted gain - laid out per
-        slot instead of summed, so the three cannot disagree. The band is the deadband
+        each slot's air temperature, the sun through the fitted gain, hot water out
+        through the learned draws - laid out per slot instead of summed, so the three
+        cannot disagree. The band is the deadband
         below target and the storage headroom above it: comfort at the bottom, what may
         be banked at the top. Lists are in EOS slot space, from local midnight.
         """
         solar = ctx.solar_wh or []
         gain = self.calibrator.solar_gain
+        draws = self.draw_series(ctx)
         loss, ambient, gains = [], [], []
         for index in range(ctx.slot_count):
             air = self._ambient_at(ctx, index)
             ambient.append(air if air is not None else 0.0)
             factor = cover[index] if isinstance(cover, list) else cover
             loss.append(self.calibrator.loss_coefficient * self.surface_m2 * factor)
+            # Hot water drawn is heat leaving without the air: a negative gain.
             gains.append(
-                gain * max(0.0, float(solar[index]))
-                if gain > 0 and index < len(solar) else 0.0
+                (gain * max(0.0, float(solar[index]))
+                 if gain > 0 and index < len(solar) else 0.0)
+                - draws[index]
             )
         return {
             "capacity_wh_per_k": WH_PER_M3_PER_K * self.volume_m3,
@@ -508,6 +519,26 @@ class ThermalStorageModel(BaseDemandModel):
                 series.append(1.0 - probability * (1.0 - self.effective_cover_factor()))
         return series
 
+    def draw_series(self, ctx):
+        """
+        Thermal Wh the household is expected to draw in every slot of the horizon.
+
+        From the learned habit, by the hour each slot actually starts at - see
+        `cover_series` for why not by index. An hour the habit cannot speak for yet
+        plans nothing: until then its draws are still where they always were, in the
+        loss coefficient. All zeros for a store without a tap.
+        """
+        if not self.calibrator.learn_draws:
+            return [0.0] * ctx.slot_count
+        hours = ctx.hours_per_slot()
+        series = []
+        for index in range(ctx.slot_count):
+            hour = (
+                ctx.anchor + timedelta(seconds=index * ctx.time_frame_base)
+            ).astimezone(ctx.anchor.tzinfo).hour
+            series.append((self.calibrator.draws.mean_w(hour) or 0.0) * hours)
+        return series
+
     def _horizon_losses(self, ctx, target, cover, feasible, until=None):
         """
         Thermal energy lost between now and the end of the horizon, and the COP to use.
@@ -564,7 +595,8 @@ class ThermalStorageModel(BaseDemandModel):
 
         It is the same physics the demand is built from, integrated rather than
         summed - heat in from whatever the plan runs, heat out to the air it is
-        standing in, sun netted off - so the line and the number cannot disagree.
+        standing in, sun netted off, hot water drawn at the hours it usually is - so
+        the line and the number cannot disagree.
         Slots before now are the past and stay empty.
         """
         if self.volume_m3 <= 0:
@@ -579,6 +611,7 @@ class ThermalStorageModel(BaseDemandModel):
         cover = self.cover_series(ctx, self.cover_factor(ctx.readings))
         solar = ctx.solar_wh or []
         gain = self.calibrator.solar_gain
+        draws = self.draw_series(ctx)
         capacity_wh_per_k = WH_PER_M3_PER_K * self.volume_m3
 
         temperature = float(start_c)
@@ -602,6 +635,7 @@ class ThermalStorageModel(BaseDemandModel):
             ) * hours
             if gain > 0 and index < len(solar):
                 gained += gain * max(0.0, float(solar[index]))
+            gained -= draws[index]
 
             temperature += gained / capacity_wh_per_k
             # The appliance stops at target; a projection that does not says a sauna

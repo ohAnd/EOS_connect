@@ -321,6 +321,10 @@
                         the tank is heated by a heat pump rather than an immersion element, raise
                         <code>cop_nominal</code>; the calibration will find the real figure, but a
                         closer start reaches it sooner.</p>
+                    <p>It is the one profile that learns <a href="#managed-loads-draws">when hot
+                        water is drawn</a>: a shower in the morning, the dishes at night. The plan
+                        then has the tank hot before those hours instead of spreading the
+                        energy over the day.</p>
                     <div data-managed-load-profile="hot_water_tank"></div>
 
                     <h3 id="profile-buffer-tank">Buffer tank</h3>
@@ -746,6 +750,48 @@
                             free heat would cancel the store's demand on a sunny day. For these
                             three the term stays at zero, a value stored by an earlier version is
                             discarded, and the overlay says nothing about the sun.</p>
+                    </div>
+
+                    <h3 id="managed-loads-draws">Hot water drawn from a tank</h3>
+                    <p>A hot water tank loses heat two ways: slowly through its insulation, a
+                        few tenths of a kelvin an hour, and all at once through the tap. A
+                        shower takes about 1&nbsp;kWh in ten minutes, three kelvin off a
+                        300&nbsp;litre tank. A model without a term for the tap blames that on
+                        the insulation, or on the heater delivering less than it does, and
+                        spreads it evenly over a day in which it is anything but even.</p>
+                    <p>So the <a href="#profile-hot-water-tank">hot water tank</a> recognises a
+                        draw by itself: the tank fell clearly faster than its insulation
+                        allows, or rose clearly slower than its heater should make it. Such a
+                        stretch is kept out of the calibration and learned instead, per hour
+                        of the day, with recent days counting most. The plan then counts the
+                        hot water you usually use in each hour, so the tank is hot
+                        <em>before</em> the morning shower rather than after it. With
+                        <code>planning_mode: temperature</code> the solver follows that slot by
+                        slot; planned by energy, the amount is right and the timing is left to
+                        price, as it is for every store.</p>
+                    <p>Nothing to configure. The overlay says how much heat a day it has
+                        learned, and the energy figure names the hot water apart from what the
+                        insulation loses.</p>
+                    <div data-level="expert">
+                        <p>What counts as a draw is set on the safe side. A draw that is missed
+                            stays in the heat loss coefficient and makes the plan ask for a
+                            little more than needed. Ordinary cooling taken for a draw would make
+                            it ask for less. So the tank must have lost at least half a kelvin,
+                            and twice what one measurement window can leave unexplained, beyond
+                            what the model expected. That is well clear of a tank's standing
+                            loss, and small draws &mdash; washing hands &mdash; stay in the
+                            losses.</p>
+                        <p>A tank stratifies while it heats, and a single sensor sees the layers
+                            settle after the heater stops: the reading can fall for a while with
+                            no tap open. Nothing in the first hour after a run counts as a draw.
+                            A draw that starts the heater &mdash; the tank's own thermostat seeing
+                            the fall &mdash; is recognised from the heater delivering less than
+                            half of what it should.</p>
+                        <p>An hour of the day plans nothing for hot water until it has been
+                            watched on two days; until then its draws are where they always
+                            were, in the heat loss coefficient. The habit is rebuilt from the
+                            recorded samples at every start, and a calibration
+                            <strong>Reset</strong> clears it with the rest.</p>
                     </div>
 
                     <h3 id="managed-loads-building">Starting values for a house</h3>

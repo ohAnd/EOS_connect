@@ -45,11 +45,13 @@ import logging
 import math
 from collections import deque
 
+from .draw_habit import DrawHabit
 from .thermal_physics import (
     COP_MAX,
     COP_MIN,
     COP_REFERENCE_AMBIENT_C,
     WH_PER_M3_PER_K,
+    cop_at,
 )
 
 logger = logging.getLogger("__main__")
@@ -119,6 +121,11 @@ SOLAR_MIN_ROWS = 5
 # A row counts as sunny above this share of the brightest row seen. Not an absolute
 # figure: what matters is that the history contains both bright and dark windows.
 SOLAR_BRIGHT_SHARE = 0.25
+
+# Hot water drawn from a tank is heat the loss model has no term for: a shower takes
+# three kelvin off a tank whose insulation loses a few tenths an hour. Such a window is
+# kept out of the fit and learned as a habit instead - see `draw_habit`, which also
+# holds what it takes to count as a draw.
 
 # How many unknowns the fit carries: COP intercept, COP slope, open loss, covered loss,
 # solar gain.
@@ -256,7 +263,7 @@ class ThermalCalibrator:
                  loss_coefficient_min=LOSS_COEFFICIENT_MIN,
                  loss_coefficient_max=LOSS_COEFFICIENT_MAX,
                  learn_cop=True, min_window_change_k=0.0,
-                 learn_solar=True):
+                 learn_solar=True, learn_draws=False):
         self.volume_m3 = float(volume_m3 or 0.0)
         self.surface_m2 = float(surface_m2 or 0.0)
         # The plausibility band for the loss coefficient belongs to the kind of store,
@@ -274,6 +281,11 @@ class ThermalCalibrator:
         # a gain fitted to the PV forecast there is heat from somewhere else - and
         # spending it as free heat cancelled the demand of a hot water tank.
         self.learn_solar = bool(learn_solar)
+        # Whether a fast fall is hot water being drawn - see `draw_habit`. Only a hot
+        # water tank has a tap; on a pool the same fall is a cold night with the cover
+        # off, and belongs in the losses.
+        self.learn_draws = bool(learn_draws)
+        self.draws = DrawHabit()
         # The smallest temperature change a window must span, on top of the sensor's
         # resolution. A pool's noise is its thermometer's rounding, so three ticks is
         # enough. A house's noise is the house: a floor still giving off the heat of the
@@ -358,13 +370,22 @@ class ThermalCalibrator:
         """
         if not self._usable(sample):
             return False
+        if self.learn_draws:
+            self.draws.observe(sample["timestamp"])
 
         closed = False
         if self._window and self._window_state_changed(self._window[-1], sample):
             # The transition itself describes neither state, so close what came before
             # it and begin again from the new one.
-            self._learn_resolution(self._window[-1], sample)
+            # Too short a remainder is dropped by the close, and the draw that started
+            # the heater may be in it, so the switch is judged from where it began.
+            pending = self._window
+            self._learn_resolution(pending[-1], sample)
+            remainder = self._span_hours(pending[0], pending[-1]) < MIN_SAMPLE_HOURS
             closed = self._close_window()
+            self._record_transition_draw(
+                pending[0] if remainder else pending[-1], sample
+            )
             self._window = [sample]
         else:
             if self._window:
@@ -373,9 +394,36 @@ class ThermalCalibrator:
             if self._window_is_ready():
                 closed = self._close_window(keep_last=True)
 
+        if self.learn_draws and self._is_running_reading(sample.get("power_w", 0.0)):
+            # After the windows are judged, so a run that starts with this sample is
+            # not its own settling time.
+            self.draws.note_running(sample["timestamp"])
         if closed and refit:
             self.refit()
         return closed
+
+    def _record_transition_draw(self, previous, current):
+        """
+        A draw across the switch-on it caused, counted as if the heater had not run.
+
+        The step in which a tap starts the heater is the one the fit has to discard,
+        and at a five-minute poll it can hold most of the draw. Taking no heat in gives
+        the least that can have been drawn, which keeps it on the safe side. A switch-off
+        is the start of the settling time and never counts.
+        """
+        if not self.learn_draws:
+            return
+        idle = [dict(sample, power_w=0.0) for sample in (previous, current)]
+        # No minimum span: a poll every minute makes the step a minute long, and what a
+        # draw does in it is kelvins, far above a sensor's tick.
+        row = self._row_from(idle[0], idle[1], idle, min_hours=0.0)
+        if row is not None:
+            self._judge_draw(row)
+
+    @staticmethod
+    def _span_hours(first, last):
+        """Hours between two samples."""
+        return (last["timestamp"] - first["timestamp"]).total_seconds() / 3600.0
 
     def _window_state_changed(self, previous, current):
         """Whether the appliance switched on or off between two samples.
@@ -483,12 +531,46 @@ class ThermalCalibrator:
         if row is None:
             return False
 
+        if self._judge_draw(row) > 0:
+            # Not an equation of the losses: what made it fall is not in the model.
+            return False
+
         self._rows.append(row)
         if self._latest_timestamp is None or row["timestamp"] > self._latest_timestamp:
             self._latest_timestamp = row["timestamp"]
         return True
 
-    def _row_from(self, first, last, window):
+    def _judge_draw(self, row):
+        """
+        Thermal Wh drawn over this window, as the draw habit judged it; 0 if none.
+
+        What this module contributes is what the window should have done under the
+        current estimate: the heater's heat in, the losses - and the sun, where a store
+        may learn it - out. A loss coefficient still inflated by draws hides part of a
+        draw rather than inventing one, so the estimate converges from the safe side.
+        """
+        if not self.learn_draws:
+            return 0.0
+        heat_w = 0.0
+        if self._is_running_reading(row["power_w"]):
+            heat_w = row["power_w"] * cop_at(
+                row["ambient_c"], self.cop_nominal, self.air_coefficient
+            )
+        share = row["covered_share"]
+        cover = (1.0 - share) + share * self.cover_loss_factor
+        loss_w = max(
+            0.0, self.loss_coefficient * self.surface_m2 * row["drive_k"] * cover
+        )
+        expected_w = heat_w - loss_w + self.solar_gain * row.get("solar_w", 0.0)
+        return self.draws.judge(
+            row, heat_w, expected_w,
+            capacity_wh_per_k=WH_PER_M3_PER_K * self.volume_m3,
+            closing_k=max(
+                RESOLUTION_MULTIPLE * self._resolution_k, self.min_window_change_k
+            ),
+        )
+
+    def _row_from(self, first, last, window, min_hours=MIN_SAMPLE_HOURS):
         """
         One equation, from the whole span rather than from two adjacent readings.
 
@@ -500,7 +582,7 @@ class ThermalCalibrator:
             span = (last["timestamp"] - first["timestamp"]).total_seconds() / 3600.0
         except (KeyError, TypeError, AttributeError):
             return None
-        if not MIN_SAMPLE_HOURS <= span <= MAX_WINDOW_HOURS * 1.5:
+        if not (span > 0 and min_hours <= span <= MAX_WINDOW_HOURS * 1.5):
             return None
 
         try:
@@ -923,6 +1005,8 @@ class ThermalCalibrator:
             # Whether this store may learn the sun at all, so the overlay can say
             # nothing about it for one that never will, rather than "not yet".
             "learn_solar": self.learn_solar,
+            # When hot water is drawn, for a store with a tap; None for one without.
+            "draws": self.draws.state() if self.learn_draws else None,
             "residual_w": self.residual_w,
             "signal_w": self.signal_w,
             "fit_quality": self.fit_quality(),
