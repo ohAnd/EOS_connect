@@ -358,9 +358,12 @@ def test_the_store_hands_the_draws_to_the_solver_as_lost_heat():
 
 # Twelve days of the 300 l tank #440 came from, shared on #442: a heat pump charging
 # through one coil, the sensor two thirds up. Its own schedule charged it until 16 Dec,
-# EOS Connect since, some of it at night. On Saturdays at noon its anti-legionella run
-# heated the tank to 65 C at 0 W, and it starts with the sensor dropping by about 4 K -
-# as every charge does, by 2 to 5 K.
+# EOS Connect since, some of it at night; on 14-16 Dec a firmware update kept some of
+# the releases from reaching the heat pump. On both Saturdays (12 and 19 Dec) at noon
+# its anti-legionella run heated the tank to 65 C at 0 W, and it starts with the sensor
+# dropping by about 4 K - as every charge does, by 2 to 5 K. Not a clean recording, and
+# kept as it is on purpose: these are the cases the recognition must not mistake for
+# hot water drawn.
 RECORDED = Path(__file__).parent / "data" / "hot_water_tank_440.csv.gz"
 
 
