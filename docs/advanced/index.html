@@ -975,6 +975,10 @@ mosquitto_pub -h broker -t eos_connect/control/overall_state/set -m "-2"</code><
                         latter internally so the same battery-priority logic applies either way. The dashboard
                         badge shows &ldquo;Smart&rdquo;/&ldquo;Smart+&rdquo; when talking to a 0.316.0+ instance,
                         or &ldquo;PV&rdquo;/&ldquo;Min+PV&rdquo; for older versions.</p>
+                    <p>Only charging points for cars count. A heat pump or heating rod that EVCC runs as a
+                        loadpoint (flagged <code>chargerFeatureHeating</code>) is left out, so a heater
+                        boosting on its price limit neither appears as a vehicle on the dashboard nor locks
+                        the battery as if a car were fast charging.</p>
 
                     <h3 id="openhab">openHAB</h3>
                     <p>openHAB works as a data source: set <code>data_source.type</code> to
