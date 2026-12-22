@@ -130,6 +130,7 @@ class EvccInterface:
         self.evcc_version = None  # Placeholder for EVCC version if needed
         self.uses_new_mode_labels = False  # True once smart/alwaysCharge scheme is detected
         self._unknown_modes_warned = set()  # avoid log spam for unrecognized mode values
+        self._heating_loadpoints_logged = set()  # titles of skipped heating loadpoints
         # battery mode name for "avoid discharge"; unknown version -> assume current EVCC
         self.battery_hold_mode = BATTERY_HOLD_MODE_NEW
 
@@ -274,6 +275,28 @@ class EvccInterface:
             )
         return "off"
 
+    def __drop_heating_loadpoints(self, loadpoints):
+        """
+        Returns the loadpoints without heating devices (heat pumps, heating rods).
+
+        EVCC runs heaters as loadpoints flagged with "chargerFeatureHeating". They are
+        always connected and draw power whenever they heat, so counting them would make
+        EOS Connect see a car charging - "fast" while a smart price limit boosts them -
+        and lock the home battery for it.
+        """
+        kept = []
+        for loadpoint in loadpoints:
+            if loadpoint.get("chargerFeatureHeating", False) is True:
+                title = loadpoint.get("title", "")
+                if title not in self._heating_loadpoints_logged:
+                    self._heating_loadpoints_logged.add(title)
+                    logger.info(
+                        "[EVCC] Ignoring heating loadpoint '%s' - not a vehicle", title
+                    )
+                continue
+            kept.append(loadpoint)
+        return kept
+
     def __normalize_loadpoints(self, loadpoints):
         """
         Returns a copy of loadpoints with each "mode" translated to the legacy vocabulary.
@@ -372,7 +395,9 @@ class EvccInterface:
                     continue
 
                 loadpoints, vehicles = result
-                loadpoints = self.__normalize_loadpoints(loadpoints)
+                loadpoints = self.__normalize_loadpoints(
+                    self.__drop_heating_loadpoints(loadpoints)
+                )
                 self.__get_states_of_loadpoints(loadpoints, vehicles)
 
                 sum_states = self.__get_states_modes_of_connected_loadpoints(loadpoints)

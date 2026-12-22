@@ -226,3 +226,67 @@ def test_avoid_discharge_keeps_mode_name_when_both_rejected(evcc_interface, monk
 
     assert post.call_count == 2
     assert evcc_interface.battery_hold_mode == "holddischarge"
+
+
+# --- heating loadpoints (heat pump / heating rod) are not vehicles (issue #438) ---
+
+
+def _ingest(evcc_interface, raw_loadpoints):
+    """Runs the update loop's ingestion steps on raw /api/state loadpoints."""
+    loadpoints = evcc_interface._EvccInterface__normalize_loadpoints(
+        evcc_interface._EvccInterface__drop_heating_loadpoints(raw_loadpoints)
+    )
+    evcc_interface._EvccInterface__get_states_of_loadpoints(loadpoints, {})
+    sum_states = evcc_interface._EvccInterface__get_states_modes_of_connected_loadpoints(
+        loadpoints
+    )
+    return evcc_interface._EvccInterface__get_summerized_charging_state_n_mode(sum_states)
+
+
+def _heat_pump(**overrides):
+    """A heat pump in smart mode, boosted by its price limit, as in issue #438."""
+    return _loadpoint(
+        "smart",
+        title="Wärmepumpe",
+        chargerFeatureHeating=True,
+        smartCostActive=True,
+        chargedEnergy=1500,
+        **overrides,
+    )
+
+
+def test_boosting_heat_pump_alone_is_not_a_fast_charging_car(evcc_interface):
+    """A heat pump boosting on its price limit must not report EVCC fast charging."""
+    assert _ingest(evcc_interface, [_heat_pump()]) == (False, "off")
+
+
+def test_heat_pump_does_not_override_the_wallbox_state(evcc_interface):
+    """With a heat pump next to an idle wallbox, the wallbox alone decides."""
+    wallbox = _loadpoint("smart", title="Wallbox", charging=False)
+
+    assert _ingest(evcc_interface, [wallbox, _heat_pump()]) == (False, "pv")
+    details = evcc_interface.get_current_detail_data()
+    assert len(details) == 1
+    assert details[0]["chargedEnergy"] == 0
+
+
+def test_car_charging_next_to_heat_pump_still_counts(evcc_interface):
+    """Filtering the heater must leave a real fast-charging car untouched."""
+    wallbox = _loadpoint("now", title="Wallbox")
+
+    assert _ingest(evcc_interface, [_heat_pump(), wallbox]) == (True, "now")
+
+
+@pytest.mark.parametrize("flag", [False, None, "true"])
+def test_loadpoint_without_a_true_heating_flag_is_kept(evcc_interface, flag):
+    """Only an explicit boolean true marks a heater; anything else stays a vehicle."""
+    lp = _loadpoint("now", chargerFeatureHeating=flag)
+    assert evcc_interface._EvccInterface__drop_heating_loadpoints([lp]) == [lp]
+
+
+def test_only_heating_loadpoints_fall_back_to_the_safe_default(evcc_interface):
+    """If EVCC has nothing but heaters, the vehicle display keeps its default entry."""
+    _ingest(evcc_interface, [_heat_pump()])
+    details = evcc_interface.get_current_detail_data()
+    assert len(details) == 1
+    assert details[0]["connected"] is False
