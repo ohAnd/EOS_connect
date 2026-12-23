@@ -126,6 +126,11 @@ SOLAR_BRIGHT_SHARE = 0.25
 # kept out of the fit and learned as a habit instead - see `draw_habit`, which also
 # holds what it takes to count as a draw.
 
+# What it takes to read a tank's loss off its idle windows alone, see `_loss_at_rest`: a
+# day of them, with the tank at least this much warmer than its room.
+REST_MIN_HOURS = 24.0
+REST_MIN_DRIVE_K = 5.0
+
 # How many unknowns the fit carries: COP intercept, COP slope, open loss, covered loss,
 # solar gain.
 UNKNOWNS = 5
@@ -534,6 +539,31 @@ class ThermalCalibrator:
             ),
         )
 
+    def _loss_at_rest(self, weights):
+        """
+        What a tank loses at rest, its draws left out: W/(m2 K), or None before the idle
+        windows it cooled in add up to a day.
+
+        All heat lost over all kelvin hours, from the idle windows alone. In the joint fit
+        the heating windows had the larger say: a charge puts in kilowatts, its COP falls
+        as the tank warms, and the one term that grows with the tank's temperature is the
+        loss. A real 360 l tank came out at four times what it lost overnight.
+
+        A rise at rest is left out: that was heat nobody metered, not a loss below zero.
+        Draws too small to be told from cooling stay in, on the safe side.
+        """
+        hours = lost = kelvin_hours = 0.0
+        for row, weight in zip(self._rows, weights):
+            if (row["drive_k"] < REST_MIN_DRIVE_K or row["stored_w"] > 0
+                    or self._is_running_reading(row["power_w"])):
+                continue
+            hours += row["span_hours"]
+            lost -= weight * row["stored_w"] * row["span_hours"]
+            kelvin_hours += weight * row["drive_k"] * row["span_hours"]
+        if hours < REST_MIN_HOURS or kelvin_hours <= 0:
+            return None
+        return lost / (kelvin_hours * self.surface_m2)
+
     def _row_from(self, first, last, window):
         """
         One equation, from the whole span rather than from two adjacent readings.
@@ -732,6 +762,11 @@ class ThermalCalibrator:
             held[0] = held[1] = True
         elif not self.learn_cop:
             held[0] = held[1] = True
+        at_rest = self._loss_at_rest(weights) if self.learn_draws else None
+        if at_rest is not None:
+            # Measured where nothing else happened, so the fit takes it as given too.
+            prior[2], prior[3] = at_rest, at_rest * self.configured_cover_loss_factor
+            held[2] = held[3] = True
         for col in range(UNKNOWNS):
             if scales[col] <= 0:
                 scales[col] = 1.0
