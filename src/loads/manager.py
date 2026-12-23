@@ -21,9 +21,9 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 
 try:  # running from src/ — src/ is on sys.path
-    from timeseries_grid import local_midnight
+    from timeseries_grid import local_midnight, slots_between
 except ImportError:  # imported as src.loads (tests)
-    from ..timeseries_grid import local_midnight
+    from ..timeseries_grid import local_midnight, slots_between
 
 from .ambient_bias import IMPLAUSIBLE_GAP_K, MAX_OFFSET_K, AmbientBias
 from .contribution import (
@@ -432,8 +432,7 @@ class ManagedLoadManager:
                 self.registry.drop(item.id)
                 self.registry.drop(standby_contribution_id(item.id))
                 continue
-            ctx = self._context_for(item, ctx_base)
-            self._last_ctx_for[item.id] = ctx
+            ctx = self._fresh_context(item, ctx_base)
             self._pull_profile(item, ctx)
             if uses_outdoor_ambient(item.type) and not self.has_pv_counter():
                 self._hint_pv_counter(item)
@@ -595,6 +594,9 @@ class ManagedLoadManager:
             )
             records.append({
                 "id": item.id,
+                # The midnight every per-slot field below counts from. The optimizer
+                # re-indexes onto its own when the day has turned in between.
+                "anchor": ctx.anchor.isoformat() if ctx else None,
                 "demand_wh": round(float(demand.total_wh), 1),
                 "max_power_w": float(demand.max_power_w),
                 "value_eur_per_wh": self._value_of(item),
@@ -710,6 +712,26 @@ class ManagedLoadManager:
             self.refresh(entry_id)
         return adopted
 
+    def _fresh_context(self, item, ctx_base):
+        """
+        *item*'s context for this pass, remembered for the optimizer's answers.
+
+        When the day has turned since the last one, the plan the load is holding is
+        moved onto the new midnight first. A load the optimizer places keeps its
+        schedule across cycles, and that schedule was indexed from yesterday's
+        midnight: read on today's grid it put the running slot a whole day early and
+        released nothing until the next optimizer run.
+        """
+        previous = self._last_ctx_for.get(item.id)
+        ctx = self._context_for(item, ctx_base)
+        if previous is not None:
+            item.reanchor_plan(
+                slots_between(previous.anchor, ctx.anchor, self.time_frame_base),
+                ctx.slot_count, ctx.anchor,
+            )
+        self._last_ctx_for[item.id] = ctx
+        return ctx
+
     def _onto_anchor(self, schedule, anchor, ctx_anchor):
         """*schedule*, counted from *anchor*, re-indexed to count from *ctx_anchor*."""
         if anchor is None or not isinstance(schedule, list):
@@ -779,7 +801,7 @@ class ManagedLoadManager:
                 if other.id != item.id:
                     self._consume_budget(budget, other.last_plan)
 
-        ctx = self._context_for(item, ctx_base)
+        ctx = self._fresh_context(item, ctx_base)
         contribution, release = item.evaluate(ctx, budget_wh=budget)
         self._store_result(item, contribution, release)
         self._publish_standby(item, ctx)
