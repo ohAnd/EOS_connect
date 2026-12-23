@@ -434,6 +434,10 @@ class ManagedLoadConfig:
     feasible: Optional[List[bool]] = None
     max_power_w: float = 0.0
     min_runtime_slots: int = 1
+    # The same minimum run as a duration, in seconds. Set where the horizon mixes slot
+    # lengths (see horizon_grid): a run of six quarter hours is 90 minutes, not six
+    # hourly steps. 0 counts min_runtime_slots in steps, as before.
+    min_runtime_s: float = 0.0
     urgent_wh: float = 0.0
     start_cost_eur: float = 0.0
     start_wear_eur: float = 0.0
@@ -1440,6 +1444,7 @@ class Optimizer:
                 on, self.variables['ml_start'][i], int(load.min_runtime_slots),
                 already_running=load.already_running or load.committed_on_slots > 0,
                 exact=load.start_loss_wh > 0,
+                span_s=float(load.min_runtime_s or 0.0) or None,
                 peers=groups.get(i),
                 committed=int(load.committed_on_slots or 0),
             )
@@ -1725,14 +1730,33 @@ class Optimizer:
             if not usable:
                 continue
             allowed = max(cap, sum(1 for t in slots if t < held))
-            if len(usable) <= allowed:
+            # Slots are not all the same length once the horizon changes resolution
+            # (see horizon_grid): the cap counts base slots, so it is a duration, and
+            # the allowance is that much time at the dearest powers of the day.
+            base_s = self._base_slot_seconds()
+            if all(self._nominal_seconds(t) == base_s for t in usable):
+                # One slot length throughout: the dearest `allowed` slots.
+                if len(usable) <= allowed:
+                    continue
+                budget = sum(sorted(
+                    (load.power_at(t) * self.time_series.dt[t] / 3600.0 for t in usable),
+                    reverse=True,
+                )[:allowed])
+                self.problem += pulp.lpSum(run[t] for t in usable) <= budget
                 continue
-            # Slots are not all the same length once the horizon changes resolution,
-            # so the allowance is the dearest `allowed` of them, not a slot count.
-            budget = sum(sorted(
-                (load.power_at(t) * self.time_series.dt[t] / 3600.0 for t in usable),
+            allowed_s = allowed * base_s
+            if sum(self._nominal_seconds(t) for t in usable) <= allowed_s + 1e-6:
+                continue
+            budget, left_s = 0.0, allowed_s
+            for power, seconds in sorted(
+                ((load.power_at(t), self._nominal_seconds(t)) for t in usable),
                 reverse=True,
-            )[:allowed])
+            ):
+                if left_s <= 0:
+                    break
+                used = min(seconds, left_s)
+                budget += power * used / 3600.0
+                left_s -= used
             self.problem += pulp.lpSum(run[t] for t in usable) <= budget
 
     def _add_commitment_constraints(self, load, on, feasible):
@@ -1762,8 +1786,46 @@ class Optimizer:
         for t in range(min(int(load.committed_off_slots), self.T)):
             self.problem += on[t] == 0
 
+    def _held_after(self, t, span, span_s):
+        """
+        The steps after *t* that a run (or a rest) beginning in *t* still has to cover.
+
+        In steps when *span_s* is None: the next ``span - 1``. As a duration otherwise:
+        every later step that begins before *span_s* seconds have passed since *t*
+        began, so a 90-minute minimum is six quarter hours, or two hourly steps where
+        the horizon has turned coarse (see horizon_grid) - never six hours.
+        """
+        if span_s is None:
+            return [t + step for step in range(1, span) if t + step < self.T]
+        held = []
+        elapsed = self._nominal_seconds(t)
+        k = t + 1
+        while k < self.T and elapsed < span_s - 1e-6:
+            held.append(k)
+            elapsed += self._nominal_seconds(k)
+            k += 1
+        return held
+
+    def _base_slot_seconds(self):
+        """The length of an ordinary slot: the second one, the first may be cut short."""
+        dt = self.time_series.dt or []
+        if len(dt) > 1:
+            return float(dt[1])
+        return float(dt[0]) if dt else 900.0
+
+    def _nominal_seconds(self, t):
+        """
+        Step *t*'s length in whole base slots. The current slot reaches the solver cut
+        to what is left of it; counted at that length, a run starting now would be held
+        a slot longer than the same run starting a slot later.
+        """
+        base = self._base_slot_seconds()
+        if base <= 0:
+            return float(self.time_series.dt[t])
+        return base * max(1, round(float(self.time_series.dt[t]) / base))
+
     def _add_switching_constraints(self, on, starts, span, already_running=False,
-                                   exact=False, peers=None, committed=0):
+                                   exact=False, span_s=None, peers=None, committed=0):
         """
         How long a run lasts, how long a rest lasts, and what a start is worth avoiding.
 
@@ -1777,6 +1839,9 @@ class Optimizer:
         *exact* pins the start from above as well. Needed once a start draws energy:
         at a negative tariff a start that runs nothing would be paid for drawing its
         loss, and the solver would claim one in every slot.
+
+        *span* is the minimum run in steps; *span_s*, when given, the same as a
+        duration, which is what counts once steps differ in length (`_held_after`).
 
         *peers* are the other loads on the same machine (an exclusive group), as
         `_switch_groups` gives them. One compressor that goes straight from the
@@ -1815,9 +1880,8 @@ class Optimizer:
 
         for t in self.time_steps:
             started = edge(t)
-            for step in range(1, span):
-                if t + step < self.T:
-                    self.problem += on[t + step] >= started
+            for k in self._held_after(t, span, span_s):
+                self.problem += on[k] >= started
 
         # A stop obliges the same rest as a run, so the solver cannot drop a single slot
         # wherever the tariff ticks up and leave the compressor cycling for nothing.
@@ -1830,9 +1894,8 @@ class Optimizer:
                 )
             else:
                 stopped = on[t - 1] - on[t]
-            for step in range(1, span):
-                if t + step < self.T:
-                    self.problem += on[t + step] <= 1 - stopped
+            for k in self._held_after(t, span, span_s):
+                self.problem += on[k] <= 1 - stopped
 
         if starts is None:
             return
