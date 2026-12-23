@@ -3203,6 +3203,92 @@ _ALL_FIELDS: list[FieldDef] = [
         display_group="Temperature",
     ),
     FieldDef(
+        key="managed_loads.detect_controller_stop",
+        field_type="bool",
+        default=False,
+        section="managed_loads",
+        level="expert",
+        description=(
+            "Notice when the heat pump's own controller stops a run EOS has released - "
+            "the power meter reads nothing for minutes while no group partner has the "
+            "compressor (e.g. the flow got too hot at the lowest speed). The load then "
+            "counts as stopped: the next plan weighs a restart as a start against a "
+            "pause, and a pause blocks the release so the controller cannot start it "
+            "again by itself. Needs the power sensor; the flow, target, return and "
+            "compressor sensors, where set, must be readable for a stop to count. "
+            "Never starts anything"
+        ),
+        hot_reload=True,
+        help_url="config-managed-loads.html#managed-loads-circuit",
+        depends_on={"type": MANAGED_LOAD_THERMAL_TYPES},
+        display_group="Temperature",
+    ),
+    FieldDef(
+        key="managed_loads.flow_temp_sensor",
+        field_type="sensor",
+        default="",
+        section="managed_loads",
+        level="expert",
+        description=(
+            "Flow temperature of the heat pump's circuit. Recorded with each "
+            "controller stop and in the decision journal, so they say why it stopped; "
+            "while it cannot be read no stop is judged (a bus outage, not a stop). "
+            "Leave empty to ignore"
+        ),
+        hot_reload=True,
+        help_url="config-managed-loads.html#managed-loads-circuit",
+        depends_on={"type": MANAGED_LOAD_THERMAL_TYPES},
+        display_group="Temperature",
+    ),
+    FieldDef(
+        key="managed_loads.flow_target_sensor",
+        field_type="sensor",
+        default="",
+        section="managed_loads",
+        level="expert",
+        description=(
+            "The flow temperature the controller aims for (its heating curve). Recorded "
+            "like the flow temperature; a stop with the flow at least 1 K above it is "
+            "named 'flow above target'. Leave empty to ignore"
+        ),
+        hot_reload=True,
+        help_url="config-managed-loads.html#managed-loads-circuit",
+        depends_on={"type": MANAGED_LOAD_THERMAL_TYPES},
+        display_group="Temperature",
+    ),
+    FieldDef(
+        key="managed_loads.return_temp_sensor",
+        field_type="sensor",
+        default="",
+        section="managed_loads",
+        level="expert",
+        description=(
+            "Return temperature of the heat pump's circuit. Recorded like the flow "
+            "temperature. Leave empty to ignore"
+        ),
+        hot_reload=True,
+        help_url="config-managed-loads.html#managed-loads-circuit",
+        depends_on={"type": MANAGED_LOAD_THERMAL_TYPES},
+        display_group="Temperature",
+    ),
+    FieldDef(
+        key="managed_loads.compressor_sensor",
+        field_type="sensor",
+        default="",
+        section="managed_loads",
+        level="expert",
+        description=(
+            "Whether the heat pump's compressor runs (on/off), for the controller stop "
+            "detection: 'on' is a running machine whatever the power meter reads, and "
+            "while it (or the flow, target or return sensor) cannot be read no stop is "
+            "judged - a bus outage is not a stop. Leave empty to go by the power meter"
+        ),
+        hot_reload=True,
+        help_url="config-managed-loads.html#managed-loads-circuit",
+        depends_on={"type": MANAGED_LOAD_THERMAL_TYPES},
+        display_group="Temperature",
+    ),
+    FieldDef(
         key="managed_loads.volume_m3",
         field_type="float",
         default=30.0,

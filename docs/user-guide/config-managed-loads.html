@@ -1121,6 +1121,17 @@
                             circuit. A signal that also reads off whenever the room is warm enough
                             would stop the plan from ever asking for heat.</p>
                     </div>
+                    <p data-level="expert">The controller can also end a single run EOS Connect has
+                        released. A heat pump at its lowest speed may still deliver more than a warm floor
+                        takes; the flow climbs over its target and the compressor stops, only to start
+                        again on its own once the water has cooled &mdash; starts no plan contained.
+                        <strong>Detect Controller Stop</strong> notices a released load whose power meter
+                        reads nothing for a few minutes, and the load then counts as stopped: the next plan
+                        weighs a restart against a pause, and a pause withdraws the release. Flow, flow
+                        target, return and compressor sensors are optional. They name the cause in the
+                        <a href="#managed-loads-decisions">journal</a>, and while one of them cannot be read
+                        nothing is judged, because a gateway that dropped out looks exactly like a machine
+                        that stopped.</p>
                     <h3 id="managed-loads-ambient">Outdoor loads need an outdoor temperature</h3>
                     <p>A pool's losses and its heat pump's efficiency both turn on the air
                         temperature, so an outdoor managed load is only as good as the

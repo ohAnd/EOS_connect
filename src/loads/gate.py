@@ -114,7 +114,9 @@ class ReleaseGate:
 
     # -- decision ---------------------------------------------------------------------
 
-    def evaluate(self, planned, urgent, now, has_demand=True, idle_reason=None):
+    # pylint: disable=too-many-arguments
+    def evaluate(self, planned, urgent, now, has_demand=True, idle_reason=None,
+                 hold_min_runtime=True):
         """
         Decide whether the load is released right now.
 
@@ -127,6 +129,9 @@ class ReleaseGate:
                 overshoot the very target the hold exists to reach.
             idle_reason: What to report instead of "no demand" when the model knows
                 a more specific cause - a heating circuit its controller switched off.
+            hold_min_runtime: False when the machine is not running in this release
+                any more - its own controller stopped it - so the minimum runtime has
+                nothing left to protect.
 
         Returns a dict with ``released``, ``state`` and ``reason``.
         """
@@ -137,7 +142,8 @@ class ReleaseGate:
         if urgent and has_demand:
             return self._settle(True, REASON_URGENT, now)
 
-        if self.released and has_demand and self._within_min_runtime(now):
+        if (self.released and has_demand and hold_min_runtime
+                and self._within_min_runtime(now)):
             return self._settle(True, REASON_MIN_RUNTIME, now)
 
         if not has_demand:

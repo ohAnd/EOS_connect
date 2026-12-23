@@ -43,6 +43,7 @@ from .planner import (
     plan_contingent,
 )
 from . import efficiency as slot_efficiency
+from .controller_watch import ControllerWatch
 from .presets import (
     CONTINGENT_TYPES,
     EXTERNAL_TYPES,
@@ -123,6 +124,9 @@ class ManagedLoad:
         self.priority = int(resolved.get("priority", 100) or 100)
         self.exclusive_group = str(resolved.get("exclusive_group", "") or "").strip()
         self.stops_on_handover = bool(resolved.get("stops_on_handover", False))
+        # Notice the heat pump's controller stopping a released run (controller_watch).
+        self.detect_controller_stop = bool(resolved.get("detect_controller_stop", False))
+        self.controller_watch = ControllerWatch(self.id)
         self.subtract_from_base_load = bool(resolved.get("subtract_from_base_load", True))
         self.power_sensor = str(resolved.get("power_sensor", "") or "").strip()
         # The meter an externally fed load's forecast stands in for. Separate from
@@ -311,6 +315,9 @@ class ManagedLoad:
             return max(0, math.ceil(left / per_slot)) if left > 0 else 0
 
         if self.gate.released:
+            if self.controller_stopped():
+                # Nothing is running to hold: the controller stopped it.
+                return 0, 0
             return remaining(self.gate.released_since), 0
         return 0, remaining(self.gate.blocked_since)
 
@@ -331,7 +338,19 @@ class ManagedLoad:
         breaks the tie toward continuing and still yields when stopping is worth real
         money.
         """
-        return bool(self.gate is not None and self.gate.released)
+        return bool(
+            self.gate is not None and self.gate.released
+            and not self.controller_stopped()
+        )
+
+    def controller_stopped(self):
+        """
+        Whether the heat pump's own controller has stopped the run this load is
+        released for (see `controller_watch`). The solver then sees a stopped machine -
+        going on is a start, as it is for the compressor - and the minimum runtime no
+        longer holds the release.
+        """
+        return bool(self.detect_controller_stop and self.controller_watch.stopped)
 
     def max_slots_per_day(self, ctx):
         """
@@ -393,6 +412,9 @@ class ManagedLoad:
         self.priority = int(resolved.get("priority", 100) or 100)
         self.exclusive_group = str(resolved.get("exclusive_group", "") or "").strip()
         self.stops_on_handover = bool(resolved.get("stops_on_handover", False))
+        self.detect_controller_stop = bool(resolved.get("detect_controller_stop", False))
+        if not self.detect_controller_stop:
+            self.controller_watch.reset()
         self.max_price_eur_per_wh = self._price_cap(resolved, "max_price_ct_kwh")
 
         if self.gate is not None:
@@ -624,7 +646,10 @@ class ManagedLoad:
         threshold = (
             self._run_threshold_wh(demand, ctx) if scheduled else RUN_THRESHOLD_MIN_WH
         )
-        running = self.gate.released
+        # The holds below keep a machine that is *running* going. One its controller
+        # stopped is not running: holding its release would only let the controller
+        # start it again by itself, which is the start they exist to avoid.
+        running = bool(self.gate.released and not self.controller_stopped())
         planned_now = (
             0 <= ctx.current_slot < len(plan) and plan[ctx.current_slot] >= threshold
         ) or (
@@ -676,6 +701,7 @@ class ManagedLoad:
             idle_reason=(
                 demand.reason if (demand.detail or {}).get("circuit_off") else None
             ),
+            hold_min_runtime=not self.controller_stopped(),
         )
         if group_hold and release.get("released") and release.get("reason") == (
             REASON_PLANNED
@@ -1043,4 +1069,6 @@ class ManagedLoad:
             payload["plan_summary"] = summary
         if self.gate is not None:
             payload["release"] = self.last_release or self.gate.status()
+        if self.detect_controller_stop:
+            payload["controller_watch"] = self.controller_watch.status()
         return payload
