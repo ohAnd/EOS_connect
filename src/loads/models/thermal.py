@@ -22,6 +22,7 @@ is off, or a pump that hunts around its setpoint.
 """
 
 import logging
+import math
 from datetime import timedelta, timezone
 
 from .. import efficiency as slot_efficiency
@@ -52,6 +53,7 @@ REASON_NO_TEMPERATURE = "temperature sensor unavailable"
 REASON_AT_TARGET = "at target temperature"
 REASON_IN_DEADBAND = "within deadband - not starting"
 REASON_FROST = "frost protection"
+REASON_SOFT_LIMIT = "below soft limit - charging in the next allowed window"
 REASON_HEATING = "below target temperature"
 REASON_HOLDING = "covering standing losses"
 REASON_OUT_OF_SEASON = "out of season"
@@ -64,6 +66,15 @@ DEFAULT_CIRCUIT_OFF_STATES = ("off",)
 # every twenty must not flip the plan, so the last definite reading stands this long.
 CIRCUIT_UNKNOWN_STATES = ("", "unavailable", "unknown", "none")
 CIRCUIT_HOLD_SECONDS = 30 * 60
+# The same gateway drops the store's thermometer too, and the last reading stands in for
+# as long as it can still be true: until the store could have moved by its deadband at
+# full power, and never longer than this. A tank holds for the best part of half an hour,
+# a sauna cabin for a few minutes - see `_temperature_hold_seconds`.
+MAX_TEMPERATURE_HOLD_SECONDS = 30 * 60
+# A tank sitting on its soft limit reads 41.9 and 42.0 by turns. Once under a limit,
+# the store counts as under it until it is this far above, so the plan does not come
+# and go with the last digit of the sensor.
+DEFAULT_LIMIT_HYSTERESIS_K = 0.3
 
 
 class HeldReading:
@@ -111,6 +122,7 @@ DEFAULT_STORAGE_HEADROOM_K = 1.0
 REASON_SLOT_WINDOW = "outside allowed hours"
 REASON_SLOT_SEASON = "out of season"
 REASON_SLOT_AMBIENT = "too cold to run"
+REASON_SLOT_LIMIT = "past the charge a limit calls for"
 
 
 def _as_float(value, default=None):
@@ -196,9 +208,14 @@ class ThermalStorageModel(BaseDemandModel):
         self.calibrator = self._new_calibrator()
         self.power_learner = self._new_power_learner()
         self.cover_habit = CoverHabit()
-        # The last definite reading of the circuit sensor, as ``(off, state)`` - see
-        # `circuit_off`.
+        # The last definite readings of the circuit sensor, as ``(off, state)``, and of
+        # the store's thermometer - see `circuit_off` and `current_temperature`.
         self._circuit = HeldReading(CIRCUIT_HOLD_SECONDS)
+        self._temperature = HeldReading(MAX_TEMPERATURE_HOLD_SECONDS)
+        # Whether the store went under its soft or hard limit and has not yet come
+        # back above it by the hysteresis - see `_limits`.
+        self._soft_latched = False
+        self._hard_latched = False
 
     def _new_calibrator(self):
         calibrator = ThermalCalibrator(
@@ -295,6 +312,17 @@ class ThermalStorageModel(BaseDemandModel):
 
         self.min_ambient_temp_c = config.get("min_ambient_temp_c")
         self.frost_protection_temp_c = config.get("frost_protection_temp_c")
+        # The soft limit: below it the store is charged within its next allowed window
+        # whatever the price limit says - see `_limit_window`. 0 or empty is off.
+        soft = _as_float(config.get("soft_limit_temp_c"))
+        self.soft_limit_temp_c = soft if soft is not None and soft > 0 else None
+        self.soft_limit_hours = max(
+            0.0, _as_float(config.get("soft_limit_hours"), 0.0) or 0.0
+        )
+        hysteresis = _as_float(config.get("limit_hysteresis_k"))
+        self.limit_hysteresis_k = max(
+            0.0, DEFAULT_LIMIT_HYSTERESIS_K if hysteresis is None else hysteresis
+        )
         self.window_start = config.get("window_start")
         self.window_end = config.get("window_end")
         self.deadline_hours = config.get("deadline_hours")
@@ -449,6 +477,72 @@ class ThermalStorageModel(BaseDemandModel):
         self._circuit.update((off, text), now)
         return off, text
 
+    def current_temperature(self, ctx):
+        """
+        The store's temperature now, and how old it is.
+
+        A bus gateway that drops out for a minute every twenty takes the thermometer
+        with it, and a cycle that reads "unavailable" used to report no demand and
+        throw away a soft-limit plan until the next one. So the last readable value
+        stands in for `_temperature_hold_seconds`; after that the store counts as
+        unreadable, as before. Returns ``(temperature_or_None, held_seconds_or_None)``
+        - the age only when the value is a stand-in.
+        """
+        self._temperature.hold_seconds = self._temperature_hold_seconds()
+        current = _as_float(ctx.readings.get("temp_sensor"))
+        now = getattr(ctx, "now", None)
+        if current is not None:
+            self._temperature.update(current, now)
+            return current, None
+        held, age = self._temperature.held(now)
+        if held is not None:
+            logger.debug(
+                "[LOADS] '%s': temperature unreadable - using the last reading "
+                "%.1f C from %.0f s ago", self.id, held, age,
+            )
+        return held, age
+
+    def _temperature_hold_seconds(self):
+        """
+        How long the last temperature may stand in for a sensor that went silent.
+
+        Until the store could have moved by its deadband, heated at full power - the
+        step the plan does not react to anyway. Without a volume or a deadband to work
+        it out from, the ceiling applies.
+        """
+        heat_w = self.rated_power_w * self.calibrator.cop_nominal
+        if self.volume_m3 <= 0 or self.deadband_k <= 0 or heat_w <= 0:
+            return MAX_TEMPERATURE_HOLD_SECONDS
+        hours = energy_to_raise_wh(self.volume_m3, self.deadband_k) / heat_w
+        return min(MAX_TEMPERATURE_HOLD_SECONDS, hours * 3600)
+
+    def _limits(self, current):
+        """
+        Whether the store is under its hard and its soft limit, with hysteresis.
+
+        Going under is immediate: at or below the hard limit, below the soft limit.
+        Coming back is not: the store stays under a limit until it reads
+        ``limit_hysteresis_k`` above it, so a tank hovering on 42.0 keeps its
+        planned charge instead of losing it every other cycle. Returns
+        ``(under_hard, under_soft)``.
+        """
+        band = self.limit_hysteresis_k
+        hard = _as_float(self.frost_protection_temp_c)
+        if hard is None:
+            self._hard_latched = False
+        elif current <= hard:
+            self._hard_latched = True
+        elif current > hard + band:
+            self._hard_latched = False
+        soft = self.soft_limit_temp_c
+        if soft is None:
+            self._soft_latched = False
+        elif current < soft:
+            self._soft_latched = True
+        elif current >= soft + band:
+            self._soft_latched = False
+        return self._hard_latched, self._soft_latched
+
     # -- feasibility --------------------------------------------------------------------
 
     def feasibility(self, ctx):
@@ -512,7 +606,7 @@ class ThermalStorageModel(BaseDemandModel):
 
     def demand(self, ctx):
         """Energy needed over the horizon, and whether to run right now."""
-        current = _as_float(ctx.readings.get("temp_sensor"))
+        current, held_s = self.current_temperature(ctx)
         if current is None:
             logger.debug(
                 "[LOADS] '%s' has no readable temperature - reporting no demand", self.id
@@ -527,10 +621,7 @@ class ThermalStorageModel(BaseDemandModel):
         cover = self.cover_series(ctx, cover_now)
         feasible, feasible_reason = self.feasibility(ctx)
 
-        urgent = (
-            self.frost_protection_temp_c is not None
-            and current <= float(self.frost_protection_temp_c)
-        )
+        urgent, below_soft = self._limits(current)
 
         deadline_slot = None
         if self.deadline_hours:
@@ -595,6 +686,36 @@ class ThermalStorageModel(BaseDemandModel):
             if power_w and 0 <= ctx.current_slot < len(power_w) else self.rated_power_w
         )
 
+        # Under a limit the price limit stops counting: under the hard limit the store
+        # is charged now, under the soft limit in its next allowed window. The mask
+        # narrows to those slots and the demand to what gets the store to target by
+        # their end, so the plan sees a plain load - and still picks the cheapest of
+        # them. A store planned by temperature has its floor in the band instead.
+        uncapped, charge_by = False, None
+        if store is None and not circuit_off and (urgent or below_soft):
+            feasible, feasible_reason, last = self._limit_window(
+                ctx, feasible, feasible_reason,
+                thermal_to_electrical_wh(heat_up_wh, reference_cop or mean_cop),
+                urgent, power_now,
+            )
+            if last is not None:
+                uncapped = True
+                charge_by = ctx.anchor + timedelta(
+                    seconds=(last + 1) * ctx.time_frame_base
+                )
+                # Standing losses only until then: what comes after is the next plan's.
+                losses_wh, mean_cop = self._horizon_losses(
+                    ctx, target, cover, feasible,
+                    until=last if deadline_slot is None else min(deadline_slot, last),
+                )
+                total_wh = thermal_to_electrical_wh(
+                    max(0.0, heat_up_wh + losses_wh), reference_cop or mean_cop
+                )
+                if not urgent:
+                    # The soft limit sits below the deadband as a rule, but where it
+                    # does not, being under it is reason enough to start.
+                    active, reason = True, REASON_SOFT_LIMIT
+
         return EnergyDemand(
             kind=self.kind,
             total_wh=total_wh,
@@ -607,9 +728,23 @@ class ThermalStorageModel(BaseDemandModel):
             store=store,
             deadline_slot=deadline_slot,
             urgent=urgent and active,
+            uncapped=uncapped,
             reason=reason,
             detail={
                 "active": active,
+                # The limits, and under one of them: the price limit set aside, and
+                # when the charge is due.
+                "soft_limit_c": self.soft_limit_temp_c,
+                "hard_limit_c": (
+                    _as_float(self.frost_protection_temp_c)
+                    if self.frost_protection_temp_c not in (None, "") else None
+                ),
+                "uncapped": uncapped,
+                "charge_by": charge_by.isoformat() if charge_by is not None else None,
+                # Whether the store counts as under its soft limit - it does until it
+                # is the hysteresis above it again.
+                "below_soft_limit": bool(below_soft),
+                "limit_hysteresis_k": self.limit_hysteresis_k,
                 # Whether a solver following the temperature may run it now: anywhere
                 # below the storage ceiling, because inside the band the plan - not a
                 # deadband - decides when heat is worth putting in.
@@ -625,6 +760,9 @@ class ThermalStorageModel(BaseDemandModel):
                 "efficiency_source": slot_efficiency.source_of(self.config),
                 "reference_cop": _round_or_none(reference_cop, 2),
                 "temperature_c": round(current, 2),
+                # Seconds since the reading above was taken, when the sensor is
+                # momentarily unreadable and the last value stands in; None when live.
+                "temperature_held_s": None if held_s is None else round(held_s),
                 "target_temperature_c": round(target, 2),
                 "heat_up_wh_thermal": round(heat_up_wh, 1),
                 "standing_losses_wh_thermal": round(losses_wh, 1),
@@ -941,6 +1079,57 @@ class ThermalStorageModel(BaseDemandModel):
         if self.is_running(readings):
             return True, REASON_HOLDING
         return False, REASON_IN_DEADBAND
+
+    def _limit_window(self, ctx, feasible, feasible_reason, charge_wh, urgent, power_w):
+        """
+        The slots a charge under a limit belongs in.
+
+        Returns ``(feasible, feasible_reason, last)``: the mask narrowed to those slots
+        with its reasons, and the last of them - or the mask as it was and None, when
+        there are none.
+
+        Under the hard limit the store is charged now: the next run's worth of slots
+        from the current one, with the window, season and air limit set aside for
+        them - a tank at 30 C is not left until tomorrow's window. Under the soft limit
+        the charge belongs in the next allowed window, the one running now or the first
+        one ahead, and ``soft_limit_hours`` can pull its end in. Every other slot
+        closes, so the charge lands there and nowhere else.
+        """
+        start = max(0, ctx.current_slot)
+        count = ctx.slot_count
+        if start >= count or charge_wh <= 0:
+            return feasible, feasible_reason, None
+        mask = list(feasible) + [True] * max(0, count - len(feasible))
+        reasons = (
+            list(feasible_reason or []) + [None] * max(0, count - len(feasible_reason or []))
+        )
+        slot_wh = max(0.0, float(power_w or 0.0)) * ctx.hours_per_slot()
+        run_slots = (
+            max(1, int(math.ceil(charge_wh / slot_wh))) if slot_wh > 0 else 1
+        )
+
+        if urgent:
+            first = start
+            last = min(count - 1, start + max(run_slots, ctx.slots_per_hour()))
+        else:
+            first = next((index for index in range(start, count) if mask[index]), None)
+            if first is None:
+                return feasible, feasible_reason, None
+            last = first
+            while last + 1 < count and mask[last + 1]:
+                last += 1
+            if self.soft_limit_hours > 0:
+                limit = start + int(
+                    math.ceil(self.soft_limit_hours * ctx.slots_per_hour())
+                ) - 1
+                last = min(last, max(limit, first + run_slots - 1))
+
+        for index in range(count):
+            if first <= index <= last and (urgent or mask[index]):
+                mask[index], reasons[index] = True, None
+            elif mask[index]:
+                mask[index], reasons[index] = False, REASON_SLOT_LIMIT
+        return mask, reasons, last
 
     # -- calibration ----------------------------------------------------------------------
 

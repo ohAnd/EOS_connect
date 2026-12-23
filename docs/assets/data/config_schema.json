@@ -4682,7 +4682,7 @@
       "default": 0,
       "section": "managed_loads",
       "level": "expert",
-      "description": "Never pay more than this per kWh for this load's energy, in ct/kWh (0 = no limit). With the built-in optimizer the load is scheduled against this figure directly, so it runs whenever the energy actually costs less; with an external optimizer it is a simpler rule that skips any hour above it. Ignored when frost protection is active",
+      "description": "Never pay more than this per kWh for this load's energy, in ct/kWh (0 = no limit). With the built-in optimizer the load is scheduled against this figure directly, so it runs whenever the energy actually costs less; with an external optimizer it is a simpler rule that skips any hour above it. Ignored when frost protection is active and for the charge a soft limit calls for",
       "labels": [],
       "help_url": "config-managed-loads.html#managed-loads-price-limit",
       "validation": {
@@ -4733,12 +4733,87 @@
       "default": 4.0,
       "section": "managed_loads",
       "level": "standard",
-      "description": "Run immediately regardless of price when the medium falls to this temperature",
+      "description": "Hard limit: run immediately regardless of price, window and season when the medium falls to this temperature",
       "labels": [],
       "help_url": "config-managed-loads.html#managed-loads-operation",
       "validation": {
         "min": -20,
-        "max": 40
+        "max": 60
+      },
+      "depends_on": {
+        "type": [
+          "pool_heatpump",
+          "sauna",
+          "hot_water_tank",
+          "buffer_tank",
+          "space_heating"
+        ]
+      },
+      "hot_reload": true,
+      "display_group": "Operation"
+    },
+    {
+      "key": "managed_loads.soft_limit_temp_c",
+      "type": "float",
+      "default": 0,
+      "section": "managed_loads",
+      "level": "standard",
+      "description": "Soft limit (0 = off): below this temperature one charge back to target is planned in the next allowed window whatever the price limit says - in its cheapest slots. A hot water tank at 42 C on a dear day, for instance",
+      "labels": [],
+      "help_url": "config-managed-loads.html#managed-loads-operation",
+      "validation": {
+        "min": 0,
+        "max": 90
+      },
+      "depends_on": {
+        "type": [
+          "pool_heatpump",
+          "sauna",
+          "hot_water_tank",
+          "buffer_tank",
+          "space_heating"
+        ]
+      },
+      "hot_reload": true,
+      "display_group": "Operation"
+    },
+    {
+      "key": "managed_loads.soft_limit_hours",
+      "type": "float",
+      "default": 0,
+      "section": "managed_loads",
+      "level": "expert",
+      "description": "Hours from now within which a soft-limit charge has to be done (0 = by the end of the next allowed window). Never shorter than the charge itself from the window's start",
+      "labels": [],
+      "help_url": "config-managed-loads.html#managed-loads-operation",
+      "validation": {
+        "min": 0,
+        "max": 48
+      },
+      "depends_on": {
+        "type": [
+          "pool_heatpump",
+          "sauna",
+          "hot_water_tank",
+          "buffer_tank",
+          "space_heating"
+        ]
+      },
+      "hot_reload": true,
+      "display_group": "Operation"
+    },
+    {
+      "key": "managed_loads.limit_hysteresis_k",
+      "type": "float",
+      "default": 0.3,
+      "section": "managed_loads",
+      "level": "expert",
+      "description": "Hysteresis of the soft and hard limit, in K: once under a limit the store counts as under it until it reads this much above, so a tank hovering on the limit keeps its planned charge",
+      "labels": [],
+      "help_url": "config-managed-loads.html#managed-loads-operation",
+      "validation": {
+        "min": 0,
+        "max": 5
       },
       "depends_on": {
         "type": [

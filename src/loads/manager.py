@@ -635,15 +635,19 @@ class ManagedLoadManager:
                 # (loads.power_curve). Absent for an appliance at its rating.
                 "power_w": _padded_series(demand.power_w, slots),
                 "power_curve": _padded_curve(demand.power_curve, slots),
-                "value_eur_per_wh": self._value_of(item),
+                "value_eur_per_wh": self._value_of(item, demand),
                 "feasible": _padded(demand.feasible, slots),
                 # Per slot, what a Wh is worth against the best slot; the demand above
                 # is in those units. Absent means every slot is equal.
                 "efficiency": _padded_efficiency(demand.efficiency, slots),
                 "exclusive_group": item.exclusive_group,
                 "min_runtime_slots": item.min_runtime_slots(ctx) if ctx else 1,
+                # A hard floor, but not for a store under a limit: its value already
+                # outbids every tariff, and a floor the slots it may use cannot hold
+                # makes every solve infeasible.
                 "urgent_wh": (
-                    float(demand.total_wh) if demand.urgent and demand.store is None
+                    float(demand.total_wh)
+                    if demand.urgent and demand.store is None and not demand.uncapped
                     else 0.0
                 ),
                 "store": demand.store,
@@ -798,7 +802,7 @@ class ManagedLoadManager:
         current_slot = int((now - ctx.anchor).total_seconds() // self.time_frame_base)
         return replace(ctx, now=now, current_slot=current_slot)
 
-    def _value_of(self, item):
+    def _value_of(self, item, demand=None):
         """
         What a Wh delivered to this load is worth, which is also its price limit.
 
@@ -806,8 +810,13 @@ class ManagedLoadManager:
         prefers running to not running, so the demand is met whatever it costs - but
         finite, so an unreachable target still degrades to a short plan rather than to
         an unbounded objective.
+
+        A demand whose price limit does not hold - a store under its soft or hard
+        limit - is worth the same as a load with none: where it may run is the
+        feasibility mask's business, and inside it the cheapest slots still win.
         """
-        if item.max_price_eur_per_wh is not None:
+        uncapped = demand is not None and demand.uncapped
+        if item.max_price_eur_per_wh is not None and not uncapped:
             return float(item.max_price_eur_per_wh)
         prices = self._series(self.sources.price, self.horizon_hours) or [0.0]
         return max(max(prices) * 10.0, UNCAPPED_VALUE_EUR_PER_WH)

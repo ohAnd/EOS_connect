@@ -232,6 +232,7 @@ def _candidates(demand, ctx, caps, costs, options, reasons):
         if (
             options.max_price_eur_per_wh is not None
             and not demand.urgent
+            and not demand.uncapped
             and options.strategy != STRATEGY_PV_SURPLUS
             and cost > options.max_price_eur_per_wh
         ):
