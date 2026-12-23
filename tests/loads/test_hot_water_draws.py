@@ -210,6 +210,7 @@ def test_a_heat_pump_tiring_as_the_tank_warms_is_not_a_loss():
     ))
 
     assert cal.loss_coefficient == pytest.approx(TRUE_K, rel=0.1)
+    assert cal.state()["loss_identified"] is True
 
 
 def test_a_tank_nobody_draws_from_learns_no_draws():

@@ -207,6 +207,8 @@ PRESETS = {
             # A window has to span a real change of the house, not a flicker of one
             # room: 0.2 K, against the three sensor ticks that serve a pool.
             "min_window_change_k": 0.2,
+            # Its windows move by tenths, so a loss they cannot explain is noise.
+            "prove_loss": True,
         },
         "defaults": {
             **building.DEFAULT_INPUTS,

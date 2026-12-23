@@ -20,6 +20,7 @@ from src.loads.models.calibration import (
 from src.loads.models.thermal_physics import WH_PER_M3_PER_K, cop_at
 from src.loads.presets import (
     PRESETS,
+    THERMAL_TYPES,
     TYPE_SPACE_HEATING,
     apply_defaults,
     build_model,
@@ -280,6 +281,44 @@ def test_a_heat_meter_also_measures_where_the_cop_may_be_fitted():
     calibrator = _house_calibrator(cop_nominal=4.0, air=0.03, learn_cop=True)
     calibrator.observe_series(_simulate(days=5, heat_meter=True))
     assert calibrator.cop_source == "heat_meter"
+
+
+def test_a_handful_of_windows_does_not_move_the_loss():
+    """Half a day gives a few noisy windows; the configured loss stands until there
+    are enough to outweigh it."""
+    calibrator = _house_calibrator(loss=0.4)
+    calibrator.observe_series(_simulate(days=0.5))
+    assert len(calibrator._rows) < 12  # pylint: disable=protected-access
+    assert calibrator.loss_coefficient == pytest.approx(0.4)
+
+
+def test_with_enough_windows_the_loss_is_learned():
+    calibrator = _house_calibrator(loss=0.4)
+    calibrator.observe_series(_simulate(days=2))
+    assert calibrator.loss_coefficient == pytest.approx(TRUE_K, rel=0.1)
+
+
+def test_a_loss_the_windows_cannot_explain_stays_at_its_prior():
+    """A room average read to a tenth, wobbling with doors and sun: the windows are
+    noise, and a loss fitted to them would be too."""
+    import random
+
+    rng = random.Random(7)
+    samples = _simulate(days=3, heat_meter=True)
+    for sample in samples:
+        sample["medium_c"] = round(sample["medium_c"] + rng.uniform(-0.3, 0.3), 1)
+    calibrator = _house_calibrator(loss=0.4)
+    calibrator.observe_series(samples)
+    assert len(calibrator._rows) >= 12  # pylint: disable=protected-access
+    assert calibrator.fit_quality() < 0.3
+    assert calibrator.loss_coefficient == pytest.approx(0.4)
+
+
+def test_only_a_house_has_to_prove_its_loss():
+    """A pool starts from a guess, and its first windows are better than that."""
+    for type_name in THERMAL_TYPES:
+        model = build_model({"id": "x", "type": type_name})
+        assert model.calibrator.prove_loss is (type_name == TYPE_SPACE_HEATING)
 
 
 def test_a_heat_meter_that_never_moves_is_ignored():
