@@ -3855,6 +3855,24 @@ _ALL_FIELDS: list[FieldDef] = [
         display_group="Operation",
     ),
     FieldDef(
+        key="managed_loads.plan_next_charge",
+        field_type="bool",
+        default=False,
+        section="managed_loads",
+        level="expert",
+        description=(
+            "Hot water tank planned by energy: plan one charge at a time, from the slot "
+            "the tank will be below target minus deadband - where the heat pump's own "
+            "controller starts one - until its limits are due. The tank is followed there "
+            "by its heat loss and learned draws, from about two days of samples on. "
+            "Off = the energy of the whole horizon, placed by price"
+        ),
+        hot_reload=True,
+        help_url="config-managed-loads.html#managed-loads-draws",
+        depends_on={"type": ["hot_water_tank"]},
+        display_group="Operation",
+    ),
+    FieldDef(
         key="managed_loads.soft_limit_hours",
         field_type="float",
         default=0,

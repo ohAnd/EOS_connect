@@ -62,6 +62,7 @@
         "managed-load-profiles": "Appliance Profiles",
         "managed-loads-sensor": "Power Sensor",
         "managed-loads-operation": "When a Load May Run",
+        "managed-loads-draws": "Hot Water Draws",
         "managed-loads-runtime": "Runtime Limits",
         "managed-loads-start-cost": "Cost of a Start",
         "managed-loads-circuit": "Heat Pump Controller",

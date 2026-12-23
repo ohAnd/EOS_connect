@@ -4988,6 +4988,24 @@
       "display_group": "Operation"
     },
     {
+      "key": "managed_loads.plan_next_charge",
+      "type": "bool",
+      "default": false,
+      "section": "managed_loads",
+      "level": "expert",
+      "description": "Hot water tank planned by energy: plan one charge at a time, from the slot the tank will be below target minus deadband - where the heat pump's own controller starts one - until its limits are due. The tank is followed there by its heat loss and learned draws, from about two days of samples on. Off = the energy of the whole horizon, placed by price",
+      "labels": [],
+      "help_url": "config-managed-loads.html#managed-loads-draws",
+      "validation": {},
+      "depends_on": {
+        "type": [
+          "hot_water_tank"
+        ]
+      },
+      "hot_reload": true,
+      "display_group": "Operation"
+    },
+    {
       "key": "managed_loads.soft_limit_hours",
       "type": "float",
       "default": 0,

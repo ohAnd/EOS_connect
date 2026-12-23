@@ -899,7 +899,19 @@
                         <code>planning_mode: temperature</code> the solver follows that slot by
                         slot; planned by energy, the amount is right and the timing is left to
                         price, as it is for every store.</p>
-                    <p>Nothing to configure. The overlay says how much heat a day it has
+                    <p>A heat pump charges a tank in one go, and its controller starts only once the
+                        tank is cold enough. Turn on <code>plan_next_charge</code> for that:
+                        EOS Connect follows the tank to the slot where it will be below the target
+                        minus the deadband, and offers the slots from there until a
+                        <a href="#managed-loads-operation">limit</a> is due, for the heat back to
+                        target. The charge is due then whatever the <em>Max Price</em> says; the price
+                        only chooses the hours. Set the deadband so that this is where the controller
+                        starts. A tank
+                        that stays warm enough for the whole horizon asks for nothing, which matters
+                        when it shares its <a href="#managed-loads-exclusive">compressor</a> with the
+                        house, and a charge under way is planned on until it is done. With a heat
+                        meter, the heat a kelvin takes is measured from the charges.</p>
+                    <p>Otherwise there is nothing to configure. The overlay says how much heat a day it has
                         learned, and the energy figure names the hot water apart from what the
                         insulation loses.</p>
                     <div data-level="expert">
