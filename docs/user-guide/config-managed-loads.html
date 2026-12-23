@@ -437,6 +437,11 @@
                             in. A sauna wanted this evening sets it, a dishwasher sends it along with
                             its <a href="#managed-loads-push">pushed</a> energy. No slot after it is
                             offered to the optimizer.</li>
+                        <li><strong>PV boost</strong> &mdash; a temperature above the target up to which
+                            the store takes energy that is nearly free: surplus PV that would be exported
+                            because the battery is full, or a negative tariff. Energy is never bought for
+                            it, so the surplus has to cover what the appliance draws. The release reason then reads <em>pv boost</em>, and the appliance has to be
+                            told to go past its target. Built-in optimizer only.</li>
                         <li><strong>Strategy</strong> &mdash; <em>Combined</em> uses the grid price but
                             values your own PV surplus at the feed-in tariff, so free solar beats cheap
                             grid energy.</li>

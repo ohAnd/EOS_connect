@@ -732,6 +732,7 @@ class LocalEVOptBackend(EVOptBackend):
             try:
                 power = float(entry.get("max_power_w", 0) or 0)
                 demand = float(entry.get("demand_wh", 0) or 0)
+                boost = max(0.0, float(entry.get("boost_wh", 0) or 0))
             except (TypeError, ValueError):
                 logger.warning(
                     "[OPT-LocalEVopt] managed load %r has unreadable numbers - skipping",
@@ -739,7 +740,7 @@ class LocalEVOptBackend(EVOptBackend):
                 )
                 continue
             store = self._solver_store(entry.get("store"))
-            if power <= 0 or (demand <= 0 and store is None):
+            if power <= 0 or (demand <= 0 and boost <= 0 and store is None):
                 continue
 
             mask = entry.get("feasible")
@@ -770,6 +771,7 @@ class LocalEVOptBackend(EVOptBackend):
                     self._solver_power_curve(entry.get("power_curve"))
                     if store is not None else None
                 ),
+                boost_wh=boost if store is None else 0.0,
             ))
         if configs:
             logger.debug(

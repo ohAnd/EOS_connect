@@ -156,6 +156,11 @@ class EnergyDemand:
     deadline_slot: object = None
     urgent: bool = False
     uncapped: bool = False
+    # Contingent only, and only for a solver that can place it: electricity the load
+    # takes on top of total_wh when energy is nearly free - PV that would otherwise be
+    # exported once the battery is full (a hot water tank's pv_boost_temp_c). In the
+    # same units as total_wh. 0 for everything else.
+    boost_wh: float = 0.0
     reason: str = ""
     detail: dict = field(default_factory=dict)
 

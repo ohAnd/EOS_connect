@@ -3836,6 +3836,25 @@ _ALL_FIELDS: list[FieldDef] = [
         display_group="Operation",
     ),
     FieldDef(
+        key="managed_loads.pv_boost_temp_c",
+        field_type="float",
+        default=0,
+        section="managed_loads",
+        level="standard",
+        description=(
+            "PV boost (0 = off): up to this temperature, above the target, the store "
+            "takes energy that is nearly free - PV that would otherwise be exported once "
+            "the battery is full, or a negative tariff - and never bought energy. Inside "
+            "the deadband it may start for that alone; the release then says 'pv boost'. "
+            "Built-in optimizer only, store planned by energy"
+        ),
+        hot_reload=True,
+        help_url="config-managed-loads.html#managed-loads-operation",
+        validation={"min": 0, "max": 90},
+        depends_on={"type": MANAGED_LOAD_THERMAL_TYPES},
+        display_group="Operation",
+    ),
+    FieldDef(
         key="managed_loads.soft_limit_hours",
         field_type="float",
         default=0,

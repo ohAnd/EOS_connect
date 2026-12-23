@@ -707,6 +707,12 @@ class ManagedLoadManager:
                 ),
                 "start_wear_eur": item.start_wear_eur(),
                 "start_loss_wh": item.start_loss_wh(),
+                # The PV boost (pv_boost_temp_c): energy the solver may only place
+                # out of PV surplus, valued below the battery so the battery fills
+                # first (worked out by the solver, which knows both).
+                **({
+                    "boost_wh": round(float(demand.boost_wh), 1),
+                } if (getattr(demand, "boost_wh", 0) or 0) > 0 else {}),
             })
             # Only now, with the record actually going out: a load dropped by one of
             # the guards above was never offered and must keep whatever it had.

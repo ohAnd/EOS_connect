@@ -476,6 +476,14 @@ class ManagedLoadConfig:
     # see PowerCurveConfig and Optimizer._refine_power_curves.
     power_w: Optional[List[float]] = None
     power_curve: Optional[PowerCurveConfig] = None
+    # A second tier of demand (EOS_connect extension): energy the load takes only from
+    # PV surplus - a hot water tank heated past its target while the battery is full.
+    # Per slot it is capped at the forecast surplus (PV over the household load), so it
+    # can never be bought or battery energy - except where importing is free or paid
+    # for, which it takes as well. It is worth something between the feed-in
+    # tariff and what the battery makes of the same Wh, so the battery fills first (see
+    # Optimizer._boost_value). Ignored for a store planned by temperature.
+    boost_wh: float = 0.0
 
     @property
     def prices_starts(self):
@@ -852,7 +860,7 @@ class Optimizer:
             self.variables['ml_credit'][i] = (
                 self._new_var(f"ml_credit_{i}", lowBound=0)
                 if self.variables['ml_on'][i] is not None
-                and load.store is None
+                and load.store is None and self._boost_bounds(load) is None
                 else None
             )
 
@@ -864,6 +872,17 @@ class Optimizer:
                 self._new_var(f"ml_switch_{i}_{t}", lowBound=0, upBound=1)
                 for t in self.time_steps
             ]
+
+        # A load with a boost tier: per slot, the part of its run that is boost (see
+        # `_boost_bounds`).
+        self.variables['ml_boost'] = {}
+        for i, load in enumerate(self.managed_loads):
+            bounds = self._boost_bounds(load)
+            if bounds is not None:
+                self.variables['ml_boost'][i] = [
+                    self._new_var(f"ml_boost_{i}_{t}", lowBound=0, upBound=bounds[t])
+                    for t in self.time_steps
+                ]
 
         # Heated stores planned by temperature: the temperature after each slot, and
         # how far it strays below the comfort floor or above the storage ceiling.
@@ -934,6 +953,10 @@ class Optimizer:
         for i, load in enumerate(self.managed_loads):
             if load.store is not None:
                 objective += self._store_objective(i, load)
+            elif self._boost_tiers(i) is not None:
+                main, boost = self._boost_tiers(i)
+                objective += load.value_eur_per_wh * (main - max(0.0, load.demand_wh))
+                objective += self._boost_value(load) * boost
             else:
                 # What is missing of the demand rather than what is met of it: the same
                 # optimum, but a met demand is worth many times its price where no price
@@ -1382,10 +1405,11 @@ class Optimizer:
                 self._add_store_constraints(i, load)
             else:
                 delivered = self._delivered(i, load)
+                tiers = self._boost_tiers(i)
                 credit = (self.variables.get('ml_credit') or {}).get(i)
-                if credit is None:
+                if tiers is None and credit is None:
                     self.problem += delivered <= max(0.0, load.demand_wh)
-                else:
+                elif tiers is None:
                     # An on/off load runs in whole steps, so its demand is hit exactly
                     # only by chance. With the demand as a hard ceiling the solver
                     # maximised the energy it could fit under it before it looked at
@@ -1406,6 +1430,14 @@ class Optimizer:
                     self.problem += credit <= delivered
                     self.problem += credit <= demand
                     self.problem += delivered <= demand + step
+                else:
+                    # The run splits per slot into the demand proper and the boost; the
+                    # boost part is held under the slot's surplus by its bound.
+                    main, boost = tiers
+                    for t, part in enumerate(self.variables['ml_boost'][i]):
+                        self.problem += part <= run[t]
+                    self.problem += main <= max(0.0, load.demand_wh)
+                    self.problem += boost <= max(0.0, load.boost_wh)
 
                 # Frost protection and the like: energy that must be placed whatever
                 # it costs, so it is a floor the value term cannot argue with.
@@ -1455,10 +1487,72 @@ class Optimizer:
                     previous = (1 if running else 0) if t == 0 else on[t - 1]
                     self.problem += switches[t] >= on[t] - previous
 
+    def _boost_bounds(self, load):
+        """
+        The most of each slot that can be boost (see ManagedLoadConfig.boost_wh): the
+        forecast PV left over the household, or the whole slot where importing costs
+        nothing or pays. None for a load without a boost, or without such a slot among
+        those it may use - it is then planned like any other.
+        """
+        if load.store is not None or not (load.boost_wh or 0) > 0:
+            return None
+        feasible = load.feasible or [True] * self.T
+        bounds = []
+        for t in self.time_steps:
+            cap = load.power_at(t) * self.time_series.dt[t] / 3600.0
+            if not (t < len(feasible) and feasible[t]):
+                bounds.append(0.0)
+            elif float(self.time_series.p_N[t]) <= 0:
+                bounds.append(cap)
+            else:
+                surplus = float(self.time_series.ft[t]) - float(self.time_series.gt[t])
+                bounds.append(min(cap, max(0.0, surplus)))
+        return bounds if max(bounds, default=0.0) > 0 else None
+
+    def _boost_tiers(self, i):
+        """
+        A boost load's delivered energy as ``(demand proper, boost)``, in the units of
+        its best slot; None for a load without a boost.
+        """
+        parts = (self.variables.get('ml_boost') or {}).get(i)
+        if parts is None:
+            return None
+        load = self.managed_loads[i]
+        boost = pulp.lpSum(load.efficiency_at(t) * parts[t] for t in self.time_steps)
+        return self._delivered(i, load) - boost, boost
+
     # What switching one compressor between the loads of a group costs the plan: a
     # tie-breaker that keeps a hot water charge in one piece instead of splitting it
     # round a heating run because hand-overs are free, far below a real start.
     SWITCH_COST_EUR = 0.02
+
+    # Share of the way from the feed-in tariff to what the battery makes of a Wh that a
+    # Wh of PV boost is worth (see `_boost_value`).
+    BOOST_VALUE_SHARE = 0.5
+
+    def _boost_value(self, load):
+        """
+        What a Wh of PV boost is worth: half way from the best feed-in tariff ahead to
+        what the battery makes of the same Wh - its terminal value after the charging
+        loss. Above exporting, so surplus goes into the tank rather than the grid; below
+        the battery, so the battery fills first. Never above the load's own value.
+        """
+        feed_in = max([float(p) for p in (self.time_series.p_E or [])] + [0.0])
+        if self.batteries:
+            battery = max(
+                float(bat.p_a or 0.0) * self.eta_c for bat in self.batteries
+            )
+        else:
+            battery = 0.0
+        if battery <= feed_in:
+            # A battery valued at no more than exporting (a stored-price policy, a low
+            # midday tariff) gives no scale; the cheapest import ahead does - what the
+            # heat banked now saves buying later.
+            battery = self._terminal_price_eur_per_wh() * self.eta_c
+        value = feed_in + self.BOOST_VALUE_SHARE * max(0.0, battery - feed_in)
+        if load.value_eur_per_wh > 0:
+            value = min(value, float(load.value_eur_per_wh))
+        return max(value, feed_in)
 
     def _switch_groups(self):
         """

@@ -25,9 +25,9 @@ FLAT = 0.0003
 WEAR = 0.20
 
 
-def _solve(loads, prices=None, pv=None):
+def _solve(loads, prices=None, pv=None, first_s=DT):
     series = TimeSeriesData(
-        dt=[DT] * T,
+        dt=[first_s] + [DT] * (T - 1),
         gt=[0.0] * T,
         ft=list(pv or [0.0] * T),
         p_N=list(prices or [FLAT] * T),
@@ -111,3 +111,55 @@ def test_the_tank_goes_to_the_end_of_the_heating_run():
     )
     assert _starts(result) == {"house": 1, "tank": 0}
     assert min(_slots(result, "tank")) == max(_slots(result, "house")) + 1
+
+
+# -- the PV boost ------------------------------------------------------------------------
+
+
+def _boosted(boost_wh, demand_wh=0.0):
+    return ManagedLoadConfig(
+        id="tank",
+        demand_wh=demand_wh,
+        value_eur_per_wh=0.01,
+        max_power_w=2000.0,
+        min_runtime_slots=1,
+        boost_wh=boost_wh,
+    )
+
+
+def test_a_boost_takes_surplus_and_buys_nothing():
+    pv = [0, 0, 1500, 1500, 0, 0, 0, 0]
+    result = _solve([_boosted(5000.0)], pv=pv)
+    assert _slots(result, "tank") == [2, 3]
+    assert sum(result["grid_import"]) == pytest.approx(0.0, abs=1.0)
+
+
+def test_without_surplus_a_boost_does_nothing():
+    assert _slots(_solve([_boosted(5000.0)]), "tank") == []
+
+
+def test_a_boost_takes_a_tariff_that_pays():
+    prices = [FLAT, FLAT, -0.0001, -0.0001] + [FLAT] * 4
+    assert _slots(_solve([_boosted(5000.0)], prices=prices), "tank") == [2, 3]
+
+
+def test_a_boost_without_sun_does_not_change_when_the_demand_is_met():
+    """
+    An on/off run hits its demand exactly only by chance. Held under it, the half slot
+    left of the current hour fitted best and was taken whatever it cost.
+    """
+    load = _boosted(1000.0, demand_wh=5000.0)
+    load.min_runtime_slots = 2
+    prices = [0.00080] + [FLAT] * (T - 1)
+    assert 0 not in _slots(_solve([load], prices=prices, first_s=DT // 2), "tank")
+
+
+def test_a_boost_stops_at_its_amount():
+    result = _solve([_boosted(1000.0)], pv=[2000.0] * T)
+    energy = result["managed_loads"][0]["energy"]
+    assert sum(energy) == pytest.approx(1000.0, abs=1.0)
+
+
+def test_the_demand_proper_is_still_bought():
+    result = _solve([_boosted(1000.0, demand_wh=3000.0)])
+    assert sum(result["managed_loads"][0]["energy"]) == pytest.approx(3000.0, rel=0.01)
