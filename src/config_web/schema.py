@@ -4081,4 +4081,104 @@ _ALL_FIELDS: list[FieldDef] = [
         },
         display_group="Profile source",
     ),
+    FieldDef(
+        key="managed_loads.on_release",
+        field_type="json",
+        default=[],
+        section="managed_loads",
+        level="standard",
+        description=(
+            "Array of Home Assistant service calls to run when the load is released, so "
+            "no automation is needed for it. {{ power }} is the planned power in W, "
+            "{{ setpoint }} the value the setpoint steps give for it, {{ target_temp }} "
+            "the target temperature. Sent again when one of them changes. Leave empty "
+            "to act on the release sensor yourself"
+        ),
+        hot_reload=True,
+        help_url="config-managed-loads.html#managed-loads-actions",
+        depends_on={"type": MANAGED_LOAD_CONTINGENT_TYPES},
+        display_group="Home Assistant Service Calls",
+    ),
+    FieldDef(
+        key="managed_loads.on_block",
+        field_type="json",
+        default=[],
+        section="managed_loads",
+        level="standard",
+        description=(
+            "Array of Home Assistant service calls to run when the load is blocked - "
+            "e.g. a setpoint low enough that the heat pump does not start"
+        ),
+        hot_reload=True,
+        help_url="config-managed-loads.html#managed-loads-actions",
+        depends_on={"type": MANAGED_LOAD_CONTINGENT_TYPES},
+        display_group="Home Assistant Service Calls",
+    ),
+    FieldDef(
+        key="managed_loads.on_handback",
+        field_type="json",
+        default=[],
+        section="managed_loads",
+        level="standard",
+        description=(
+            "Array of Home Assistant service calls that give the appliance back to its "
+            "own control. Run when the load is switched off here or its temperature "
+            "cannot be read - not when EOS Connect stops: it cannot act then"
+        ),
+        hot_reload=True,
+        help_url="config-managed-loads.html#managed-loads-actions",
+        depends_on={"type": MANAGED_LOAD_CONTINGENT_TYPES},
+        display_group="Home Assistant Service Calls",
+    ),
+    FieldDef(
+        key="managed_loads.setpoint_steps",
+        field_type="str",
+        default="",
+        section="managed_loads",
+        level="expert",
+        description=(
+            "What {{ setpoint }} is at which planned power, as 'W:value' steps - "
+            "'0:22, 900:22.5, 1500:23' raises a thermostat with the power the plan "
+            "wants. The highest step the planned power reaches applies"
+        ),
+        hot_reload=True,
+        help_url="config-managed-loads.html#managed-loads-actions",
+        depends_on={"type": MANAGED_LOAD_CONTINGENT_TYPES},
+        display_group="Home Assistant Service Calls",
+    ),
+    FieldDef(
+        key="managed_loads.block_waits_for_run",
+        field_type="bool",
+        default=False,
+        section="managed_loads",
+        level="expert",
+        description=(
+            "Run the block calls only once the appliance has been idle for 10 minutes. "
+            "For an appliance that ends its run by itself, like a tank whose controller "
+            "tops up the last kelvin after the plan's energy is in. Needs the power "
+            "sensor"
+        ),
+        hot_reload=True,
+        help_url="config-managed-loads.html#managed-loads-actions",
+        depends_on={"type": MANAGED_LOAD_CONTINGENT_TYPES},
+        display_group="Home Assistant Service Calls",
+    ),
+    FieldDef(
+        key="managed_loads.actions_repeat_minutes",
+        field_type="int",
+        default=30,
+        section="managed_loads",
+        level="expert",
+        description=(
+            "Send the current calls again after this many minutes, and when an entity "
+            "comes back after being unavailable - an appliance can lose a setting. "
+            "0 = once per change, for calls that must not be repeated, like pressing a "
+            "start button"
+        ),
+        hot_reload=True,
+        help_url="config-managed-loads.html#managed-loads-actions",
+        validation={"min": 0, "max": 1440},
+        depends_on={"type": MANAGED_LOAD_CONTINGENT_TYPES},
+        display_group="Home Assistant Service Calls",
+    ),
 ]

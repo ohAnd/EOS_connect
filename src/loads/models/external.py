@@ -58,6 +58,11 @@ class ExternalPushModel(BaseDemandModel):
         self._anchor = None
         self._time_frame_base = None
 
+    @property
+    def job(self):
+        """The push in force, to tell one job from the next; None without one."""
+        return self._push
+
     def accept(self, parsed, anchor, time_frame_base):
         """
         Store a parsed push. Replaces whatever was there.

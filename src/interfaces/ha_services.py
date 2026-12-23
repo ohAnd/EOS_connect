@@ -1,10 +1,11 @@
 """
 Home Assistant service calls, as the configuration writes them down.
 
-A setting that acts on hardware through Home Assistant is a JSON list of steps with
-``service``, ``entity_id`` and ``data``, in which ``{{ name }}`` placeholders are filled
-in when it runs. Reading such a list, filling it in and sending it live here, apart from
-the inverter that was the first to need them.
+Two parts of EOS Connect act on hardware through Home Assistant: the inverter, whose
+modes are sequences of service calls, and the managed loads, which tell an appliance
+when it may run. Both take the same JSON - a list of steps with ``service``,
+``entity_id`` and ``data`` - and both fill in ``{{ name }}`` placeholders, so the reading
+of a step, the placeholders and the request live here once.
 """
 
 import json
@@ -37,6 +38,28 @@ def parse_service_calls(value, label="HA"):
         return parsed
     logger.warning("[%s] JSON field parsed but is not a list: %s", label, value)
     return []
+
+
+def service_calls_error(value):
+    """What is wrong with *value* as a list of service calls, or ''."""
+    if value in (None, "", []):
+        return ""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError as exc:
+            return f"Not valid JSON: {exc.msg} (line {exc.lineno}, column {exc.colno})"
+    if not isinstance(value, list):
+        return 'Must be a list of service calls: [{"service": ...}, ...]'
+    for number, step in enumerate(value, start=1):
+        if not isinstance(step, dict):
+            return f"Step {number} is not an object"
+        service = step.get("service")
+        if not isinstance(service, str) or not all(service.partition(".")):
+            return f'Step {number} needs a "service" like "select.select_option"'
+        if not isinstance(step.get("data", step.get("data_template", {})), dict):
+            return f'Step {number}: "data" must be an object'
+    return ""
 
 
 _PLACEHOLDER_RE = re.compile(r"\{\{\s*(\w+)\s*\}\}")
@@ -102,3 +125,11 @@ def call_service(url, token, step, variables=None, ssl_ignore=False, label="HA")
     except requests.exceptions.RequestException as exc:
         logger.error("[%s] Failed to call service %s: %s", label, domain_service, exc)
         return False
+
+
+def run_service_calls(url, token, steps, variables=None, ssl_ignore=False, label="HA"):
+    """Run every step in order. Returns whether all of them were accepted."""
+    accepted = [
+        call_service(url, token, step, variables, ssl_ignore, label) for step in steps
+    ]
+    return bool(accepted) and all(accepted)

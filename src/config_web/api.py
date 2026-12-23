@@ -38,9 +38,13 @@ except ImportError:  # imported as src.config_web (tests)
         ha_entity_connection,
     )
 try:  # running from src/ - src/ is on sys.path
+    from interfaces.ha_services import service_calls_error
+    from loads.actions import setpoint_steps_error
     from loads.modulation import validate_modulation_text
     from loads.power_curve import validate_power_curve_text
 except ImportError:  # imported as src.config_web (tests)
+    from ..interfaces.ha_services import service_calls_error
+    from ..loads.actions import setpoint_steps_error
     from ..loads.modulation import validate_modulation_text
     from ..loads.power_curve import validate_power_curve_text
 from .timeseries_probe import probe
@@ -1734,6 +1738,10 @@ def _validate_updates(data: dict) -> list[dict]:
 _CONTENT_VALIDATORS = {
     "managed_loads.power_curve": validate_power_curve_text,
     "managed_loads.modulation_cop": validate_modulation_text,
+    "managed_loads.setpoint_steps": setpoint_steps_error,
+    "managed_loads.on_release": service_calls_error,
+    "managed_loads.on_block": service_calls_error,
+    "managed_loads.on_handback": service_calls_error,
 }
 
 

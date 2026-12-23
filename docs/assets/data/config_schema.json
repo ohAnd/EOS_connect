@@ -5281,6 +5281,147 @@
       },
       "hot_reload": true,
       "display_group": "Profile source"
+    },
+    {
+      "key": "managed_loads.on_release",
+      "type": "json",
+      "default": [],
+      "section": "managed_loads",
+      "level": "standard",
+      "description": "Array of Home Assistant service calls to run when the load is released, so no automation is needed for it. {{ power }} is the planned power in W, {{ setpoint }} the value the setpoint steps give for it, {{ target_temp }} the target temperature. Sent again when one of them changes. Leave empty to act on the release sensor yourself",
+      "labels": [],
+      "help_url": "config-managed-loads.html#managed-loads-actions",
+      "validation": {},
+      "depends_on": {
+        "type": [
+          "pool_heatpump",
+          "sauna",
+          "hot_water_tank",
+          "buffer_tank",
+          "space_heating",
+          "external_contingent"
+        ]
+      },
+      "hot_reload": true,
+      "display_group": "Home Assistant Service Calls"
+    },
+    {
+      "key": "managed_loads.on_block",
+      "type": "json",
+      "default": [],
+      "section": "managed_loads",
+      "level": "standard",
+      "description": "Array of Home Assistant service calls to run when the load is blocked - e.g. a setpoint low enough that the heat pump does not start",
+      "labels": [],
+      "help_url": "config-managed-loads.html#managed-loads-actions",
+      "validation": {},
+      "depends_on": {
+        "type": [
+          "pool_heatpump",
+          "sauna",
+          "hot_water_tank",
+          "buffer_tank",
+          "space_heating",
+          "external_contingent"
+        ]
+      },
+      "hot_reload": true,
+      "display_group": "Home Assistant Service Calls"
+    },
+    {
+      "key": "managed_loads.on_handback",
+      "type": "json",
+      "default": [],
+      "section": "managed_loads",
+      "level": "standard",
+      "description": "Array of Home Assistant service calls that give the appliance back to its own control. Run when the load is switched off here or its temperature cannot be read - not when EOS Connect stops: it cannot act then",
+      "labels": [],
+      "help_url": "config-managed-loads.html#managed-loads-actions",
+      "validation": {},
+      "depends_on": {
+        "type": [
+          "pool_heatpump",
+          "sauna",
+          "hot_water_tank",
+          "buffer_tank",
+          "space_heating",
+          "external_contingent"
+        ]
+      },
+      "hot_reload": true,
+      "display_group": "Home Assistant Service Calls"
+    },
+    {
+      "key": "managed_loads.setpoint_steps",
+      "type": "str",
+      "default": "",
+      "section": "managed_loads",
+      "level": "expert",
+      "description": "What {{ setpoint }} is at which planned power, as 'W:value' steps - '0:22, 900:22.5, 1500:23' raises a thermostat with the power the plan wants. The highest step the planned power reaches applies",
+      "labels": [],
+      "help_url": "config-managed-loads.html#managed-loads-actions",
+      "validation": {},
+      "depends_on": {
+        "type": [
+          "pool_heatpump",
+          "sauna",
+          "hot_water_tank",
+          "buffer_tank",
+          "space_heating",
+          "external_contingent"
+        ]
+      },
+      "hot_reload": true,
+      "display_group": "Home Assistant Service Calls"
+    },
+    {
+      "key": "managed_loads.block_waits_for_run",
+      "type": "bool",
+      "default": false,
+      "section": "managed_loads",
+      "level": "expert",
+      "description": "Run the block calls only once the appliance has been idle for 10 minutes. For an appliance that ends its run by itself, like a tank whose controller tops up the last kelvin after the plan's energy is in. Needs the power sensor",
+      "labels": [],
+      "help_url": "config-managed-loads.html#managed-loads-actions",
+      "validation": {},
+      "depends_on": {
+        "type": [
+          "pool_heatpump",
+          "sauna",
+          "hot_water_tank",
+          "buffer_tank",
+          "space_heating",
+          "external_contingent"
+        ]
+      },
+      "hot_reload": true,
+      "display_group": "Home Assistant Service Calls"
+    },
+    {
+      "key": "managed_loads.actions_repeat_minutes",
+      "type": "int",
+      "default": 30,
+      "section": "managed_loads",
+      "level": "expert",
+      "description": "Send the current calls again after this many minutes, and when an entity comes back after being unavailable - an appliance can lose a setting. 0 = once per change, for calls that must not be repeated, like pressing a start button",
+      "labels": [],
+      "help_url": "config-managed-loads.html#managed-loads-actions",
+      "validation": {
+        "min": 0,
+        "max": 1440
+      },
+      "depends_on": {
+        "type": [
+          "pool_heatpump",
+          "sauna",
+          "hot_water_tank",
+          "buffer_tank",
+          "space_heating",
+          "external_contingent"
+        ]
+      },
+      "hot_reload": true,
+      "display_group": "Home Assistant Service Calls"
     }
   ],
   "sections": {
@@ -5492,7 +5633,8 @@
         "min_runtime_minutes": 0,
         "max_runtime_hours_per_day": 0,
         "strategy": "combined",
-        "ttl_minutes": 1440
+        "ttl_minutes": 1440,
+        "actions_repeat_minutes": 0
       },
       "derived_keys": []
     },

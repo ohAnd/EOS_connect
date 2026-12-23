@@ -25,6 +25,7 @@ try:  # running from src/ — src/ is on sys.path
 except ImportError:  # imported as src.loads (tests)
     from ..timeseries_grid import local_midnight, slots_between
 
+from .actions import LoadActions
 from .ambient_bias import IMPLAUSIBLE_GAP_K, MAX_OFFSET_K, AmbientBias
 from .contribution import (
     KIND_PROFILE, SOURCE_API, SOURCE_INTERNAL, SOURCE_PULL,
@@ -170,6 +171,10 @@ class ManagedLoadSources:
     # to Wh per entry - normalising a timeseries needs `interfaces`, which this package
     # deliberately cannot import.
     read_profile: object = _noop
+    # (steps, variables) -> bool: run a sequence of Home Assistant service calls and say
+    # whether Home Assistant accepted them. None where there is no Home Assistant to
+    # call; the loads' `on_release` and `on_block` then stay unused.
+    run_service_calls: object = None
 
 
 # What a Wh is worth to a load with no price limit set: high enough that the solver
@@ -311,6 +316,7 @@ class ManagedLoadManager:
         self._gate_settled = set()
         self._stop = threading.Event()
         self._thread = None
+        self.actions = LoadActions(self)
 
         self._build(entries or [])
 
@@ -451,10 +457,12 @@ class ManagedLoadManager:
             target=self._loop, name="managed-loads", daemon=True
         )
         self._thread.start()
+        self.actions.start()
         logger.info("[LOADS] poll thread started, cycle %ds", self.cycle_seconds)
 
     def shutdown(self):
         """Stop the poll thread and wait briefly for it to finish."""
+        self.actions.shutdown()
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=5)
@@ -915,6 +923,11 @@ class ManagedLoadManager:
         """The load's power meter right now, None when there is none or no reading."""
         sensor = str(item.config.get("power_sensor", "") or "").strip()
         return self._read_float(sensor) if sensor else None
+
+    def drawing_now(self, item):
+        """Whether the appliance is drawing power, None when that cannot be told."""
+        power = self._fresh_power(item)
+        return None if power is None else power > self._idle_w(item)
 
     def read_state(self, sensor):
         """One entity right now, None when it cannot be read."""
@@ -2165,6 +2178,7 @@ class ManagedLoadManager:
 
     def _publish_release(self, item, release):
         """Notify the outside world, but only when the decision actually changed."""
+        self.actions.wake()
         if release is None or self.on_release_change is None:
             return
         previous = self._published_release.get(item.id)
@@ -2196,6 +2210,9 @@ class ManagedLoadManager:
         medium = self.medium_series_state(item, self._last_ctx_for.get(item.id))
         if medium is not None:
             status["water_series"] = medium
+        actions = self.actions.status(item)
+        if actions is not None:
+            status["actions"] = actions
         return status
 
     def status(self):

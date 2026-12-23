@@ -263,6 +263,8 @@ PRESETS = {
             "max_runtime_hours_per_day": 0,
             "strategy": "combined",
             "ttl_minutes": 1440,
+            # Usually a program to start, and starting it twice is one time too many.
+            "actions_repeat_minutes": 0,
         },
     },
     TYPE_EXTERNAL_PROFILE: {
