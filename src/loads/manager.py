@@ -1634,7 +1634,7 @@ class ManagedLoadManager:
                 "timestamp": ctx.now,
                 "medium_c": float(str(temperature).strip().split()[0]),
                 "ambient_c": float(ambient) if ambient is not None else None,
-                "power_w": self._reading_as_float(ctx.readings.get("power_sensor"), 0.0),
+                "power_w": self._sampled_power(item, ctx.readings),
                 "cover_factor": item.model.cover_factor(ctx.readings)
                 if hasattr(item.model, "cover_factor") else 1.0,
                 # The state, not the multiplier. The multiplier is now an output of the
@@ -1688,6 +1688,17 @@ class ManagedLoadManager:
                 self.store.save_model_state(item.id, item.model.status())
             except Exception:  # pylint: disable=broad-except
                 logger.debug("[LOADS] could not persist a sample", exc_info=True)
+
+    def _sampled_power(self, item, readings):
+        """
+        The power to record: 0 W without a meter, None where there is one it cannot read.
+
+        A meter that is briefly unavailable says nothing. Recorded as 0 W it told the
+        calibration that a running appliance had switched off.
+        """
+        if not str(item.config.get("power_sensor", "") or "").strip():
+            return 0.0
+        return self._reading_as_float(readings.get("power_sensor"), None)
 
     @staticmethod
     def _reading_as_float(value, default=0.0):

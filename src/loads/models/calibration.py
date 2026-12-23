@@ -583,6 +583,10 @@ class ThermalCalibrator:
             self.draws.observe(sample["timestamp"])
         if self.learn_capacity:
             self._house_samples.append(sample)
+        if sample.get("power_w", 0.0) is None:
+            # Nobody knows whether the appliance ran: neither state, so neither a window
+            # nor a pair of the heat balance. The window goes on with the next reading.
+            return False
         if self.heat_balance:
             self._observe_balance(sample)
 

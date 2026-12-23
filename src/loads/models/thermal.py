@@ -69,6 +69,9 @@ CIRCUIT_HOLD_SECONDS = 30 * 60
 # full power, and never longer than this. A tank holds for the best part of half an hour,
 # a sauna cabin for a few minutes - see `_temperature_hold_seconds`.
 MAX_TEMPERATURE_HOLD_SECONDS = 30 * 60
+# How long a heat counter that has been reading may fall silent before that says nothing
+# about the power reading beside it any more - see `_known_power`.
+METER_OUTAGE_SECONDS = 60 * 60
 # A tank sitting on its soft limit reads 41.9 and 42.0 by turns. Once under a limit,
 # the store counts as under it until it is this far above, so the plan does not come
 # and go with the last digit of the sensor.
@@ -210,6 +213,8 @@ class ThermalStorageModel(BaseDemandModel):
         # the store's thermometer - see `circuit_off` and `current_temperature`.
         self._circuit = HeldReading(CIRCUIT_HOLD_SECONDS)
         self._temperature = HeldReading(MAX_TEMPERATURE_HOLD_SECONDS)
+        # When the heat counter last read, to tell an outage from no meter at all.
+        self._heat_counter = HeldReading(METER_OUTAGE_SECONDS)
         # Whether the store went under its soft or hard limit and has not yet come
         # back above it by the hysteresis - see `_limits`.
         self._soft_latched = False
@@ -1151,9 +1156,30 @@ class ThermalStorageModel(BaseDemandModel):
         """Hand one recorded sample to the calibrator, and to the cover habit."""
         if not isinstance(sample, dict) or "timestamp" not in sample:
             return False
+        sample = self._known_power(sample)
         self._observe_cover(sample)
         learned = self.power_learner.observe(sample) if self.power_curve_active else False
         return bool(self.calibrator.observe(sample) or learned)
+
+    def _known_power(self, sample):
+        """
+        *sample*, its power taken out where the meter beside it has just gone silent.
+
+        A heat pump's readings share one bus. While its gateway is out the heat counter
+        reads "unavailable" - and an electrical power worked out from the same bus
+        reads 0 W, for a compressor running flat out. Learned as it stands that is a
+        pump switching off and on again at every outage: windows cut short, idle ones
+        that were not idle, and heat that came from nowhere. So for as long as a counter
+        that was reading an hour ago is silent, the power is unknown rather than zero.
+        """
+        counter = _as_float(sample.get("heat_counter_kwh"))
+        now = sample.get("timestamp")
+        if counter is not None:
+            self._heat_counter.update(counter, now)
+            return sample
+        if self._heat_counter.held(now)[0] is None or sample.get("power_w") is None:
+            return sample
+        return {**sample, "power_w": None}
 
     def _observe_cover(self, sample):
         """Note whether the store was covered, for the per-hour pattern."""
@@ -1172,7 +1198,10 @@ class ThermalStorageModel(BaseDemandModel):
 
     def observe_history(self, samples):
         """Replay a recorded history at startup so day one is not a cold start."""
-        rows = list(samples)
+        rows = [
+            self._known_power(sample) if isinstance(sample, dict) else sample
+            for sample in samples
+        ]
         for sample in rows:
             if isinstance(sample, dict):
                 self._observe_cover(sample)
