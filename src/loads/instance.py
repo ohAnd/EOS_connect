@@ -30,7 +30,7 @@ from .contribution import (
     SOURCE_PULL,
     LoadContribution,
 )
-from .gate import OverrideNotSupported, ReleaseGate
+from .gate import REASON_PLANNED, OverrideNotSupported, ReleaseGate
 from .planner import (
     NON_BLOCKING_REASONS,
     plan_price,
@@ -52,6 +52,17 @@ from .presets import (
 )
 
 logger = logging.getLogger("__main__")
+
+# A running load kept on through a slot its exclusive group gave to a partner that
+# cannot use it right now (see `_gate_on`).
+REASON_GROUP_HOLD = "running on - the group partner planned here has no demand"
+# A running load kept on until the group partner planned to take the compressor over
+# has actually been released (see `_gate_on`).
+REASON_GROUP_HANDOVER = "running on - handing over to the group partner"
+# The longest a hand-over hold keeps a load on past its own plan. A partner that is
+# planned and has demand is released on the next optimizer answer, two to three
+# minutes later; this only bounds a partner whose release never comes.
+HANDOVER_HOLD_MAX_SECONDS = 600
 
 
 def _as_ct_per_kwh(eur_per_wh):
@@ -111,6 +122,7 @@ class ManagedLoad:
         self.enabled = bool(resolved.get("enabled", True))
         self.priority = int(resolved.get("priority", 100) or 100)
         self.exclusive_group = str(resolved.get("exclusive_group", "") or "").strip()
+        self.stops_on_handover = bool(resolved.get("stops_on_handover", False))
         self.subtract_from_base_load = bool(resolved.get("subtract_from_base_load", True))
         self.power_sensor = str(resolved.get("power_sensor", "") or "").strip()
         # The meter an externally fed load's forecast stands in for. Separate from
@@ -164,6 +176,15 @@ class ManagedLoad:
         # so the manager has to be able to tell "was never offered" from "offered and
         # not answered for".
         self.offered_at = None
+        # Set by the manager for one gate decision: the running slot belongs to a
+        # partner in this load's exclusive group that has no demand right now.
+        self.group_slot_idle = False
+        # Set by the manager for one gate decision: a partner in this load's exclusive
+        # group is planned to take the compressor over now (or in the slot that starts
+        # in a moment) and has not been released yet - see `_gate_on`.
+        self.group_handover_pending = False
+        # When the current hand-over hold began, to bound it (HANDOVER_HOLD_MAX_SECONDS).
+        self.handover_hold_since = None
         # Whether the reported price was measured against a run without this load, or
         # is only the tariff of the hours it occupies.
         self.last_cost_is_measured = False
@@ -371,6 +392,7 @@ class ManagedLoad:
         self.enabled = bool(resolved.get("enabled", True))
         self.priority = int(resolved.get("priority", 100) or 100)
         self.exclusive_group = str(resolved.get("exclusive_group", "") or "").strip()
+        self.stops_on_handover = bool(resolved.get("stops_on_handover", False))
         self.max_price_eur_per_wh = self._price_cap(resolved, "max_price_ct_kwh")
 
         if self.gate is not None:
@@ -543,6 +565,27 @@ class ManagedLoad:
         )
         return self.last_release
 
+    # -- what the partners in an exclusive group need to know ------------------------------
+
+    def has_use_for_a_slot(self):
+        """Whether the load could run in a slot the optimizer gives it."""
+        return self._active(self.last_demand, scheduled=True)
+
+    @staticmethod
+    def slot_is_planned(plan, ctx):
+        """Whether *plan* puts anything at all into the running slot."""
+        slot = ctx.current_slot
+        return 0 <= slot < len(plan) and float(plan[slot] or 0.0) >= RUN_THRESHOLD_MIN_WH
+
+    def is_about_to_run(self, plan, ctx):
+        """Whether *plan* has a run in the running slot, or in one that starts in seconds."""
+        demand = self.last_demand
+        plan = [max(0.0, float(value or 0.0)) for value in plan]
+        slot = ctx.current_slot
+        return (
+            0 <= slot < len(plan) and plan[slot] >= self._run_threshold_wh(demand, ctx)
+        ) or self._carries_into_next_slot(demand, ctx, plan)
+
     @staticmethod
     def _active(demand, scheduled=False):
         """
@@ -581,11 +624,49 @@ class ManagedLoad:
         threshold = (
             self._run_threshold_wh(demand, ctx) if scheduled else RUN_THRESHOLD_MIN_WH
         )
+        running = self.gate.released
         planned_now = (
             0 <= ctx.current_slot < len(plan) and plan[ctx.current_slot] >= threshold
         ) or (
-            self.gate.released and self._carries_into_next_slot(demand, ctx, plan)
+            running and self._carries_into_next_slot(demand, ctx, plan)
         )
+        # A shared compressor's slot planned for a partner that has no demand when it
+        # comes - a hot water tank still above the temperature its controller starts
+        # at - is nobody's: a load already running here keeps it rather than stopping
+        # for nothing and paying a start to resume once the next plan gives the slot
+        # back. Only for a load already released: it can stop a stop, never cause a
+        # start.
+        group_hold = bool(
+            scheduled and not planned_now and active and running
+            and self.group_slot_idle
+        )
+        if group_hold:
+            planned_now = True
+        # A shared compressor handed to a partner has to change hands in one step. The
+        # partner's release only comes with the next optimizer answer once its slot has
+        # begun; a heat pump told to stop in between stops the compressor and starts it
+        # again minutes later for the partner. So a load already running keeps running
+        # until the partner planned to take over has been released, and is stopped by the
+        # decision after that - one answer of overlap, which the machine bridges by
+        # switching over with the compressor running. Not for a load whose controller
+        # stops the compressor at the hand-over anyway (`stops_on_handover`): holding it
+        # buys nothing. Bounded by HANDOVER_HOLD_MAX_SECONDS; like the group hold it can
+        # stop a stop, never cause a start.
+        handover_hold = bool(
+            scheduled and not planned_now and active and running
+            and self.group_handover_pending and not self.stops_on_handover
+        )
+        if handover_hold and ctx.now is not None:
+            if self.handover_hold_since is None:
+                self.handover_hold_since = ctx.now
+            elif (ctx.now - self.handover_hold_since).total_seconds() > (
+                HANDOVER_HOLD_MAX_SECONDS
+            ):
+                handover_hold = False
+        elif scheduled:
+            self.handover_hold_since = None
+        if handover_hold:
+            planned_now = True
         release = self.gate.evaluate(
             planned=planned_now,
             urgent=demand.urgent,
@@ -596,6 +677,14 @@ class ManagedLoad:
                 demand.reason if (demand.detail or {}).get("circuit_off") else None
             ),
         )
+        if group_hold and release.get("released") and release.get("reason") == (
+            REASON_PLANNED
+        ):
+            release["reason"] = REASON_GROUP_HOLD
+        elif handover_hold and release.get("released") and release.get("reason") == (
+            REASON_PLANNED
+        ):
+            release["reason"] = REASON_GROUP_HANDOVER
         release["next_release_start"] = self._next_release_start(plan, ctx)
         release["energy_needed_wh"] = round(demand.total_wh, 1)
         # What the gate was told, so the journal shows the verdict it acted on and not

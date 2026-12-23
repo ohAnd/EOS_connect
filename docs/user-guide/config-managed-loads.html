@@ -707,6 +707,15 @@
                         them in <strong>Priority</strong> order, slot by slot. A slot both are
                         already running in is left alone &mdash; if the sensors say so, it is not
                         the plan's to argue with.</p>
+                    <p>One load taking over from the other is not a start: the compressor keeps
+                        turning and only the valve moves. So the load that is running stays released
+                        until its partner has been, and a run followed by a hot water charge costs one
+                        <a href="#managed-loads-start-cost">start</a>, not two. Some controllers do stop
+                        the compressor in one direction &mdash; a Bosch heat pump rests after a hot
+                        water charge before it goes back to heating. Set <strong>Stops On
+                            Handover</strong> on the load after which that happens, and what follows it is
+                        planned as the start it is; the plan then prefers to put the hot water at the end
+                        of a heating run.</p>
 
                     <h3 id="managed-loads-efficiency">Preferring the hours that do more</h3>
                     <p>A heat pump needs less electricity for the same heat when it is warmer

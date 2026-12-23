@@ -3503,6 +3503,24 @@ _ALL_FIELDS: list[FieldDef] = [
         display_group="Operation",
     ),
     FieldDef(
+        key="managed_loads.stops_on_handover",
+        field_type="bool",
+        default=False,
+        section="managed_loads",
+        level="expert",
+        description=(
+            "With an exclusive group: the heat pump's own controller stops the compressor "
+            "when this load is done and the group partner takes over (a Bosch heat pump "
+            "after a hot water charge). The partner's run that follows is then planned as "
+            "a start with its wear and start loss, so the plan prefers to put this load at "
+            "the end of the partner's run. Off = going over to the partner is no start"
+        ),
+        hot_reload=True,
+        help_url="config-managed-loads.html#managed-loads-exclusive",
+        depends_on={"type": MANAGED_LOAD_CONTINGENT_TYPES},
+        display_group="Operation",
+    ),
+    FieldDef(
         key="managed_loads.efficiency_source",
         field_type="select",
         default="off",

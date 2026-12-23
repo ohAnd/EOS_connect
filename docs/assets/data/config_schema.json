@@ -4463,6 +4463,29 @@
       "display_group": "Operation"
     },
     {
+      "key": "managed_loads.stops_on_handover",
+      "type": "bool",
+      "default": false,
+      "section": "managed_loads",
+      "level": "expert",
+      "description": "With an exclusive group: the heat pump's own controller stops the compressor when this load is done and the group partner takes over (a Bosch heat pump after a hot water charge). The partner's run that follows is then planned as a start with its wear and start loss, so the plan prefers to put this load at the end of the partner's run. Off = going over to the partner is no start",
+      "labels": [],
+      "help_url": "config-managed-loads.html#managed-loads-exclusive",
+      "validation": {},
+      "depends_on": {
+        "type": [
+          "pool_heatpump",
+          "sauna",
+          "hot_water_tank",
+          "buffer_tank",
+          "space_heating",
+          "external_contingent"
+        ]
+      },
+      "hot_reload": true,
+      "display_group": "Operation"
+    },
+    {
       "key": "managed_loads.efficiency_source",
       "type": "select",
       "default": "off",

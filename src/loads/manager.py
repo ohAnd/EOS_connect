@@ -669,6 +669,11 @@ class ManagedLoadManager:
                 # is in those units. Absent means every slot is equal.
                 "efficiency": _padded_efficiency(demand.efficiency, slots),
                 "exclusive_group": item.exclusive_group,
+                # The machine stops when this load hands it over (Bosch after hot
+                # water): the group partner taking over pays a start.
+                "stops_on_handover": bool(
+                    item.exclusive_group and item.stops_on_handover
+                ),
                 "min_runtime_slots": item.min_runtime_slots(ctx) if ctx else 1,
                 # A hard floor, but not for a store under a limit: its value already
                 # outbids every tariff, and a floor the slots it may use cannot hold
@@ -747,6 +752,9 @@ class ManagedLoadManager:
         adopted = 0
         unanswered = []
         max_age = self._schedule_max_age()
+        # Read before any gate in this pass is settled, so the order the loads are
+        # evaluated in cannot decide whether a hand-over overlaps.
+        slot_idle, taking_over = self._partners_in(schedules, anchor, now)
         for item in self.instances:
             if not item.enabled or not item.kind_is_contingent():
                 continue
@@ -768,9 +776,15 @@ class ManagedLoadManager:
                 continue
             ctx = self._at_now(ctx, now)
             schedule = self._onto_anchor(schedule, anchor, ctx.anchor)
-            release = item.adopt_schedule(
-                schedule, ctx, cost=cost, planned_from=offered_at
-            )
+            item.group_slot_idle = item.id in slot_idle
+            item.group_handover_pending = item.id in taking_over
+            try:
+                release = item.adopt_schedule(
+                    schedule, ctx, cost=cost, planned_from=offered_at
+                )
+            finally:
+                item.group_slot_idle = False
+                item.group_handover_pending = False
             if release is not None:
                 self._publish_release(item, release)
                 self._record_decision(item, ctx, release, origin=ORIGIN_OPTIMIZER)
@@ -788,6 +802,52 @@ class ManagedLoadManager:
             )
             self.refresh(entry_id)
         return adopted
+
+    def _exclusive_groups(self):
+        """The loads of every exclusive group in which two or more could run."""
+        groups = {}
+        for item in self.instances:
+            if (item.enabled and item.kind_is_contingent() and item.exclusive_group
+                    and item.last_demand is not None):
+                groups.setdefault(item.exclusive_group, []).append(item)
+        return [members for members in groups.values() if len(members) > 1]
+
+    def _partners_in(self, schedules, anchor, now):
+        """
+        What the partners of each load in an exclusive group are up to, as two sets of
+        ids: ``(slot_idle, taking_over)``.
+
+        *slot_idle*: a partner has the running slot planned but no use for it. The
+        solver gives each slot of a shared compressor to one load. When that load cannot
+        run once the slot comes - a hot water tank planned from a forecast that is still
+        above the temperature its controller starts at - the slot is nobody's, and the
+        next plan, which sees the tank as it is, hands it back anyway.
+
+        *taking_over*: a partner is about to run and has not been released yet. "About
+        to" is the partner's own release rule: a real run in the running slot, or in the
+        one that starts within seconds - the quarter-hour run finishes a second before
+        the boundary, and the plan it hands back already gives the next slot to the
+        partner.
+
+        Both only ever keep a running load on, see `ManagedLoad._gate_on`.
+        """
+        slot_idle, taking_over = set(), set()
+        for members in self._exclusive_groups():
+            unused, starting = set(), set()
+            for item in members:
+                ctx = self._last_ctx_for.get(item.id)
+                if ctx is None or schedules.get(item.id) is None:
+                    continue
+                ctx = self._at_now(ctx, now)
+                plan = self._onto_anchor(schedules[item.id], anchor, ctx.anchor)
+                if not item.has_use_for_a_slot():
+                    if item.slot_is_planned(plan, ctx):
+                        unused.add(item.id)
+                elif not item.gate.released and item.is_about_to_run(plan, ctx):
+                    starting.add(item.id)
+            slot_idle |= {item.id for item in members if unused - {item.id}}
+            taking_over |= {item.id for item in members if starting - {item.id}}
+        return slot_idle, taking_over
 
     def _fresh_context(self, item, ctx_base):
         """

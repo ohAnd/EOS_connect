@@ -705,6 +705,7 @@ class LocalEVOptBackend(EVOptBackend):
                 committed_off_slots=max(0, int(entry.get("committed_off_slots", 0) or 0)),
                 efficiency=self._solver_efficiency(entry.get("efficiency")),
                 exclusive_group=str(entry.get("exclusive_group", "") or "").strip(),
+                stops_on_handover=bool(entry.get("stops_on_handover", False)),
                 store=store,
                 power_w=self._solver_power(entry.get("power_w")),
                 power_curve=(
