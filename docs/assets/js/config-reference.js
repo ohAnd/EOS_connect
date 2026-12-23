@@ -73,6 +73,7 @@
         "managed-loads-replaces-sensor": "Replaced Sensor",
         "managed-loads-building": "Building",
         "managed-loads-cop": "Heat Pump Efficiency",
+        "managed-loads-modulation": "Modulating Heat Pump",
         "managed-loads-cop-air": "Air of the Heat Pump",
         "managed-loads-efficiency": "Efficiency per Hour",
         "managed-loads-exclusive": "Shared Machine",

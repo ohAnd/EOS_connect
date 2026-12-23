@@ -89,6 +89,9 @@ RUN_THRESHOLD_MIN_WH = 1.0
 # The share of its rating, over the time left in the running slot, that a solver's
 # slot has to carry to count as a planned run (see _run_threshold_wh).
 RUN_THRESHOLD_SHARE = 0.05
+# The same for an appliance whose draw follows a power curve: the plan only switches it,
+# so a planned slot carries the curve's power for the whole remainder of it.
+CURVE_RUN_THRESHOLD_SHARE = 0.5
 
 
 # One load is one object: the config, the model, the gate, the plan, the demand and the
@@ -142,6 +145,11 @@ class ManagedLoad:
         # household forecast *and* offer it to the solver at the same time.
         self.last_schedule_at = None
         self.waiting_for_schedule_since = None
+        # The moment the plan in force was drawn up for. A solver plans the slot that
+        # is running only from there to the slot's end, so the energy it puts there
+        # covers that remainder and not a whole slot. None for this module's own plan,
+        # which fills whole slots.
+        self.last_plan_from = None
         # Whether the fallback planner currently owns the placement - i.e. the last
         # schedule is older than the manager's staleness age and this load has been
         # handed back to this module's own plan. The cycle sets it when the schedule
@@ -407,6 +415,7 @@ class ManagedLoad:
         deferred = defer_gate and _offerable(demand)
         if not (deferred and self.last_schedule_at is not None):
             self.last_plan = plan
+            self.last_plan_from = None
             self.last_plan_anchor = ctx.anchor
         self.last_release = release
 
@@ -462,7 +471,7 @@ class ManagedLoad:
             self.last_plan = reanchor(self.last_plan, shift, 0.0, length)
             self.last_plan_anchor = anchor
 
-    def adopt_schedule(self, schedule, ctx, cost=None):
+    def adopt_schedule(self, schedule, ctx, cost=None, planned_from=None):
         """
         Take a schedule somebody else produced, and gate on that instead.
 
@@ -470,6 +479,10 @@ class ManagedLoad:
         which is a better answer than this module can reach on its own. What does not
         change is that one series drives both the release signal and whatever is
         reported - the two cannot disagree, because there is only ever one plan.
+
+        *planned_from* is when the schedule's first slot started counting - the moment
+        the load was offered. It defaults to now, which is right for a schedule that
+        was made the instant it arrived.
         """
         if self.last_demand is None or self.gate is None:
             return None
@@ -484,6 +497,7 @@ class ManagedLoad:
         self.last_plan = plan[: ctx.slot_count]
         self.last_plan_anchor = ctx.anchor
         self.last_schedule_at = ctx.now
+        self.last_plan_from = planned_from or ctx.now
         # What the household actually pays extra, where the optimizer measured it. The
         # tariff of the occupied hours is the fallback, and only a rough guide: it
         # cannot see that the energy came from the roof, so a sunny day reads dearer
@@ -523,7 +537,9 @@ class ManagedLoad:
     def _plan_only(self, demand, ctx, budget_wh):
         """The placement, without settling the gate on it."""
         options = self._resolved_options(ctx)
-        self.last_slot_capacity_wh = demand.max_power_w * ctx.hours_per_slot()
+        self.last_slot_capacity_wh = (
+            demand.power_at(ctx.current_slot) * ctx.hours_per_slot()
+        )
         # Whichever planner ends up placing this load, the summary answers the same
         # question and needs the same footing.
         self._remember_affordable(ctx)
@@ -573,9 +589,11 @@ class ManagedLoad:
         start, so the residue could hold the gate open for hours of running that the
         plan itself put at 0 W.
 
-        5 % of what the appliance draws at its rating in the time left of the slot: a
-        fraction of a slot is a plan for an on/off appliance, a tenth of a watt is not.
-        Never below 1 Wh.
+        Half of what the appliance draws in the time left of the slot where its draw
+        follows a power curve - the plan switches it, so a planned slot carries the
+        curve's power for the whole remainder - and 5 % of its rating otherwise: a
+        fraction of a slot is a plan for an on/off appliance, a tenth of a watt is
+        not. Never below 1 Wh.
         """
         hours_left = ctx.hours_per_slot()
         if ctx.anchor is not None and ctx.now is not None:
@@ -584,8 +602,12 @@ class ManagedLoad:
             )
             seconds_left = max(60.0, (slot_end - ctx.now).total_seconds())
             hours_left = min(seconds_left / 3600.0, hours_left)
-        rated_w = float(demand.max_power_w or 0.0)
-        return max(RUN_THRESHOLD_MIN_WH, RUN_THRESHOLD_SHARE * rated_w * hours_left)
+        if getattr(demand, "power_w", None):
+            floor_w = float(demand.power_at(ctx.current_slot))
+            share = CURVE_RUN_THRESHOLD_SHARE
+        else:
+            floor_w, share = float(demand.max_power_w or 0.0), RUN_THRESHOLD_SHARE
+        return max(RUN_THRESHOLD_MIN_WH, share * floor_w * hours_left)
 
     def _mask_current_slot(self, demand, ctx, scheduled=False):
         """

@@ -37,6 +37,12 @@ except ImportError:  # imported as src.config_web (tests)
         connection_for,
         ha_entity_connection,
     )
+try:  # running from src/ - src/ is on sys.path
+    from loads.modulation import validate_modulation_text
+    from loads.power_curve import validate_power_curve_text
+except ImportError:  # imported as src.config_web (tests)
+    from ..loads.modulation import validate_modulation_text
+    from ..loads.power_curve import validate_power_curve_text
 from .timeseries_probe import probe
 
 try:  # running from src/ as a script — src/ is on sys.path
@@ -1714,10 +1720,21 @@ def _validate_updates(data: dict) -> list[dict]:
             continue
 
         err = _validate_single(field_def, value)
+        if not err and field_def.key in _CONTENT_VALIDATORS:
+            err = _CONTENT_VALIDATORS[field_def.key](value)
         if err:
             errors.append({"key": key, "error": err})
 
     return errors
+
+
+# Fields whose value is a small language of its own: checked for content after the
+# schema checks pass. Keyed by schema key; each takes the value and returns what is
+# wrong with it, or ''.
+_CONTENT_VALIDATORS = {
+    "managed_loads.power_curve": validate_power_curve_text,
+    "managed_loads.modulation_cop": validate_modulation_text,
+}
 
 
 def _is_empty(value) -> bool:
