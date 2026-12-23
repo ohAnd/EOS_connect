@@ -30,7 +30,9 @@ Modifications made for EOS_connect integration (adapted from main branch, ~2025-
 - Added 'emergency_reserve' discharging strategy (end-of-horizon SOC floor)
 - Added 'emergency_reserve' fields (s_reserve) to BatteryConfig and corresponding
   penalty variable/constraint in the MILP model
-- Added gapRel to OptimizerSettings and the CBC invocation (1% optimality gap)
+- Added gapRel to OptimizerSettings and the CBC invocation (1% optimality gap; the
+  terminal battery and store terms are measured from their start values so the gap
+  is not inflated by a constant)
 - Solver resolution probes CBC candidates with a real execve() and prefers the
   first that runs (system PATH, then pulp's bundled binary), because pulp's
   bundled x86_64 CBC is glibc-linked and cannot exec on Alpine/musl
@@ -196,7 +198,9 @@ class OptimizerSettings:
     """Solver settings (replaces pydantic-based settings from upstream)."""
     num_threads: Optional[int] = None
     time_limit: Optional[float] = None
-    # 1% optimality gap — negligible for energy, significantly faster
+    # 1% optimality gap for the main solve - relative to the whole objective, which
+    # is why the terminal battery and store terms are measured from their start
+    # values (a constant there is pure slack).
     gapRel: Optional[float] = 0.01
 
 
@@ -289,8 +293,9 @@ class ThermalStoreConfig:
             has not been planned yet. Without that cap every plan ended by filling the
             store to its ceiling in its last hours. None is ``t_min``.
         terminal_eur_per_k: What a kelvin left in the store at the end of the horizon is
-            worth. None works it out from the horizon's mean price and mean COP, the
-            way the battery values what it ends with.
+            worth. None works it out from the cheapest positive import price ahead
+            (what the battery's default terminal value uses too, see
+            ``Optimizer._terminal_price_eur_per_wh``) and the mean COP.
         penalty_eur_per_k_h: None works it out from the dearest price, high enough
             that the band is near-hard.
     """
@@ -819,9 +824,11 @@ class Optimizer:
             if starts is not None:
                 objective -= load.start_cost_eur * pulp.lpSum(starts)
 
-        # Final state of charge value [currency unit]
+        # Final state of charge value [currency unit], as the change from the start for
+        # the same reason as the store's (see `_store_objective`): a constant in the
+        # objective is slack in CBC's relative stopping gap.
         for i, bat in enumerate(self.batteries):
-            objective += self.variables['s'][i][-1] * bat.p_a
+            objective += (self.variables['s'][i][-1] - bat.s_initial) * bat.p_a
 
         # Demand rate charge
         if self.is_grid_demand_rate_active:
@@ -1280,10 +1287,12 @@ class Optimizer:
         cops = [max(0.8, store.at("cop", t, 1.0)) for t in self.time_steps] or [1.0]
         terminal = store.terminal_eur_per_k
         if terminal is None:
-            # What the heat would cost to make again, at the horizon's average: the
-            # same footing the battery's final charge is valued on.
-            mean_price = float(np.mean(self.time_series.p_N)) if self.T else 0.0
-            terminal = capacity * mean_price / float(np.mean(cops))
+            # What the heat would cost to make again, on the same footing as the
+            # battery's final charge. Two stores valued apart are an arbitrage the
+            # solver will take: with heat at the horizon's average and charge at the
+            # cheapest price ahead, plans moved charge into the house in the dear
+            # hours and ended with a warm house and an empty battery.
+            terminal = capacity * self._terminal_price_eur_per_wh() / float(np.mean(cops))
         penalty = store.penalty_eur_per_k_h
         if penalty is None:
             # Ten times what a kelvin-hour would cost with a resistive heater at the
@@ -1292,12 +1301,43 @@ class Optimizer:
             penalty = capacity * dearest * 10.0
         return max(0.0, terminal), max(0.0, penalty)
 
+    def _terminal_price_eur_per_wh(self):
+        """
+        What an electrical Wh's worth of heat left in a store at the end of the
+        horizon is worth.
+
+        The cheapest positive import price ahead: the horizon ends at midnight, and
+        heat missing then is made again in the night's trough. It is the figure the
+        battery's default terminal value (``cheapest_ahead``) uses, so heat and charge
+        sit on one footing and cannot be traded against each other at a profit that
+        exists only in the model.
+
+        It deliberately does not follow the battery under the ``stored_price``
+        policy: a PV-charged battery reports a stored price near zero, and heat
+        valued at that would be worthless at the horizon's end - every store, house,
+        pool and hot water alike, would be planned down to its floor for the next day
+        to make up at the grid's price. Only without any positive price ahead does
+        the battery's figure stand in.
+        """
+        prices = [float(p) for p in (self.time_series.p_N or []) if float(p) > 0]
+        if prices:
+            return min(prices)
+        values = [float(bat.p_a or 0.0) for bat in self.batteries]
+        return max(values) if values else 0.0
+
     def _store_objective(self, i, load):
         """What a store planned by temperature contributes to the objective."""
         terminal, penalty = self._store_values(load)
         lows = self.variables['tm_lo'][i]
         highs = self.variables['tm_hi'][i]
-        term = terminal * self.variables['tm_end'][i]
+        # Credited from where the store starts, not from 0 C. The same optimum - the
+        # two differ by a constant - but CBC's stopping gap is relative to the whole
+        # objective. A building credited for every kelvin above freezing adds a large
+        # constant to it (tens of euros for a house at room temperature), and 1 % of
+        # that is more than the price of an evening's household load: enough slack for
+        # the solver to stop at a plan that leaves a full battery unused and buys the
+        # evening from the grid instead.
+        term = terminal * (self.variables['tm_end'][i] - float(load.store.t_initial))
         term -= pulp.lpSum(
             penalty * self.time_series.dt[t] / 3600.0 * (lows[t] + highs[t])
             for t in self.time_steps
@@ -1658,10 +1698,11 @@ class Optimizer:
         is exactly what changes it -- so the residual lands straight on the
         measured ct/kWh.
 
-        Note the solved objective uses the level ``s[T-1] * p_a`` rather than a
-        delta.  That is equivalent for optimisation, since s_initial is a
-        constant and the two differ only by a constant, but the delta is the
-        right form for reporting what the plan actually cost.
+        The solved objective measures the battery the same way, as
+        ``(s[T-1] - s_initial) * p_a``: for the optimum it makes no difference
+        against the level ``s[T-1] * p_a``, since the two differ only by a
+        constant, but CBC's relative stopping gap is a fraction of the whole
+        objective, and a constant there is pure slack.
         """
         clean_objective = 0
         for t in self.time_steps:
