@@ -63,6 +63,7 @@
         "managed-loads-sensor": "Power Sensor",
         "managed-loads-operation": "When a Load May Run",
         "managed-loads-runtime": "Runtime Limits",
+        "managed-loads-circuit": "Heat Pump Controller",
         "managed-loads-price-limit": "Price Limit",
         "managed-loads-calibration": "Measured Behaviour",
         "managed-loads-cover": "Cover",
