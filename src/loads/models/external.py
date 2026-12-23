@@ -19,6 +19,11 @@ it:
 
 import logging
 
+try:
+    from timeseries_grid import slots_between
+except ImportError:  # imported as src.loads (tests)
+    from ...timeseries_grid import slots_between
+
 from .. import efficiency as slot_efficiency
 from ..contribution import align_series
 from ..injection import PushedContingent, PushedProfile
@@ -102,6 +107,14 @@ class ExternalPushModel(BaseDemandModel):
             )
 
         push: PushedContingent = self._push
+        # The deadline was counted from the midnight of the push. A dishwasher loaded at
+        # 21:00 with a deadline at 04:45 crosses one: read on the new day's grid, the
+        # old index named 04:45 of the day after, a whole day late.
+        deadline_slot = push.deadline_slot
+        if deadline_slot is not None:
+            deadline_slot -= slots_between(
+                self._anchor, ctx.anchor, ctx.time_frame_base
+            )
         return EnergyDemand(
             kind=KIND_CONTINGENT,
             total_wh=push.total_wh,
@@ -118,7 +131,7 @@ class ExternalPushModel(BaseDemandModel):
                     ctx.time_frame_base, ctx.slot_count,
                 )
             ] if push.efficiency and self._takes_pushed_efficiency() else [],
-            deadline_slot=push.deadline_slot,
+            deadline_slot=deadline_slot,
             reason=REASON_PUSHED,
             detail={"active": push.total_wh > 0},
         )

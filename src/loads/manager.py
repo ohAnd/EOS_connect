@@ -198,6 +198,24 @@ def _padded(mask, length):
     return values + [True] * (length - len(values))
 
 
+def _until_deadline(mask, demand):
+    """
+    The mask closed after the demand's deadline, for a solver that places the load.
+
+    The fallback planner has always stopped at ``deadline_slot``; the solver only ever
+    saw the mask, so it was free to place a contingent anywhere in the horizon. On a
+    live install a dishwasher due at 04:45 was planned for 20:00 the next evening.
+
+    Not for a store: its deadline bounds how far the demand is worked out, while the
+    store still has to be held for the rest of the horizon.
+    """
+    deadline = getattr(demand, "deadline_slot", None)
+    if deadline is None or getattr(demand, "store", None) is not None:
+        return mask
+    cut = int(deadline)
+    return [bool(ok) and index <= cut for index, ok in enumerate(mask)]
+
+
 def _padded_efficiency(values, length):
     """An efficiency series at the horizon length, or None for a load without one."""
     if not values:
@@ -646,7 +664,7 @@ class ManagedLoadManager:
                 "power_w": _padded_series(demand.power_w, slots),
                 "power_curve": _padded_curve(demand.power_curve, slots),
                 "value_eur_per_wh": self._value_of(item, demand),
-                "feasible": _padded(demand.feasible, slots),
+                "feasible": _until_deadline(_padded(demand.feasible, slots), demand),
                 # Per slot, what a Wh is worth against the best slot; the demand above
                 # is in those units. Absent means every slot is equal.
                 "efficiency": _padded_efficiency(demand.efficiency, slots),

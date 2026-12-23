@@ -77,6 +77,9 @@ def reasons_for_schedule(plan, demand, ctx):
     slot_wh = demand.max_power_w * ctx.hours_per_slot()
     outstanding = demand.total_wh - effective_wh(plan, demand.efficiency)
     covered = outstanding < slot_wh if slot_wh > 0 else outstanding <= 0
+    # The solver is given the mask closed after the deadline (see the manager's
+    # `_until_deadline`), so the slots it left out there were the deadline's doing.
+    deadline = demand.deadline_slot if demand.store is None else None
 
     reasons = []
     for index in range(ctx.slot_count):
@@ -84,6 +87,8 @@ def reasons_for_schedule(plan, demand, ctx):
             reasons.append(SLOT_PAST)
         elif index < len(plan) and plan[index] > 0:
             reasons.append(SLOT_PLANNED)
+        elif deadline is not None and index > deadline:
+            reasons.append(SLOT_DEADLINE)
         elif index < len(mask) and not mask[index]:
             reasons.append(
                 (detail[index] if index < len(detail) else None) or SLOT_INFEASIBLE

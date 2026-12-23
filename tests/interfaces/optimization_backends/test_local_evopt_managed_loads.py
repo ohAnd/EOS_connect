@@ -366,6 +366,20 @@ def test_a_priced_start_is_still_taken_when_it_pays():
     assert "#" not in shape[6:14], shape
 
 
+def test_the_last_step_of_a_run_is_worth_no_more_than_the_demand():
+    """
+    2.5 kWh in steps of 1 kWh: the third step is worth half of one, so it is taken where
+    it costs less than that and left where it does not.
+    """
+    def placed(price):
+        load = _load(demand_wh=2500.0, max_power_w=1000.0, value_eur_per_wh=0.0004,
+                     power_w=[1000.0] * T, start_cost_eur=0.001)
+        return sum(_placed(_optimizer([load], prices=[price] * T, battery=False).solve()))
+
+    assert placed(0.0001) == pytest.approx(3000.0, abs=1.0)
+    assert placed(0.0003) == pytest.approx(2000.0, abs=1.0)
+
+
 def test_a_short_stop_between_two_runs_is_not_allowed():
     """The minimum runtime bounds the runs; this bounds the rests between them."""
     prices = [CHEAP] * T

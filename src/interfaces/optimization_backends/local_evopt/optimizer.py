@@ -835,6 +835,18 @@ class Optimizer:
             else:
                 self.variables['ml_on'][i] = None
 
+        # An on/off load's credit: the part of its run that counts towards its demand,
+        # never more than the demand (see `_add_managed_load_constraints`). None where
+        # the run can meet the demand exactly and is its own credit.
+        self.variables['ml_credit'] = {}
+        for i, load in enumerate(self.managed_loads):
+            self.variables['ml_credit'][i] = (
+                self._new_var(f"ml_credit_{i}", lowBound=0)
+                if self.variables['ml_on'][i] is not None
+                and load.store is None
+                else None
+            )
+
         # Heated stores planned by temperature: the temperature after each slot, and
         # how far it strays below the comfort floor or above the storage ceiling.
         self.variables['tm'] = {}
@@ -905,7 +917,13 @@ class Optimizer:
             if load.store is not None:
                 objective += self._store_objective(i, load)
             else:
-                objective += load.value_eur_per_wh * self._delivered(i, load)
+                # What is missing of the demand rather than what is met of it: the same
+                # optimum, but a met demand is worth many times its price where no price
+                # limit holds, and as a constant that is slack in CBC's stopping gap -
+                # enough to buy the energy in a dear hour (see `_store_objective`).
+                objective += load.value_eur_per_wh * (
+                    self._credited(i, load) - max(0.0, load.demand_wh)
+                )
             starts = self.variables['ml_start'][i]
             if starts is not None:
                 # The loss is not here: it is energy, bought in the balance.
@@ -1340,7 +1358,30 @@ class Optimizer:
                 self._add_store_constraints(i, load)
             else:
                 delivered = self._delivered(i, load)
-                self.problem += delivered <= max(0.0, load.demand_wh)
+                credit = (self.variables.get('ml_credit') or {}).get(i)
+                if credit is None:
+                    self.problem += delivered <= max(0.0, load.demand_wh)
+                else:
+                    # An on/off load runs in whole steps, so its demand is hit exactly
+                    # only by chance. With the demand as a hard ceiling the solver
+                    # maximised the energy it could fit under it before it looked at
+                    # price - the value per Wh is far above any tariff - and the one
+                    # step of a different size, the rest of the slot under way, was
+                    # what let it fit more. On a live install a dishwasher wanted
+                    # 950 Wh at 300 W: 12 slots gave 900, the 8 minutes left of the
+                    # running one 41 Wh more, worth 41 ct against 6 ct of price - so
+                    # it started then and there, though its deadline was next morning.
+                    #
+                    # So the value counts up to the demand and the run may pass it by
+                    # less than one step: every placement that reaches the demand earns
+                    # the same, and the price alone chooses between them. Running past
+                    # the demand earns nothing, so it is only done where a step costs
+                    # nothing or pays.
+                    demand = max(0.0, load.demand_wh)
+                    step = self._largest_step_wh(i, load) if demand > 0 else 0.0
+                    self.problem += credit <= delivered
+                    self.problem += credit <= demand
+                    self.problem += delivered <= demand + step
 
                 # Frost protection and the like: energy that must be placed whatever
                 # it costs, so it is a floor the value term cannot argue with.
@@ -1493,6 +1534,24 @@ class Optimizer:
         if not load.efficiency:
             return pulp.lpSum(run)
         return pulp.lpSum(load.efficiency_at(t) * run[t] for t in self.time_steps)
+
+    def _credited(self, i, load):
+        """What a load's run is worth paying for: its credit, else what it delivers."""
+        credit = (self.variables.get('ml_credit') or {}).get(i)
+        return credit if credit is not None else self._delivered(i, load)
+
+    def _largest_step_wh(self, i, load):
+        """
+        The most one step of an on/off load can deliver - how far its run may pass its
+        demand. The largest rather than a quarter hour: past the first day a step is an
+        hour, and a smaller allowance would let the demand be reached only in the
+        quarter hours, a bias of its own.
+        """
+        largest = 0.0
+        for t, var in enumerate(self.variables['ml'][i]):
+            bound = var.upBound or 0.0
+            largest = max(largest, load.efficiency_at(t) * bound)
+        return largest
 
     def _add_shared_budget_constraints(self):
         """

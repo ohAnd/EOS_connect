@@ -433,6 +433,10 @@
                             above, so a tank hovering on 42.0 / 41.9 C keeps its plan. A temperature sensor
                             that drops out is bridged with its last reading for as long as the store
                             cannot have moved by more than its deadband, 30 minutes at most.</li>
+                        <li><strong>Deadline</strong> &mdash; hours from now by which the energy has to be
+                            in. A sauna wanted this evening sets it, a dishwasher sends it along with
+                            its <a href="#managed-loads-push">pushed</a> energy. No slot after it is
+                            offered to the optimizer.</li>
                         <li><strong>Strategy</strong> &mdash; <em>Combined</em> uses the grid price but
                             values your own PV surplus at the feed-in tariff, so free solar beats cheap
                             grid energy.</li>
