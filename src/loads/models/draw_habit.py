@@ -50,6 +50,14 @@ logger = logging.getLogger("__main__")
 MIN_STEPS = 2.0
 MIN_K = 0.5
 
+# A long shower on a finely read sensor never leaves that much in one window: the tank
+# falls by the closing step every few minutes, and each window on its own stays under the
+# bar. So windows that follow one another and each fall at least this many times faster
+# than the tank does on a quiet hour are judged as one fall. The quiet rate is measured
+# from the tank itself, not taken from the loss estimate the missed draws have inflated -
+# see `ThermalCalibrator._quiet_loss`.
+FAST_MULTIPLE = 3.0
+
 # A tank stratifies while it heats, and a single sensor sees the layers settle after
 # the heater stops: the reading can fall for a while with no tap open. Idle windows
 # that start this soon after a run are not taken as draws.
@@ -58,6 +66,9 @@ SETTLE_HOURS = 1.0
 # A fall the tank regains this much of at rest was not water drawn - see
 # `DrawHabit._settle_pending`.
 REGAINED_SHARE = 0.5
+
+# A fall that ends this shortly before a run is taken for the start of that run.
+START_LAG_HOURS = 0.25
 
 # How quickly an old habit stops counting - the same week as the cover's. A household
 # that changes its routine should see the plan follow within days.
@@ -90,6 +101,9 @@ class DrawHabit:
         self._last_running_at = None
         # A fall judged a draw and not yet booked: see `judge`.
         self._pending = None
+        # The fall going on: ``parts``, one (end, Wh) per window that makes it up so far,
+        # ``until`` when, and how many of the windows are ``judged`` a draw already.
+        self._fall = None
 
     def observe(self, timestamp):
         """
@@ -116,38 +130,55 @@ class DrawHabit:
         """Note that the heater ran at this moment - the start of a settling time."""
         self._last_running_at = timestamp
 
-    def judge(self, row, running, expected_w, capacity_wh_per_k, closing_k):
+    def judge(self, row, running, expected_w, capacity_wh_per_k, closing_k,
+              quiet_w=None):
         """
-        Thermal Wh drawn over one calibration window; 0 if it was not a draw.
+        How many of the latest calibration windows were hot water drawn: 0 for none, 1
+        for the one given, more when only the fall over several of them was enough.
 
         *row* is the calibrator's window, *running* whether the heater ran in it, and
         *expected_w* what the tank should have gained net under the current estimate -
-        negative at rest. A window judged a draw is kept out of the fit either way, but
-        it is booked only once the windows after it have not undone it: see
-        `_settle_pending`.
+        negative at rest. *quiet_w* is what the tank loses in a quiet hour, None while
+        that is not known; without it every window is judged on its own. A window judged
+        a draw is kept out of the fit either way, but it is booked only once the windows
+        after it have not undone it: see `_settle_pending`.
         """
         span = row["span_hours"]
         if span <= 0 or capacity_wh_per_k <= 0:
-            return 0.0
-        self._settle_pending(row, running, capacity_wh_per_k, closing_k)
-        if running:
-            return 0.0
-        if self._settling(row["timestamp"] - timedelta(hours=span)):
-            return 0.0
-        drawn_wh = (expected_w - row["stored_w"]) * span
+            return 0
+        started = row["timestamp"] - timedelta(hours=span)
+        fast = (
+            not running and quiet_w is not None
+            and -row["stored_w"] >= FAST_MULTIPLE * quiet_w
+        )
+        goes_on = (
+            fast and self._fall is not None
+            and abs((started - self._fall["until"]).total_seconds()) < 1.0
+        )
+        if not goes_on:
+            self._fall = None
+            self._settle_pending(row, running, capacity_wh_per_k, closing_k)
+            if running or self._settling(started):
+                return 0
+            self._fall = {"parts": [], "fall_k": 0.0, "regained_k": 0.0, "judged": 0}
+
+        fall = self._fall
+        fall["until"] = row["timestamp"]
+        fall["parts"].append((row["timestamp"], (expected_w - row["stored_w"]) * span))
+        fall["fall_k"] += max(0.0, -row["stored_w"] * span / capacity_wh_per_k)
+        drawn_wh = sum(energy for _, energy in fall["parts"])
         if drawn_wh < max(MIN_K, MIN_STEPS * closing_k) * capacity_wh_per_k:
-            return 0.0
-        self._pending = {
-            "timestamp": row["timestamp"],
-            "drawn_wh": drawn_wh,
-            "fall_k": max(0.0, -row["stored_w"] * span / capacity_wh_per_k),
-            "regained_k": 0.0,
-        }
-        return drawn_wh
+            if not fast:
+                self._fall = None
+            return 0
+        self._pending = fall
+        windows = len(fall["parts"]) - fall["judged"]
+        fall["judged"] = len(fall["parts"])
+        return windows
 
     def _settle_pending(self, row, running, capacity_wh_per_k, closing_k):
         """
-        Decide on the fall held back from an earlier window, in the light of this one.
+        Decide on the fall held back from earlier windows, in the light of this one.
 
         Water drawn is gone; a tank at rest does not get it back. A reading that falls
         by kelvins and then climbs most of the way again with the heater off is
@@ -157,7 +188,9 @@ class DrawHabit:
         around the sensor, so only half of the fall regained dismisses it. Any rise at
         rest also starts a settling time, as a run does.
 
-        The fall is booked once the tank falls again at rest or the heater runs.
+        The fall is booked once the tank falls again at rest or the heater runs - but
+        not its last minutes before a run. The power reading can lag the start of a
+        charge by one sample, and then the start's own drop is read at 0 W.
         """
         change_k = row["stored_w"] * row["span_hours"] / capacity_wh_per_k
         rose = not running and change_k > closing_k
@@ -172,7 +205,11 @@ class DrawHabit:
                 self._pending = None
             return
         self._pending = None
-        self.record(pending["timestamp"], pending["drawn_wh"])
+        started = row["timestamp"] - timedelta(hours=row["span_hours"])
+        for timestamp, drawn_wh in pending["parts"]:
+            before_h = (started - timestamp).total_seconds() / 3600.0
+            if not running or before_h >= START_LAG_HOURS:
+                self.record(timestamp, drawn_wh)
 
     def _settling(self, started):
         """Whether a window starting then is inside the settling time after a run."""

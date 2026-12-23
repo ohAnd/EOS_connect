@@ -126,8 +126,8 @@ SOLAR_BRIGHT_SHARE = 0.25
 # kept out of the fit and learned as a habit instead - see `draw_habit`, which also
 # holds what it takes to count as a draw.
 
-# What it takes to read a tank's loss off its idle windows alone, see `_loss_at_rest`: a
-# day of them, with the tank at least this much warmer than its room.
+# What it takes to read a tank's loss off its idle windows alone, see `_loss_at_rest` and
+# `_quiet_loss`: a day of them, with the tank at least this much warmer than its room.
 REST_MIN_HOURS = 24.0
 REST_MIN_DRIVE_K = 5.0
 
@@ -505,8 +505,12 @@ class ThermalCalibrator:
         if row is None:
             return False
 
-        if self._judge_draw(row) > 0:
-            # Not an equation of the losses: what made it fall is not in the model.
+        drawn = self._judge_draw(row)
+        if drawn:
+            # Not an equation of the losses: what made it fall is not in the model. Nor
+            # were the windows before it that only now add up to a draw with it.
+            for _ in range(min(drawn - 1, len(self._rows))):
+                self._rows.pop()
             return False
 
         self._rows.append(row)
@@ -516,20 +520,21 @@ class ThermalCalibrator:
 
     def _judge_draw(self, row):
         """
-        Thermal Wh drawn over this window, as the draw habit judged it; 0 if none.
+        How many of the latest windows, this one last, the draw habit judged a draw.
 
-        What this module contributes is what the window should have done at rest under
-        the current estimate: the losses out, and the sun in where a store may learn
-        it. A loss coefficient still inflated by draws hides part of a draw rather than
+        What this module contributes is what the window should have done at rest: the
+        losses out, and the sun in where a store may learn it. The losses are those of
+        the tank's own quiet hours once they are known. Until then they come from the
+        current estimate; one still inflated by draws hides part of a draw rather than
         inventing one, so the estimate converges from the safe side.
         """
         if not self.learn_draws:
-            return 0.0
+            return 0
         share = row["covered_share"]
         cover = (1.0 - share) + share * self.cover_loss_factor
-        loss_w = max(
-            0.0, self.loss_coefficient * self.surface_m2 * row["drive_k"] * cover
-        )
+        quiet = self._quiet_loss()
+        loss = self.loss_coefficient if quiet is None else quiet
+        loss_w = max(0.0, loss * self.surface_m2 * row["drive_k"] * cover)
         expected_w = self.solar_gain * row.get("solar_w", 0.0) - loss_w
         return self.draws.judge(
             row, self._is_running_reading(row["power_w"]), expected_w,
@@ -537,7 +542,36 @@ class ThermalCalibrator:
             closing_k=max(
                 RESOLUTION_MULTIPLE * self._resolution_k, self.min_window_change_k
             ),
+            quiet_w=None if quiet is None else loss_w,
         )
+
+    def _cooled_at_rest(self, row):
+        """Whether a window shows nothing but the tank cooling, well above its room."""
+        return (
+            row["drive_k"] >= REST_MIN_DRIVE_K and row["stored_w"] <= 0
+            and not self._is_running_reading(row["power_w"])
+        )
+
+    def _quiet_loss(self):
+        """
+        The loss coefficient of a tank's quiet hours, or None before a day at rest.
+
+        The median over the time at rest. Nobody draws water half of the day, so the
+        middle hour is one of insulation alone, whatever the draws did to the fit.
+        """
+        rates = sorted(
+            (-row["stored_w"] / (row["drive_k"] * self.surface_m2), row["span_hours"])
+            for row in self._rows if self._cooled_at_rest(row)
+        )
+        hours = sum(span for _, span in rates)
+        if hours < REST_MIN_HOURS:
+            return None
+        half = hours / 2.0
+        for rate, span in rates:
+            half -= span
+            if half <= 0:
+                return rate if rate > 0 else None
+        return None
 
     def _loss_at_rest(self, weights):
         """
@@ -554,8 +588,7 @@ class ThermalCalibrator:
         """
         hours = lost = kelvin_hours = 0.0
         for row, weight in zip(self._rows, weights):
-            if (row["drive_k"] < REST_MIN_DRIVE_K or row["stored_w"] > 0
-                    or self._is_running_reading(row["power_w"])):
+            if not self._cooled_at_rest(row):
                 continue
             hours += row["span_hours"]
             lost -= weight * row["stored_w"] * row["span_hours"]
