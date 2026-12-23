@@ -1391,6 +1391,18 @@ def test_a_good_fit_carries_no_warning(page):
     assert "measured" in html
 
 
+def test_a_house_that_learned_itself_does_not_read_as_configured(page):
+    """Its windows explain nothing, and the values in use do not come from them."""
+    _open_overlay(page)
+    html = _calibration_text(page, {"confidence": 0.1, "loss_samples": 40,
+                                    "cop_samples": 20, "fit_quality": 0.1,
+                                    "loss_identified": False,
+                                    "cop_source": "heat_meter",
+                                    "house": {"capacity_wh_per_k": 21000}})
+    assert "forecast the last days" in html and "heat meter" in html
+    assert "still the" not in html and "Only part of this store" not in html
+
+
 # ── What the overlay says these loads are (issue #362) ───────────────────────────
 
 def _headline(page, loads, total_wh):
