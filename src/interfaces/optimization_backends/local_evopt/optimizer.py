@@ -40,6 +40,7 @@ Modifications made for EOS_connect integration (adapted from main branch, ~2025-
 - get_clean_objective_value() measures the battery term from bat.s_initial
   rather than s[0]; upstream's s[0] is the SOC *after* the first slot has
   charged or discharged, so the first slot fell out of the reported delta
+- An infeasible answer is checked with a second run without CBC's preprocessing
 - Module is invoked in-process; no HTTP server needed
 - Added ManagedLoadConfig and the variables, constraints and objective term that let
   the solver *place* a contingent load (pool heat pump, sauna, hot-water tank) rather
@@ -57,6 +58,7 @@ import numpy as np
 import pulp
 
 from . import plan_stability
+from .checked_cbc import CheckedCbc
 
 # eos_connect.py attaches its handlers to the "__main__" logger, not to root, so
 # a logging.getLogger(__name__) here propagates to a handler-less root and the
@@ -178,11 +180,11 @@ def _resolve_cbc_solver(
     """
     Return a configured PuLP CBC solver bound to a verified-runnable binary.
 
-    COIN_CMD is used for both candidates: it is PULP_CBC_CMD's own base class
+    CheckedCbc is used for both candidates: a COIN_CMD, PULP_CBC_CMD's own base class
     with an identical solve path, it accepts an explicit path, and it survives
     PuLP 4.0 dropping PULP_CBC_CMD.
     """
-    return pulp.COIN_CMD(
+    return CheckedCbc(
         path=probe_cbc_solver(),
         msg=msg,
         threads=num_threads,
