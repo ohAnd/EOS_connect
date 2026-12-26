@@ -340,7 +340,7 @@ class BugReportManager {
                         
                         <div style="margin-top: 15px; padding: 10px; background-color: rgba(40,167,69,0.1); border-radius: 4px; font-size: 0.85em; border: 1px solid rgba(40,167,69,0.3);">
                             <i class="fas fa-shield-alt" style="margin-right: 8px; color: #28a745;"></i>
-                            <strong>Privacy:</strong> Only system configuration and error logs are included. No personal data, credentials, or sensitive information is collected. Please review the data before submission.
+                            <strong>Privacy:</strong> The report carries system states, the last optimization and log entries. Tokens and passwords from the settings appear as <code>***</code> in the log, but it can still show IP addresses, host names and sensor names. GitHub issues are public: please read through the data, and the log file, before you post them.
                         </div>
                     </div>
                     
