@@ -1139,9 +1139,13 @@ class ControlsManager {
         const toElectric = thermal => (cop > 0 ? thermal / cop : 0);
         const heatUp = Number(detail.heat_up_wh_thermal) || 0;
         const losses = Number(detail.standing_losses_wh_thermal) || 0;
+        // Hot water the household is expected to draw, from the learned habit. Named on
+        // its own: it is not lost through the insulation, and it is the part of a tank's
+        // demand its owner recognises.
+        const draws = Number(detail.draws_wh_thermal) || 0;
 
         let split = '';
-        if (heatUp > 0 || losses > 0) {
+        if (heatUp > 0 || losses > 0 || draws > 0) {
             const hours = Number(detail.horizon_hours) || 0;
             // Where it is starting from belongs here rather than in a table of its own.
             // On a wide screen a label on the left and a value on the right are a
@@ -1157,6 +1161,8 @@ class ControlsManager {
                 ${heatUp > 0 && losses > 0 ? ' &middot; ' : ''}
                 ${losses > 0 ? `${kwh(toElectric(losses))} to hold it
                     ${hours ? `for the next ${Math.round(hours)}&nbsp;h` : ''}` : ''}
+                ${(heatUp > 0 || losses > 0) && draws > 0 ? ' &middot; ' : ''}
+                ${draws > 0 ? `${kwh(toElectric(draws))} for the hot water you usually use` : ''}
             </div>`;
         }
 
@@ -1405,6 +1411,7 @@ class ControlsManager {
                     ${state.detail}
                     ${this._managedLoadCoverNote(model)}
                     ${this._managedLoadSunNote(model, counter)}
+                    ${this._managedLoadDrawNote(model)}
                     ${state.warning}
                 </div>
             </div>
@@ -1496,6 +1503,33 @@ class ControlsManager {
                PV Auto-Scaling would measure it from the meter instead.`;
         return `<div>The sun is not yet separated from everything else &mdash; that
                 needs both bright and dark days.${hint}</div>`;
+    }
+
+    /**
+     * What the calibration has learned about when hot water is drawn, for a tank.
+     *
+     * A draw is recognised from the tank falling faster than its insulation allows, and
+     * learned per hour of the day. Until an hour has been watched for two days it plans
+     * nothing for it, so a new install says it is still learning rather than showing a
+     * day without hot water.
+     *
+     * @param {Object} model - The load's model status
+     * @returns {string} HTML, empty for a store without a tap
+     */
+    _managedLoadDrawNote(model) {
+        const draws = model.draws;
+        if (!draws || typeof draws !== 'object') {
+            return '';
+        }
+        const hours = Number(draws.hours_known) || 0;
+        if (hours === 0) {
+            return `<div>When hot water is drawn is not learned yet &mdash; that takes two
+                    days of recorded samples.</div>`;
+        }
+        const perDay = (Number(draws.kwh_per_day) || 0).toFixed(1);
+        const partial = hours < 24 ? `, learned for ${hours} of 24 hours so far` : '';
+        return `<div>Hot water use: about ${perDay}&nbsp;kWh of heat a day${partial},
+                planned for at the hours it is usually drawn.</div>`;
     }
 
     _managedLoadCoverNote(model) {

@@ -125,6 +125,10 @@ PRESETS = {
         "label": "Hot water tank",
         "model": ThermalStorageModel,
         "ambient": AMBIENT_INDOOR,
+        # The one store with a tap: a fast fall while idle is hot water drawn, learned
+        # per hour of the day rather than spread over it as heat loss. See
+        # ThermalCalibrator.learn_draws.
+        "calibration": {"learn_draws": True},
         "default_ambient_c": 18.0,
         "defaults": {
             "volume_m3": 0.3,
