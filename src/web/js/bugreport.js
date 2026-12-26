@@ -8,6 +8,14 @@ class BugReportManager {
         this.repoOwner = 'ohAnd';
         this.repoName = 'EOS_connect'; // Using EOS_connect repo for bug reports
         this.maxBodySize = 65536; // GitHub API body size limit (~64KB)
+        // The copied system data is pasted below the issue form's own text, which
+        // has to fit into the same 65536 characters.  This much is left for it.
+        this.issueTextReserve = 8000;
+        // Fetched for the report; how many of them go in is decided by size.
+        this.logFetchLimit = 2000;
+        // Heading, note, <details> and fences around the log lines: generous, so
+        // the log section never overshoots the room it was given.
+        this.logSectionOverhead = 600;
     }
 
     /**
@@ -315,19 +323,24 @@ class BugReportManager {
                                 <input type="checkbox" id="include_logs" checked style="margin-right: 12px; transform: scale(1.2);">
                                 <div style="flex: 1;">
                                     <label for="include_logs" style="color: #b8860b; font-weight: bold; cursor: pointer;">
-                                        <i class="fas fa-file-alt" style="margin-right: 8px;"></i>Recent Log Entries (Last 200)
+                                        <i class="fas fa-file-alt" style="margin-right: 8px;"></i>Recent Log Entries
                                     </label>
-                                    <div style="font-size: 0.8em; color: #999; margin-top: 2px;">Complete log history for debugging</div>
+                                    <div style="font-size: 0.8em; color: #999; margin-top: 2px;">As many of the newest entries as still fit into a GitHub issue. <i class="fas fa-file-download"></i> saves the complete log as a file to attach to the issue.</div>
                                 </div>
-                                <button type="button" onclick="bugReportManager.previewData('logs')" style="padding: 4px 8px; background: transparent; border: 1px solid #666; border-radius: 4px; color: #ccc; cursor: pointer; font-size: 0.8em;">
-                                    <i class="fas fa-eye"></i>
-                                </button>
+                                <div style="display: flex; gap: 4px;">
+                                    <button type="button" onclick="bugReportManager.previewData('logs')" style="padding: 4px 8px; background: transparent; border: 1px solid #666; border-radius: 4px; color: #ccc; cursor: pointer; font-size: 0.8em;">
+                                        <i class="fas fa-eye"></i>
+                                    </button>
+                                    <a id="bugreport-download-log" href="logs/download" download title="Download the complete log" aria-label="Download the complete log" style="padding: 4px 8px; background: transparent; border: 1px solid #b8860b; border-radius: 4px; color: #b8860b; cursor: pointer; font-size: 0.8em; text-decoration: none;">
+                                        <i class="fas fa-file-download"></i>
+                                    </a>
+                                </div>
                             </div>
                         </div>
                         
                         <div style="margin-top: 15px; padding: 10px; background-color: rgba(40,167,69,0.1); border-radius: 4px; font-size: 0.85em; border: 1px solid rgba(40,167,69,0.3);">
                             <i class="fas fa-shield-alt" style="margin-right: 8px; color: #28a745;"></i>
-                            <strong>Privacy:</strong> Only system configuration and error logs are included. No personal data, credentials, or sensitive information is collected. Please review the data before submission.
+                            <strong>Privacy:</strong> The report carries system states, the last optimization and log entries. Tokens and passwords from the settings appear as <code>***</code> in the log, but it can still show IP addresses, host names and sensor names. GitHub issues are public: please read through the data, and the log file, before you post them.
                         </div>
                     </div>
                     
@@ -351,6 +364,7 @@ class BugReportManager {
                                     <li>Click <strong>"Copy to Clipboard"</strong> to copy formatted data</li>
                                     <li>Click <strong>"Open GitHub Form"</strong> to open pre-filled issue</li>
                                     <li>Paste the clipboard content at the end of the GitHub issue description</li>
+                                    <li>Optional: download the complete log (<i class="fas fa-file-download"></i> next to "Recent Log Entries") and drag the file into the issue</li>
                                 </ol>
                             </div>
                             
@@ -589,18 +603,14 @@ class BugReportManager {
             promises.push(
                 (async () => {
                     try {
-                        // Check if loggingManager is available
-                        if (typeof loggingManager !== 'undefined' && loggingManager.fetchLogs) {
-                            const logData = await loggingManager.fetchLogs(null, 100);
-                            data.recentLogs = logData;
+                        // Fetched directly, not through loggingManager.fetchLogs, which
+                        // would replace what an open Logs panel shows.  Relative, so it
+                        // also resolves behind the Home Assistant ingress prefix.
+                        const response = await fetch(`logs?limit=${this.logFetchLimit}&nocache=${Date.now()}`);
+                        if (response.ok) {
+                            data.recentLogs = await response.json();
                         } else {
-                            // Fallback to direct fetch if loggingManager not available
-                            const response = await fetch('/logs?limit=100&nocache=' + Date.now());
-                            if (response.ok) {
-                                data.recentLogs = await response.json();
-                            } else {
-                                throw new Error(`HTTP ${response.status}`);
-                            }
+                            throw new Error(`HTTP ${response.status}`);
                         }
                     } catch (error) {
                         data.errors.push(`Error fetching logs: ${error.message}`);
@@ -1168,7 +1178,7 @@ class BugReportManager {
         safebody += '## Full System Data\\n\\n';
         safebody += 'To provide complete system data for debugging:\\n';
         safebody += '1. Access your EOS Connect web interface\\n';
-        safebody += '2. Go to Logs section and export recent logs\\n';
+        safebody += '2. Download the complete log (Bug Report dialog or Menu > Logs) and attach the file\\n';
         safebody += '3. Check JSON endpoints: `/json/current_controls.json`, `/json/optimize_request.json`, `/json/optimize_response.json`\\n';
         safebody += '4. Attach the relevant files to this issue\\n\\n';
 
@@ -1332,9 +1342,69 @@ class BugReportManager {
     }
 
     /**
+     * The newest log entries whose lines fit into ``budget`` characters, in
+     * chronological order.  ``logs`` comes oldest first, as GET /logs returns it.
+     */
+    selectLogsForBudget(logs, budget) {
+        const lines = [];
+        let used = 0;
+        for (let i = logs.length - 1; i >= 0; i--) {
+            const line = `${logs[i].timestamp} [${logs[i].level}] ${logs[i].message}\n`;
+            if (used + line.length > budget) break;
+            lines.push({ log: logs[i], line });
+            used += line.length;
+        }
+        lines.reverse();
+        return lines;
+    }
+
+    /**
+     * Heading for the selected entries: how many, of how many, which period.
+     */
+    describeLogSelection(selected, total) {
+        if (selected.length === 0) return 'Recent Log Entries (none fit)';
+        const time = ts => {
+            const d = new Date(ts);
+            return isNaN(d) ? ts : d.toLocaleString();
+        };
+        const span = `${time(selected[0].log.timestamp)} – ${time(selected[selected.length - 1].log.timestamp)}`;
+        const count = selected.length === total
+            ? `all ${total}`
+            : `newest ${selected.length} of ${total}`;
+        return `Recent Log Entries (${count}, ${span})`;
+    }
+
+    /**
+     * The markdown log section, at most ``budget`` characters long.
+     */
+    formatLogSection(logs, budget) {
+        const download = 'Download the complete log in the bug report dialog or under Menu › Logs and attach the file.';
+        const selected = this.selectLogsForBudget(logs, Math.max(0, budget - this.logSectionOverhead));
+        let section = `### 📋 ${this.describeLogSelection(selected, logs.length)}\n\n`;
+        if (selected.length === 0) {
+            return section + `No room left in the issue for log lines. ${download}\n\n`;
+        }
+        if (selected.length < logs.length) {
+            section += `Older entries did not fit into the issue. ${download}\n\n`;
+        }
+        section += '<details>\n<summary>Click to expand recent logs</summary>\n\n```\n';
+        section += selected.map(s => s.line).join('');
+        section += '```\n\n</details>\n\n';
+        return section;
+    }
+
+    /**
+     * Characters left for log lines once every other selected section is in.
+     */
+    logBudgetFor(systemData) {
+        const withoutLogs = this.generateMarkdownFromSelections(systemData, false);
+        return this.maxBodySize - this.issueTextReserve - withoutLogs.length;
+    }
+
+    /**
      * Generate markdown content from selected data items
      */
-    generateMarkdownFromSelections(systemData) {
+    generateMarkdownFromSelections(systemData, withLogs = true) {
         let markdown = '\n\n---\n\n## 🔧 System Data\n\n';
 
         // Check which items are selected
@@ -1342,7 +1412,7 @@ class BugReportManager {
         const includeControls = document.getElementById('include_controls').checked;
         const includeOptRequest = document.getElementById('include_opt_request').checked;
         const includeOptResponse = document.getElementById('include_opt_response').checked;
-        const includeLogs = document.getElementById('include_logs').checked;
+        const includeLogs = withLogs && document.getElementById('include_logs').checked;
 
         // Add errors/warnings first (most important) - use alerts like in preview
         if (includeErrors && systemData.alerts) {
@@ -1395,22 +1465,15 @@ class BugReportManager {
             markdown += '</details>\n\n';
         }
 
-        // Add recent logs
+        const footer = '---\n*This system data was generated automatically by EOS Connect bug reporting feature.*';
+
+        // Logs last: they get whatever room the sections above leave.
         if (includeLogs && systemData.recentLogs && systemData.recentLogs.logs) {
-            const recentLogs = systemData.recentLogs.logs.slice(0, 200);
-            markdown += '### 📋 Recent Log Entries (Last 200)\n\n';
-            markdown += '<details>\n<summary>Click to expand recent logs</summary>\n\n';
-            markdown += '```\n';
-            recentLogs.forEach(log => {
-                markdown += `${log.timestamp} [${log.level}] ${log.message}\n`;
-            });
-            markdown += '```\n\n';
-            markdown += '</details>\n\n';
+            const budget = this.maxBodySize - this.issueTextReserve - markdown.length - footer.length;
+            markdown += this.formatLogSection(systemData.recentLogs.logs, budget);
         }
 
-        // Add footer
-        markdown += '---\n';
-        markdown += '*This system data was generated automatically by EOS Connect bug reporting feature.*';
+        markdown += footer;
 
         return markdown;
     }
@@ -1479,12 +1542,13 @@ class BugReportManager {
                     break;
 
                 case 'logs':
-                    title = '📋 Recent Log Entries (Last 200)';
+                    title = '📋 Recent Log Entries';
                     if (this.cachedSystemData.recentLogs && this.cachedSystemData.recentLogs.logs) {
-                        const recentLogs = this.cachedSystemData.recentLogs.logs.slice(0, 200);
-                        content = `<div style="background: #222; padding: 15px; border-radius: 6px; overflow: auto; max-height: 400px; color: #fff; font-family: monospace; font-size: 0.85em; word-wrap: break-word; white-space: pre-wrap;">
-                            ${recentLogs.map(log => `${log.timestamp} [${log.level}] ${log.message}`).join('<br>')}
-                        </div>`;
+                        // Exactly what the copied report will carry with the current selection.
+                        const logs = this.cachedSystemData.recentLogs.logs;
+                        const selected = this.selectLogsForBudget(logs, Math.max(0, this.logBudgetFor(this.cachedSystemData) - this.logSectionOverhead));
+                        title = `📋 ${this.describeLogSelection(selected, logs.length)}`;
+                        content = `<div id="bugreport-log-preview" style="background: #222; padding: 15px; border-radius: 6px; overflow: auto; max-height: 400px; color: #fff; font-family: monospace; font-size: 0.85em; word-wrap: break-word; white-space: pre-wrap;">${selected.map(s => escapeHtml(s.line.trimEnd())).join('<br>')}</div>`;
                     } else {
                         content = '<div style="color: #999;">No log data available.</div>';
                     }

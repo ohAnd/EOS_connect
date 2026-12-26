@@ -425,8 +425,9 @@ curl -X POST "http://localhost:8081/api/backup/import?dry_run=1" \
 
                     <h3 id="logs-api">Logs</h3>
                     <p>EOS Connect keeps a ring buffer of log records in memory and a second, smaller one for
-                        alerts. These routes read and clear those buffers; the log <em>file</em> is untouched
-                        either way.</p>
+                        alerts. These routes read and clear those buffers. There is no log file: the buffers
+                        hold the last 50&nbsp;000 records and 2&nbsp;000 alerts and start empty on every
+                        restart.</p>
 
                     <div class="scroll-x">
                         <table>
@@ -443,6 +444,12 @@ curl -X POST "http://localhost:8081/api/backup/import?dry_run=1" \
                                         (default 100), <code>since</code> (ISO timestamp).</td>
                                 </tr>
                                 <tr>
+                                    <td><code>GET /logs/download</code></td>
+                                    <td>The whole main buffer as a plain-text file, one record per line
+                                        (<code>timestamp [LEVEL] message</code>). This is what the download
+                                        button in the Logs panel fetches.</td>
+                                </tr>
+                                <tr>
                                     <td><code>GET /logs/alerts</code></td>
                                     <td>Warnings and errors only, also grouped by level with counts. Query:
                                         <code>startup_only</code>, <code>since</code>,
@@ -455,7 +462,7 @@ curl -X POST "http://localhost:8081/api/backup/import?dry_run=1" \
                                 </tr>
                                 <tr>
                                     <td><code>POST /logs/clear</code></td>
-                                    <td>Empties the main buffer.</td>
+                                    <td>Empties both buffers, the main one and the alerts.</td>
                                 </tr>
                                 <tr>
                                     <td><code>POST /logs/alerts/clear</code></td>
