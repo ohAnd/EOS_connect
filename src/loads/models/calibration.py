@@ -44,12 +44,16 @@ a week of identical afternoons cannot identify the slope, and says so.
 import logging
 import math
 from collections import deque
+from datetime import timedelta
 
+from . import house_fit
+from .draw_habit import DrawHabit
 from .thermal_physics import (
     COP_MAX,
     COP_MIN,
     COP_REFERENCE_AMBIENT_C,
     WH_PER_M3_PER_K,
+    cop_at,
 )
 
 logger = logging.getLogger("__main__")
@@ -88,6 +92,12 @@ LOSS_COEFFICIENT_MAX = 200.0
 
 # A linear COP slope beyond this is a fitting artefact, not a compressor characteristic.
 AIR_COEFFICIENT_LIMIT = 0.06
+# Nor does a heat pump get worse as the air it draws from warms. A falling slope is the
+# windows mixing in something the air did not cause - a hotter tank in the afternoon,
+# a defrost, a tap left running - and planned on, it moves work into the cold hours,
+# exactly the wrong way: a hot-water tank fitted on such windows would be heated at
+# night. The floor is flat: no slope at all.
+AIR_COEFFICIENT_MIN = 0.0
 
 # A cover cannot make a store lose heat faster than no cover, and no cover cuts losses
 # by more than this. Both ends are physical, not statistical: outside them the fit has
@@ -120,6 +130,16 @@ SOLAR_MIN_ROWS = 5
 # figure: what matters is that the history contains both bright and dark windows.
 SOLAR_BRIGHT_SHARE = 0.25
 
+# Hot water drawn from a tank is heat the loss model has no term for: a shower takes
+# three kelvin off a tank whose insulation loses a few tenths an hour. Such a window is
+# kept out of the fit and learned as a habit instead - see `draw_habit`, which also
+# holds what it takes to count as a draw.
+
+# What it takes to read a tank's loss off its idle windows alone, see `_loss_at_rest` and
+# `_quiet_loss`: a day of them, with the tank at least this much warmer than its room.
+REST_MIN_HOURS = 24.0
+REST_MIN_DRIVE_K = 5.0
+
 # How many unknowns the fit carries: COP intercept, COP slope, open loss, covered loss,
 # solar gain.
 UNKNOWNS = 5
@@ -139,6 +159,17 @@ HEAT_METER_MIN_ROWS = 3
 # at its configured value and the fit says the slope was not identified.
 COP_FIT_MIN_SPAN_K = 3.0
 
+# What the configured slope is worth in the heat-meter fit, as windows spread evenly
+# over a reference range of air temperatures. The windows pin a slope only as well as
+# their air temperatures spread, and a prior worth a fixed *count* of windows does not
+# know that: a few kelvin of autumn and a couple of dozen windows can fit a slope
+# twice the real one, and extrapolated to a frost that plans cold nights as markedly
+# dearer than they are. Weighed by spread instead, the prior carries a narrow autumn
+# and fades once a winter's range is in the history - at 15 K of spread and a few
+# dozen windows the data has over 90 % of the say.
+COP_SLOPE_PRIOR_WINDOWS = 4.0
+COP_SLOPE_REFERENCE_SPAN_K = 15.0
+
 # How quickly old rows stop counting. A cover left off, or a season turning, should show
 # up within a couple of weeks rather than being averaged away forever.
 WEIGHT_HALF_LIFE_HOURS = 7 * 24.0
@@ -150,10 +181,135 @@ WEIGHT_HALF_LIFE_HOURS = 7 * 24.0
 # physical bounds and from holding the slope when the ambient never varied, not from
 # leaning on the configuration.
 RIDGE_SAMPLES = 2.0
+# Windows the loss needs before the fit may move it off the configured value. A store
+# yields a usable window rarely - a house's room average moves by tenths of a kelvin
+# while tens of kWh/K of mass sit behind it - and a handful of such windows can put the
+# fitted loss anywhere within a factor of several from one restart to the next. Below
+# this the loss is held at its prior exactly like an unidentified cover or sun term.
+LOSS_FIT_MIN_ROWS = 12
+# Share of the windows' heat flow a fitted loss has to explain to be kept, measured as
+# 1 - RMS(residual) / RMS(signal) - the same figure as `fit_quality`. It is uncentred
+# (the signal is not taken about its mean), so it reads higher than an R2 would: 0.3
+# here is an R2 of about 1 - 0.7**2 = 0.51 on a signal centred on zero. Below it the
+# windows are noise as far as the loss is concerned, and the loss with them.
+LOSS_FIT_MIN_QUALITY = 0.3
+
+# A house learns its capacity, loss and free heat from how well it forecast instead
+# (loads.models.house_fit), from the raw samples rather than the windows: a fortnight
+# at the five-minute cadence, with room to spare.
+HOUSE_SAMPLE_LIMIT = 4500
+
+#: A heat meter's counter that falls by more than this between two readings was reset.
+#: A smaller fall while the compressor runs is a defrost drawing heat back out of the
+#: circuit - about 1 kWh a time on a live install at -5 C - and is real heat lost.
+HEAT_COUNTER_RESET_KWH = 5.0
+
+#: The heat balance (``heat_balance``): over the last BALANCE_DAYS of steady running -
+#: every pair of readings with the compressor on, from BALANCE_SETTLE_MINUTES into a
+#: run, defrosts included - the heat the fitted COP line predicts for the electricity
+#: drawn is held against what the meter counted, and the line is scaled by the ratio.
+#: The windows the line is fitted from can miss what happens between them; the meter's
+#: total cannot. The start-up is left out because the plan prices it separately
+#: (start_loss_kwh). On a live install the line ran ~9 % above the meter at every
+#: air temperature between -7 and +5 C.
+BALANCE_DAYS = 7
+BALANCE_SETTLE_MINUTES = 30.0
+BALANCE_MAX_GAP_MINUTES = 15.0
+BALANCE_MIN_HOURS = 12.0
+BALANCE_MIN_HEAT_KWH = 10.0
+BALANCE_FACTOR_MIN = 0.7
+BALANCE_FACTOR_MAX = 1.1
+# How often that fit is tried. A tenth of a second each time, in the poll thread, never
+# in the optimizer's way; twice a day lets a cold snap show up by the next evening.
+HOUSE_REFIT_INTERVAL_HOURS = 12.0
+# What a learned house set holds.
+HOUSE_KEYS = ("capacity_wh_per_k", "loss_w_per_k", "solar_gain", "internal_gain_w")
 
 
 def _clamp(value, low, high):
     return max(low, min(high, value))
+
+
+_WARNED_FALLING_AIR = set()
+
+
+def _warn_falling_air_coefficient(value):
+    """Say once per value that a configured falling COP slope is used as flat."""
+    if value in _WARNED_FALLING_AIR:
+        return
+    _WARNED_FALLING_AIR.add(value)
+    logger.warning(
+        "[LOADS] cop_air_coeff %.4f is below 0 - a heat pump does not get worse as its "
+        "air warms, so it is used as 0. Set it to 0 or above to silence this; the web "
+        "form no longer accepts a negative value.", value,
+    )
+
+
+def _rms_error(theta, weights, design, targets):
+    """Weighted RMS of what *theta* fails to explain, in watts; None without weight."""
+    total_weight = sum(weights)
+    if total_weight <= 0:
+        return None
+    error = 0.0
+    for i, weight in enumerate(weights):
+        predicted = sum(design[i][col] * theta[col] for col in range(len(theta)))
+        error += weight * (targets[i] - predicted) ** 2
+    return math.sqrt(error / total_weight)
+
+
+def _rms(weights, targets):
+    """Weighted RMS of what the model is trying to explain, in watts; None without weight."""
+    total_weight = sum(weights)
+    if total_weight <= 0:
+        return None
+    return math.sqrt(sum(w * targets[i] ** 2 for i, w in enumerate(weights)) / total_weight)
+
+
+def _explained(theta, weights, design, targets):
+    """
+    Share of the targets *theta* accounts for, 0 to 1: 1 - RMS(residual) / RMS(signal).
+
+    Uncentred, like `ThermalCalibrator.fit_quality`, which reports the same figure for
+    the bounded estimate - see LOSS_FIT_MIN_QUALITY for how it compares to an R2.
+    """
+    signal = _rms(weights, targets)
+    if not signal:
+        return 0.0
+    return max(0.0, 1.0 - _rms_error(theta, weights, design, targets) / signal)
+
+
+def _settled_estimate(solve, pinned, prior_scaled, fit, prove_loss):
+    """
+    The refit's estimate after the rules that re-solve it, and whether the loss in it
+    was fitted: ``(estimate, loss_identified)``, ``(None, False)`` when singular.
+
+    *solve* takes a list of pinned columns; *pinned* and *prior_scaled* are the
+    refit's own and may be changed here; *fit* is ``(weights, design, targets)``,
+    one entry per window; *prove_loss* says whether the loss has to explain the
+    windows to leave its prior.
+    """
+    if prove_loss and len(fit[0]) < LOSS_FIT_MIN_ROWS:
+        pinned[2] = pinned[3] = True
+    estimate = solve(pinned)
+    if estimate is not None and estimate[1] < 0 and not pinned[1]:
+        # A falling COP slope is not a heat pump (AIR_COEFFICIENT_MIN). Re-solve with
+        # it held flat rather than clipping it afterwards, so the intercept takes back
+        # the level the slope had been carrying instead of losing it.
+        prior_scaled[1] = 0.0
+        pinned[1] = True
+        estimate = solve(pinned) or estimate
+    if estimate is None:
+        return None, False
+    loss_free = not (pinned[2] and pinned[3])
+    if prove_loss and loss_free and _explained(estimate, *fit) < LOSS_FIT_MIN_QUALITY:
+        # A loss the windows cannot explain is not a measurement of the loss: keep the
+        # configured one rather than whatever the noise happened to average to.
+        held_loss = list(pinned)
+        held_loss[2] = held_loss[3] = True
+        refit = solve(held_loss)
+        if refit is not None:
+            return refit, False
+    return estimate, loss_free
 
 
 def _observed_ambient(sample):
@@ -175,6 +331,31 @@ def _observed_ambient(sample):
         if math.isfinite(value):
             return value
     return float(sample["ambient_c"])
+
+
+def _observed_cop_air(sample):
+    """
+    The heat pump's own air for one sample, or None where it has none of its own.
+
+    The measurement first, for the same reason as `_observed_ambient`.
+    """
+    for key in ("cop_air_measured_c", "cop_air_c"):
+        value = sample.get(key)
+        if value is None:
+            continue
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(value):
+            return value
+    return None
+
+
+def _cop_temperature(row):
+    """The air a row's COP belongs to: the heat pump's own, else the surroundings."""
+    value = row.get("cop_air_c")
+    return row["ambient_c"] if value is None else value
 
 
 def _window_solar_w(counters, solars, span_hours):
@@ -256,7 +437,8 @@ class ThermalCalibrator:
                  loss_coefficient_min=LOSS_COEFFICIENT_MIN,
                  loss_coefficient_max=LOSS_COEFFICIENT_MAX,
                  learn_cop=True, min_window_change_k=0.0,
-                 learn_solar=True):
+                 learn_solar=True, learn_draws=False, prove_loss=False,
+                 learn_capacity=False, heat_balance=False):
         self.volume_m3 = float(volume_m3 or 0.0)
         self.surface_m2 = float(surface_m2 or 0.0)
         # The plausibility band for the loss coefficient belongs to the kind of store,
@@ -274,6 +456,16 @@ class ThermalCalibrator:
         # a gain fitted to the PV forecast there is heat from somewhere else - and
         # spending it as free heat cancelled the demand of a hot water tank.
         self.learn_solar = bool(learn_solar)
+        # Whether the loss leaves its configured value only once enough windows explain
+        # it. For a store whose starting value was worked out from what its owner knows
+        # and whose windows are mostly noise, a house. A pool's is a guess the first
+        # windows improve on.
+        self.prove_loss = bool(prove_loss)
+        # Whether a fast fall is hot water being drawn - see `draw_habit`. Only a hot
+        # water tank has a tap; on a pool the same fall is a cold night with the cover
+        # off, and belongs in the losses.
+        self.learn_draws = bool(learn_draws)
+        self.draws = DrawHabit()
         # The smallest temperature change a window must span, on top of the sensor's
         # resolution. A pool's noise is its thermometer's rounding, so three ticks is
         # enough. A house's noise is the house: a floor still giving off the heat of the
@@ -282,8 +474,23 @@ class ThermalCalibrator:
         # the prediction was 0.37 K out on a real house, against 0.18 K with windows
         # that had to span 0.2 K.
         self.min_window_change_k = max(0.0, float(min_window_change_k or 0.0))
+        # Whether this store learns its capacity, loss and free heat from its own
+        # forecasts (loads.models.house_fit) - a house, whose windows cannot. The set in
+        # use, the last attempt with its scores, and when it was made.
+        self.learn_capacity = bool(learn_capacity)
+        self._house_samples = deque(maxlen=HOUSE_SAMPLE_LIMIT)
+        self.house = None
+        self.house_fit = None
+        self._house_fitted_at = None
+        # Who this is, for the log line a learned set earns.
+        self.label = "store"
         # Where the current COP came from: "configured", "fit" or "heat_meter".
         self.cop_source = "configured"
+        # For a modulating heat pump: the COP factor at a given electrical power (see
+        # loads.modulation), or None. The planner multiplies the COP by it per slot, so
+        # a heat-meter reading taken at part load is divided by it first - otherwise a
+        # cold week of full-power runs would lower the level and the factor again.
+        self.cop_factor = None
 
         # Below this the appliance is standing by, not running. The module default is the
         # coarse 50 W guess every install made do with; a load whose metered circuit never
@@ -299,8 +506,11 @@ class ThermalCalibrator:
             float(loss_coefficient or 25.0), self.loss_min, self.loss_max
         )
         self.configured_cop_nominal = _clamp(float(cop_nominal or 4.0), COP_MIN, COP_MAX)
+        configured_air = float(air_coefficient or 0.0)
+        if configured_air < AIR_COEFFICIENT_MIN:
+            _warn_falling_air_coefficient(configured_air)
         self.configured_air_coefficient = _clamp(
-            float(air_coefficient or 0.0), -AIR_COEFFICIENT_LIMIT, AIR_COEFFICIENT_LIMIT
+            configured_air, AIR_COEFFICIENT_MIN, AIR_COEFFICIENT_LIMIT
         )
         self.configured_cover_loss_factor = _clamp(
             float(cover_loss_factor or 1.0), COVER_FACTOR_MIN, 1.0
@@ -324,9 +534,20 @@ class ThermalCalibrator:
         self.slope_identified = False
         self.cover_identified = False
         self.solar_identified = False
+        # Whether the last fit moved the loss off the configured value - see refit.
+        self.loss_identified = False
         self._thin_state = None
         self.residual_w = None
         self.signal_w = None
+
+        # Whether a heat meter's line is held to the meter's own total over the last
+        # days (see BALANCE_DAYS), the steady-running pairs that total is built from,
+        # and what the last balance found.
+        self.heat_balance = bool(heat_balance)
+        self._balance_pairs = deque()
+        self._balance_previous = None
+        self._balance_run_since = None
+        self.cop_balance = None
 
         self._rows = deque(maxlen=SAMPLE_LIMIT)
         self._latest_timestamp = None
@@ -358,6 +579,16 @@ class ThermalCalibrator:
         """
         if not self._usable(sample):
             return False
+        if self.learn_draws:
+            self.draws.observe(sample["timestamp"])
+        if self.learn_capacity:
+            self._house_samples.append(sample)
+        if sample.get("power_w", 0.0) is None:
+            # Nobody knows whether the appliance ran: neither state, so neither a window
+            # nor a pair of the heat balance. The window goes on with the next reading.
+            return False
+        if self.heat_balance:
+            self._observe_balance(sample)
 
         closed = False
         if self._window and self._window_state_changed(self._window[-1], sample):
@@ -373,9 +604,98 @@ class ThermalCalibrator:
             if self._window_is_ready():
                 closed = self._close_window(keep_last=True)
 
+        if self.learn_draws and self._is_running_reading(sample.get("power_w", 0.0)):
+            # After the windows are judged, so a run that starts with this sample is
+            # not its own settling time.
+            self.draws.note_running(sample["timestamp"])
         if closed and refit:
             self.refit()
+        if refit and self._house_due(sample["timestamp"]):
+            closed = self.refit_house(sample["timestamp"]) or closed
         return closed
+
+    def _observe_balance(self, sample):
+        """
+        Add the pair this sample closes to the heat balance, when it belongs there:
+        both readings running, BALANCE_SETTLE_MINUTES into the run, no long gap, and a
+        counter that was not reset in between. A fall while running is a defrost and
+        counts, negative.
+        """
+        previous = self._balance_previous
+        self._balance_previous = sample
+        if not self._is_running_reading(sample.get("power_w", 0.0)):
+            self._balance_run_since = None
+            return
+        if previous is None or not self._is_running_reading(previous.get("power_w", 0.0)):
+            self._balance_run_since = sample["timestamp"]
+            return
+        gap_h = (sample["timestamp"] - previous["timestamp"]).total_seconds() / 3600.0
+        if gap_h <= 0 or gap_h * 60.0 > BALANCE_MAX_GAP_MINUTES:
+            # Nothing is known about the gap; the run counts as begun again.
+            self._balance_run_since = sample["timestamp"]
+            return
+        if self._balance_run_since is None:
+            self._balance_run_since = previous["timestamp"]
+        settled = (previous["timestamp"] - self._balance_run_since).total_seconds()
+        if settled < BALANCE_SETTLE_MINUTES * 60.0:
+            return
+        try:
+            delta_kwh = (
+                float(sample["heat_counter_kwh"]) - float(previous["heat_counter_kwh"])
+            )
+            power_w = 0.5 * (float(previous["power_w"]) + float(sample["power_w"]))
+            air = previous.get("cop_air_c")
+            air = float(previous["ambient_c"] if air is None else air)
+        except (KeyError, TypeError, ValueError):
+            return
+        if not all(math.isfinite(v) for v in (delta_kwh, power_w, air)):
+            return
+        if delta_kwh < -HEAT_COUNTER_RESET_KWH:
+            return
+        self._balance_pairs.append(
+            (sample["timestamp"], gap_h, delta_kwh, power_w * gap_h / 1000.0, air, power_w)
+        )
+        cutoff = sample["timestamp"] - timedelta(days=BALANCE_DAYS)
+        while self._balance_pairs and self._balance_pairs[0][0] < cutoff:
+            self._balance_pairs.popleft()
+
+    def _balance_factor(self, intercept, slope):
+        """
+        The factor that makes the COP line ``intercept + slope * air`` (at modulation
+        factor 1.0) reproduce the heat the meter counted over the balance pairs, and
+        the record of it in ``cop_balance``. 1.0 while too little is known.
+        """
+        self.cop_balance = None
+        if not self.heat_balance or not self._balance_pairs:
+            return 1.0
+        hours = heat = electricity = predicted = 0.0
+        for _, gap_h, heat_kwh, el_kwh, air, power_w in self._balance_pairs:
+            cop = max(0.5, intercept + slope * air) * self._factor_at(power_w)
+            hours += gap_h
+            heat += heat_kwh
+            electricity += el_kwh
+            predicted += el_kwh * cop
+        measured = heat / predicted if predicted > 0 else None
+        factor, reason = 1.0, None
+        if hours < BALANCE_MIN_HOURS or heat < BALANCE_MIN_HEAT_KWH:
+            reason = "too little steady running yet"
+        elif measured is None or not math.isfinite(measured) or measured <= 0:
+            reason = "no usable balance"
+        else:
+            factor = _clamp(measured, BALANCE_FACTOR_MIN, BALANCE_FACTOR_MAX)
+            reason = "applied" if factor == measured else "applied, limited"
+        self.cop_balance = {
+            "factor": round(factor, 3),
+            "measured_factor": round(measured, 3) if measured is not None else None,
+            "reason": reason,
+            "days": BALANCE_DAYS,
+            "hours": round(hours, 1),
+            "heat_kwh": round(heat, 1),
+            "electricity_kwh": round(electricity, 2),
+            "measured_cop": round(heat / electricity, 2) if electricity > 0 else None,
+            "line_cop": round(predicted / electricity, 2) if electricity > 0 else None,
+        }
+        return factor
 
     def _window_state_changed(self, previous, current):
         """Whether the appliance switched on or off between two samples.
@@ -405,7 +725,107 @@ class ThermalCalibrator:
         produced = len(self._rows) - rows_before
         if produced:
             self.refit()
+        if self.learn_capacity and self._house_samples:
+            self.refit_house(self._house_samples[-1]["timestamp"])
         return produced
+
+    # -- the house --------------------------------------------------------------------
+
+    def _house_prior(self):
+        """The configured house - the centre the fit is pulled towards."""
+        return {
+            "capacity_wh_per_k": WH_PER_M3_PER_K * self.volume_m3,
+            "loss_w_per_k": self.configured_loss_coefficient * self.surface_m2,
+            "solar_gain": self.solar_gain,
+            "internal_gain_w": 0.0,
+        }
+
+    def _house_due(self, now):
+        if not self.learn_capacity:
+            return False
+        if self._house_fitted_at is None:
+            return True
+        try:
+            hours = (now - self._house_fitted_at).total_seconds() / 3600.0
+        except (TypeError, AttributeError):
+            return True
+        return hours >= HOUSE_REFIT_INTERVAL_HOURS or hours < 0
+
+    def _cop_now(self, air_c):
+        """The COP at an air temperature, for slots the heat meter left unread."""
+        return cop_at(float(air_c), self.cop_nominal, self.air_coefficient)
+
+    def refit_house(self, now=None):
+        """
+        Try a new capacity, loss and free heat on the recorded samples.
+
+        Adopted only when it forecast the held-back days better than the set in use
+        (`house_fit.fit_house`); either way the attempt and its scores are kept for the
+        API. Returns True when a new set was adopted.
+        """
+        if not self.learn_capacity or self.volume_m3 <= 0 or self.surface_m2 <= 0:
+            return False
+        if now is None and self._house_samples:
+            now = self._house_samples[-1]["timestamp"]
+        self._house_fitted_at = now
+        prior = self._house_prior()
+        try:
+            result = house_fit.fit_house(
+                list(self._house_samples), prior,
+                current=self.house or prior, cop=self._cop_now,
+            )
+        except Exception:  # pylint: disable=broad-except
+            logger.warning("[LOADS] '%s': house fit failed - keeping the values in use",
+                           self.label, exc_info=True)
+            return False
+        if result is None:
+            return False
+        result["fitted_at"] = now.isoformat() if hasattr(now, "isoformat") else None
+        self.house_fit = result
+        if not result.get("accepted"):
+            log = logger.info if "holdout_rms_k" in result else logger.debug
+            log(
+                "[LOADS] '%s': house values kept (%s) - 12 h forecast error %s K "
+                "learned vs %s K in use",
+                self.label, result.get("reason"), result.get("holdout_rms_k"),
+                result.get("holdout_rms_in_use_k"),
+            )
+            return False
+        self.house = {key: float(result[key]) for key in HOUSE_KEYS}
+        logger.info(
+            "[LOADS] '%s': house learned - capacity %.1f kWh/K, loss %.0f W/K, "
+            "sun %.2f, own heat %.0f W; forecast error over the last two days "
+            "%.3f K (was %.3f K)",
+            self.label, self.house["capacity_wh_per_k"] / 1000.0,
+            self.house["loss_w_per_k"], self.house["solar_gain"],
+            self.house["internal_gain_w"], result.get("holdout_rms_k") or 0.0,
+            result.get("holdout_rms_in_use_k") or 0.0,
+        )
+        return True
+
+    def capacity_wh_per_k(self):
+        """Heat stored per kelvin: learned for a house that has, else configured."""
+        if self.house:
+            return self.house["capacity_wh_per_k"]
+        return WH_PER_M3_PER_K * self.volume_m3
+
+    def effective_loss_coefficient(self):
+        """The loss per square metre and kelvin the plan uses."""
+        if self.house and self.surface_m2 > 0:
+            return self.house["loss_w_per_k"] / self.surface_m2
+        return self.loss_coefficient
+
+    def effective_solar_gain(self):
+        """Thermal watts per watt of the irradiance proxy the plan uses."""
+        if self.house:
+            return self.house["solar_gain"]
+        return self.solar_gain
+
+    def internal_gain_w(self):
+        """Heat the store makes for itself, in watts. Only a learned house has any."""
+        if self.house:
+            return self.house["internal_gain_w"]
+        return 0.0
 
     # -- windowing ----------------------------------------------------------------------
 
@@ -483,10 +903,97 @@ class ThermalCalibrator:
         if row is None:
             return False
 
+        drawn = self._judge_draw(row)
+        if drawn:
+            # Not an equation of the losses: what made it fall is not in the model. Nor
+            # were the windows before it that only now add up to a draw with it.
+            for _ in range(min(drawn - 1, len(self._rows))):
+                self._rows.pop()
+            return False
+
         self._rows.append(row)
         if self._latest_timestamp is None or row["timestamp"] > self._latest_timestamp:
             self._latest_timestamp = row["timestamp"]
         return True
+
+    def _judge_draw(self, row):
+        """
+        How many of the latest windows, this one last, the draw habit judged a draw.
+
+        What this module contributes is what the window should have done at rest: the
+        losses out, and the sun in where a store may learn it. The losses are those of
+        the tank's own quiet hours once they are known. Until then they come from the
+        current estimate; one still inflated by draws hides part of a draw rather than
+        inventing one, so the estimate converges from the safe side.
+        """
+        if not self.learn_draws:
+            return 0
+        share = row["covered_share"]
+        cover = (1.0 - share) + share * self.cover_loss_factor
+        quiet = self._quiet_loss()
+        loss = self.loss_coefficient if quiet is None else quiet
+        loss_w = max(0.0, loss * self.surface_m2 * row["drive_k"] * cover)
+        expected_w = self.solar_gain * row.get("solar_w", 0.0) - loss_w
+        return self.draws.judge(
+            row, self._is_running_reading(row["power_w"]), expected_w,
+            capacity_wh_per_k=WH_PER_M3_PER_K * self.volume_m3,
+            closing_k=max(
+                RESOLUTION_MULTIPLE * self._resolution_k, self.min_window_change_k
+            ),
+            quiet_w=None if quiet is None else loss_w,
+        )
+
+    def _cooled_at_rest(self, row):
+        """Whether a window shows nothing but the tank cooling, well above its room."""
+        return (
+            row["drive_k"] >= REST_MIN_DRIVE_K and row["stored_w"] <= 0
+            and not self._is_running_reading(row["power_w"])
+        )
+
+    def _quiet_loss(self):
+        """
+        The loss coefficient of a tank's quiet hours, or None before a day at rest.
+
+        The median over the time at rest. Nobody draws water half of the day, so the
+        middle hour is one of insulation alone, whatever the draws did to the fit.
+        """
+        rates = sorted(
+            (-row["stored_w"] / (row["drive_k"] * self.surface_m2), row["span_hours"])
+            for row in self._rows if self._cooled_at_rest(row)
+        )
+        hours = sum(span for _, span in rates)
+        if hours < REST_MIN_HOURS:
+            return None
+        half = hours / 2.0
+        for rate, span in rates:
+            half -= span
+            if half <= 0:
+                return rate if rate > 0 else None
+        return None
+
+    def _loss_at_rest(self, weights):
+        """
+        What a tank loses at rest, its draws left out: W/(m2 K), or None before the idle
+        windows it cooled in add up to a day.
+
+        All heat lost over all kelvin hours, from the idle windows alone. In the joint fit
+        the heating windows had the larger say: a charge puts in kilowatts, its COP falls
+        as the tank warms, and the one term that grows with the tank's temperature is the
+        loss. A real 360 l tank came out at four times what it lost overnight.
+
+        A rise at rest is left out: that was heat nobody metered, not a loss below zero.
+        Draws too small to be told from cooling stay in, on the safe side.
+        """
+        hours = lost = kelvin_hours = 0.0
+        for row, weight in zip(self._rows, weights):
+            if not self._cooled_at_rest(row):
+                continue
+            hours += row["span_hours"]
+            lost -= weight * row["stored_w"] * row["span_hours"]
+            kelvin_hours += weight * row["drive_k"] * row["span_hours"]
+        if hours < REST_MIN_HOURS or kelvin_hours <= 0:
+            return None
+        return lost / (kelvin_hours * self.surface_m2)
 
     def _row_from(self, first, last, window):
         """
@@ -510,10 +1017,12 @@ class ThermalCalibrator:
             return None
 
         ambients, powers, covers, solars, counters = [], [], [], [], []
+        cop_airs = []
         heat_ends = (first.get("heat_counter_kwh"), last.get("heat_counter_kwh"))
         for sample in window:
             try:
                 ambients.append(_observed_ambient(sample))
+                cop_airs.append(_observed_cop_air(sample))
                 powers.append(float(sample.get("power_w", 0.0) or 0.0))
                 covers.append(1.0 if _was_covered(sample) else 0.0)
                 solars.append(max(0.0, float(sample.get("solar_w", 0.0) or 0.0)))
@@ -541,11 +1050,17 @@ class ThermalCalibrator:
             try:
                 delta_kwh = float(heat_ends[1]) - float(heat_ends[0])
             except (TypeError, ValueError):
-                delta_kwh = -1.0
-            # A counter that went backwards was reset; one that did not move while the
-            # compressor ran is a counter that updates too coarsely for this window.
-            # Neither is a COP of zero.
-            if delta_kwh > 0:
+                delta_kwh = None
+            # A counter that fell by more than a defrost can take was reset; one that
+            # did not move while the compressor ran updates too coarsely for this
+            # window. Neither is a COP of zero. A smaller fall is a defrost taking heat
+            # back, and is kept: dropping it left exactly the defrosts out of the COP.
+            # Only where the heat balance is on (a house, whose windows run for hours):
+            # the line is weighted by power, not duration, and a short negative window
+            # on a tank would count as much as an hour's charge.
+            floor = -HEAT_COUNTER_RESET_KWH if self.heat_balance else 0.0
+            if (delta_kwh is not None and math.isfinite(delta_kwh) and delta_kwh != 0
+                    and delta_kwh > floor):
                 heat_w = delta_kwh * 1000.0 / span
         return {
             "timestamp": last["timestamp"],
@@ -557,6 +1072,12 @@ class ThermalCalibrator:
             # above the old 50 W guess from reading as permanently running.
             "power_w": sum(powers) / len(powers) if running else 0.0,
             "ambient_c": ambient,
+            # Only where every sample had it: a window half on the tank's room and half
+            # on the outdoor air describes neither.
+            "cop_air_c": (
+                sum(cop_airs) / len(cop_airs)
+                if cop_airs and None not in cop_airs else None
+            ),
             "drive_k": (medium_last + medium_first) / 2.0 - ambient,
             # The share of the window the store spent covered, which is what splits the
             # loss between the two coefficients. Not the multiplier: feeding back a
@@ -589,7 +1110,7 @@ class ThermalCalibrator:
         on_rows = [row for row in rows if self._is_running_reading(row["power_w"])]
         span = 0.0
         if on_rows:
-            temps = [row["ambient_c"] for row in on_rows]
+            temps = [_cop_temperature(row) for row in on_rows]
             span = max(temps) - min(temps)
         self.slope_identified = span >= COP_FIT_MIN_SPAN_K
 
@@ -636,7 +1157,7 @@ class ThermalCalibrator:
             share = row["covered_share"]
             design.append((
                 row["power_w"],
-                row["ambient_c"] * row["power_w"],
+                _cop_temperature(row) * row["power_w"],
                 -drive * (1.0 - share),
                 -drive * share,
                 row.get("solar_w", 0.0),
@@ -686,6 +1207,11 @@ class ThermalCalibrator:
             held[0] = held[1] = True
         elif not self.learn_cop:
             held[0] = held[1] = True
+        at_rest = self._loss_at_rest(weights) if self.learn_draws else None
+        if at_rest is not None:
+            # Measured where nothing else happened, so the fit takes it as given too.
+            prior[2], prior[3] = at_rest, at_rest * self.configured_cover_loss_factor
+            held[2] = held[3] = True
         for col in range(UNKNOWNS):
             if scales[col] <= 0:
                 scales[col] = 1.0
@@ -709,17 +1235,26 @@ class ThermalCalibrator:
             pinned[2 if self._thin_state == "open" else 3] = True
         if not self.solar_identified:
             pinned[4] = True
-        for col in range(UNKNOWNS):
-            strength = ridge * 1e9 if pinned[col] else ridge
-            normal[col][col] += strength
-            rhs[col] += strength * prior_scaled[col]
 
-        solution = _solve(normal, rhs)
-        if solution is None:
+        def solve(pins):
+            system = [list(row) for row in normal]
+            right = list(rhs)
+            for col in range(UNKNOWNS):
+                strength = ridge * 1e9 if pins[col] else ridge
+                system[col][col] += strength
+                right[col] += strength * prior_scaled[col]
+            found = _solve(system, right)
+            return None if found is None else [
+                found[col] / scales[col] for col in range(UNKNOWNS)
+            ]
+
+        estimate, self.loss_identified = _settled_estimate(
+            solve, pinned, prior_scaled, (weights, design, targets), self.prove_loss
+        )
+        self.loss_identified = self.loss_identified or at_rest is not None
+        if estimate is None:
             logger.debug("[LOADS] calibration fit is singular - keeping the last estimate")
             return False
-
-        estimate = [solution[col] / scales[col] for col in range(UNKNOWNS)]
         self._apply(estimate, rows, weights, design, targets)
         if metered is not None:
             self.cop_source = "heat_meter"
@@ -733,15 +1268,18 @@ class ThermalCalibrator:
 
         Heat out over electricity in, per running window, regressed on the air
         temperature. The level is a direct measurement and needs no prior; the slope is
-        pulled towards the configured one with the same weight as in the main fit, and
-        held at it outright until the history spans a range of air temperatures - the
-        same rule the main fit applies. Fitted around the mean temperature of the
-        windows, so the two do not trade off against each other. On a real house the
+        held at the configured one outright until the history spans a range of air
+        temperatures - the same rule the main fit applies - and pulled towards it after
+        that by a weight that falls as the spread grows (`COP_SLOPE_PRIOR_WINDOWS`).
+        Fitted around the mean temperature of the windows, so the two do not trade off
+        against each other. On a real house the
         level settled within two days (4.1 at 7 C against 4.0 after a fortnight) while
         the slope needed the first cold spell.
         """
         pairs = [
-            (row["ambient_c"], row["heat_w"] / row["power_w"], row["power_w"] * weight)
+            (_cop_temperature(row),
+             row["heat_w"] / row["power_w"] / self._factor_at(row["power_w"]),
+             row["power_w"] * weight)
             for row, weight in zip(rows, weights)
             if row.get("heat_w") and row["power_w"] >= IDLE_POWER_W
         ]
@@ -759,9 +1297,33 @@ class ThermalCalibrator:
         if max(temps) - min(temps) >= COP_FIT_MIN_SPAN_K:
             s_tt = sum(weight * (t - mean_t) ** 2 for t, _, weight in pairs)
             s_tc = sum(weight * (t - mean_t) * (cop - mean_cop) for t, cop, weight in pairs)
-            ridge = RIDGE_SAMPLES * (s_tt / len(pairs))
+            # The prior as COP_SLOPE_PRIOR_WINDOWS average windows spread evenly over
+            # the reference range (variance span^2 / 12), so its say shrinks as the
+            # history's own spread grows rather than only as the windows pile up.
+            ridge = (
+                COP_SLOPE_PRIOR_WINDOWS
+                * (total / len(pairs))
+                * COP_SLOPE_REFERENCE_SPAN_K ** 2 / 12.0
+            )
             slope = (s_tc + ridge * prior[1]) / (s_tt + ridge) if s_tt > 0 else prior[1]
-        return mean_cop - slope * mean_t, slope
+        # Never falling (AIR_COEFFICIENT_MIN). Floored here, before the line is anchored,
+        # so it still passes through the windows' mean: the measured level stays where
+        # the meter put it and only the extrapolation goes flat.
+        slope = max(0.0, slope)
+        intercept = mean_cop - slope * mean_t
+        # Held to the meter's own total over the last days, defrosts and all.
+        factor = self._balance_factor(intercept, slope)
+        return intercept * factor, slope * factor
+
+    def _factor_at(self, power_w):
+        """The modulation factor at *power_w*, 1.0 without a curve or on a bad value."""
+        if self.cop_factor is None:
+            return 1.0
+        try:
+            factor = float(self.cop_factor(power_w))
+        except (TypeError, ValueError, ZeroDivisionError):
+            return 1.0
+        return factor if math.isfinite(factor) and factor > 0 else 1.0
 
     def _prior(self):
         """The configured values, as (a, b, k_open, k_covered)."""
@@ -797,7 +1359,7 @@ class ThermalCalibrator:
         )
         air_coefficient = _clamp(
             slope / nominal if nominal > 0 else 0.0,
-            -AIR_COEFFICIENT_LIMIT, AIR_COEFFICIENT_LIMIT,
+            AIR_COEFFICIENT_MIN, AIR_COEFFICIENT_LIMIT,
         )
 
         self.loss_coefficient = loss
@@ -821,24 +1383,14 @@ class ThermalCalibrator:
         pool that pinned the reported confidence near 0.4 whatever the data did, which
         read as a calibration that had stopped learning.
         """
-        theta = self._theta()
-        total_weight = sum(weights)
-        if total_weight <= 0:
-            return None
-        error = 0.0
-        for i, weight in enumerate(weights):
-            predicted = sum(design[i][col] * theta[col] for col in range(UNKNOWNS))
-            error += weight * (targets[i] - predicted) ** 2
-        return round(math.sqrt(error / total_weight), 1)
+        error = _rms_error(self._theta(), weights, design, targets)
+        return None if error is None else round(error, 1)
 
     @staticmethod
     def _signal(weights, targets):
         """Weighted RMS of what the model is trying to explain, in watts."""
-        total_weight = sum(weights)
-        if total_weight <= 0:
-            return None
-        energy = sum(w * targets[i] ** 2 for i, w in enumerate(weights))
-        return round(math.sqrt(energy / total_weight), 1)
+        signal = _rms(weights, targets)
+        return None if signal is None else round(signal, 1)
 
     def _theta(self):
         """The current estimate as (a, b, k_open, k_covered)."""
@@ -920,13 +1472,30 @@ class ThermalCalibrator:
             "slope_identified": self.slope_identified,
             "cover_identified": self.cover_identified,
             "solar_identified": self.solar_identified,
+            "loss_identified": self.loss_identified,
             # Whether this store may learn the sun at all, so the overlay can say
             # nothing about it for one that never will, rather than "not yet".
             "learn_solar": self.learn_solar,
+            # When hot water is drawn, for a store with a tap; None for one without.
+            "draws": self.draws.state() if self.learn_draws else None,
             "residual_w": self.residual_w,
             "signal_w": self.signal_w,
             "fit_quality": self.fit_quality(),
             "cop_source": self.cop_source,
+            **({"cop_balance": self.cop_balance} if self.heat_balance else {}),
+            **(self._house_state() if self.learn_capacity else {}),
+        }
+
+    def _house_state(self):
+        """What the house fit adds: the values in use, where they came from, the try."""
+        return {
+            "capacity_wh_per_k": round(self.capacity_wh_per_k(), 1),
+            "capacity_source": "house_fit" if self.house else "configured",
+            "effective_loss_coefficient": round(self.effective_loss_coefficient(), 4),
+            "effective_solar_gain": round(self.effective_solar_gain(), 4),
+            "internal_gain_w": round(self.internal_gain_w(), 1),
+            "house": dict(self.house) if self.house else None,
+            "house_fit": dict(self.house_fit) if self.house_fit else None,
         }
 
     def restore(self, state):
@@ -952,12 +1521,28 @@ class ThermalCalibrator:
             self.solar_gain = float(solar)
         air = state.get("air_coefficient")
         if cop_restorable and isinstance(air, (int, float)):
+            # A falling slope persisted by an older build is floored on the way in; the
+            # history replayed straight after restore refits it properly.
             self.air_coefficient = _clamp(
-                float(air), -AIR_COEFFICIENT_LIMIT, AIR_COEFFICIENT_LIMIT
+                float(air), AIR_COEFFICIENT_MIN, AIR_COEFFICIENT_LIMIT
             )
         self._restored_loss_samples = max(0, int(state.get("loss_samples", 0) or 0))
         self._restored_cop_samples = max(0, int(state.get("cop_samples", 0) or 0))
         self.slope_identified = bool(state.get("slope_identified", False))
+        # A state saved before the flag existed held a fitted loss whenever it held a
+        # loss other than the configured one.
+        self.loss_identified = bool(state.get(
+            "loss_identified",
+            not math.isclose(self.loss_coefficient, self.configured_loss_coefficient),
+        ))
         restored = state.get("confidence")
         if isinstance(restored, (int, float)):
             self._restored_confidence = _clamp(float(restored), 0.0, 1.0)
+        house = state.get("house")
+        if (self.learn_capacity and isinstance(house, dict)
+                and self.volume_m3 > 0 and self.surface_m2 > 0
+                and house_fit.plausible(house, self._house_prior())):
+            self.house = {key: float(house.get(key, 0.0) or 0.0) for key in HOUSE_KEYS}
+        last = state.get("house_fit")
+        if self.learn_capacity and isinstance(last, dict):
+            self.house_fit = dict(last)

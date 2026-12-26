@@ -366,6 +366,20 @@ def test_a_priced_start_is_still_taken_when_it_pays():
     assert "#" not in shape[6:14], shape
 
 
+def test_the_last_step_of_a_run_is_worth_no_more_than_the_demand():
+    """
+    2.5 kWh in steps of 1 kWh: the third step is worth half of one, so it is taken where
+    it costs less than that and left where it does not.
+    """
+    def placed(price):
+        load = _load(demand_wh=2500.0, max_power_w=1000.0, value_eur_per_wh=0.0004,
+                     power_w=[1000.0] * T, start_cost_eur=0.001)
+        return sum(_placed(_optimizer([load], prices=[price] * T, battery=False).solve()))
+
+    assert placed(0.0001) == pytest.approx(3000.0, abs=1.0)
+    assert placed(0.0003) == pytest.approx(2000.0, abs=1.0)
+
+
 def test_a_short_stop_between_two_runs_is_not_allowed():
     """The minimum runtime bounds the runs; this bounds the rests between them."""
     prices = [CHEAP] * T
@@ -967,3 +981,190 @@ def test_a_store_that_leaks_faster_than_it_holds_stays_a_store():
     # given - never below the air, never anywhere near the model's own -50..150 rails.
     assert min(temps) >= 5.0 - 0.01
     assert max(temps) <= 35.0
+
+
+# --- a heat pump whose power its controller decides -----------------------------------------
+
+from src.interfaces.optimization_backends.local_evopt.optimizer import (  # noqa: E402
+    PowerCurveConfig,
+)
+
+# Fitted on a Bosch CS6800iAW: W at 0 C air with the house at 21 C, W per K
+# of air, W per K of house above 21 C.
+MEASURED_FACTORS = [(380, 1.0), (800, 1.0), (1200, 0.93), (1500, 0.81), (1700, 0.74),
+                    (2250, 0.60)]
+
+
+def _curve(ambient=5.0, factors=None):
+    return PowerCurveConfig(
+        base_w=[1810.0 - 109.0 * ambient] * T, store_w_per_k=-880.0, ref_c=21.0,
+        min_w=380.0, max_w=2250.0, cop_factor=list(factors or []),
+    )
+
+
+def _on_curve(t0=21.0, curve=None, guess=None, **kwargs):
+    curve = curve or _curve()
+    powers = list(guess) if guess is not None else [curve.power(t, t0) for t in range(T)]
+    kwargs.setdefault("min_runtime_slots", 2)
+    return _house(t0=t0, power=curve.max_w, power_w=powers, power_curve=curve, **kwargs)
+
+
+def _running(result):
+    return [energy for energy in _placed(result, "house") if energy > 1e-6]
+
+
+def _power(result, load_id="house"):
+    for entry in result["managed_loads"]:
+        if entry["id"] == load_id:
+            return entry["power"]
+    raise AssertionError(f"no power returned for {load_id}")
+
+
+def test_it_runs_on_or_off_at_the_power_each_slot_gives():
+    """No power of the solver's choosing: a slot is off, or on at its own power."""
+    powers = [1500.0] * 12 + [600.0] * 12
+    load = _house(t0=21.0, power=2250.0, power_w=powers, min_runtime_slots=2)
+    result = _optimizer([load], battery=False).solve()
+    assert result["status"] == "Optimal"
+    placed = _placed(result, "house")  # hourly slots: Wh equals W
+    assert _running(result)
+    for t, energy in enumerate(placed):
+        assert energy < 1e-6 or energy == pytest.approx(powers[t], abs=1e-3), t
+
+
+def test_a_slot_power_never_exceeds_the_rating():
+    load = _house(power=900.0, power_w=[5000.0] * T)
+    assert load.power_at(3) == 900.0
+    assert _house(power=900.0).power_at(3) == 900.0
+
+
+def _mismatch(result, curve, t0):
+    """How far a running slot's power is from the curve at its planned temperature."""
+    temps, powers, placed = _temperature(result), _power(result), _placed(result, "house")
+    return max(
+        abs(powers[t] - curve.power(t, t0 if t == 0 else temps[t - 1]))
+        for t, energy in enumerate(placed) if energy > 1e-6
+    )
+
+
+def _relaxed_guess(curve, t0, target=21.5, hours=6.0):
+    """The model's first guess: the house settling from where it is back to target."""
+    import math
+    return [curve.power(t, target + (t0 - target) * math.exp(-t / hours)) for t in range(T)]
+
+
+def test_the_power_follows_the_temperature_the_plan_makes():
+    """
+    From the model's guess the solver works each running slot's power out again from
+    the temperature it plans, and lands inside the pump's own wander of it.
+    """
+    curve = _curve()
+    opt = _optimizer([_on_curve(t0=20.8, guess=_relaxed_guess(curve, 20.8))], battery=False)
+    result = opt.solve()
+    assert result["status"] == "Optimal"
+    assert _mismatch(result, curve, 20.8) <= 150.0
+
+
+def test_a_bad_guess_is_corrected_by_the_rounds():
+    curve = _curve()
+    guess = [380.0] * T  # the minimum everywhere: off by up to 1.4 kW
+    no_rounds = _optimizer([_on_curve(t0=20.8, guess=guess)], battery=False)
+    no_rounds.POWER_CURVE_ROUNDS = 0
+    before = _mismatch(no_rounds.solve(), curve, 20.8)
+    opt = _optimizer([_on_curve(t0=20.8, guess=guess)], battery=False)
+    after = _mismatch(opt.solve(), curve, 20.8)
+    assert opt.power_curve_rounds >= 1
+    assert before > 1000 and after < 0.4 * before
+
+
+def test_the_warmer_the_house_the_less_it_draws_through_a_run():
+    opt = _optimizer([_on_curve(t0=20.6)], battery=False)
+    result = opt.solve()
+    placed, powers = _placed(result, "house"), _power(result)
+    first_run = []
+    for t, energy in enumerate(placed):
+        if energy > 1e-6:
+            first_run.append(powers[t])
+        elif first_run:
+            break
+    assert len(first_run) >= 2
+    assert first_run[-1] < first_run[0]
+
+
+def test_the_house_warms_by_the_cop_at_the_power_it_runs_at():
+    """Flat out the modulation factor is 0.6: the store feels 0.6 of the COP."""
+    curve = _curve(ambient=-5.0, factors=MEASURED_FACTORS)  # 2355 W raw: held at 2250
+    opt = _optimizer([_on_curve(t0=20.0, curve=curve, min_runtime_slots=1)], battery=False)
+    result = opt.solve()
+    placed, temps = _placed(result, "house"), _temperature(result)
+    assert placed[0] == pytest.approx(2250.0, abs=1e-3)
+    loss = HOUSE_H * 1.0
+    expected = ((HOUSE_C - loss) * 20.0 + 3.5 * 0.6 * 2250.0 + loss * 5.0) / HOUSE_C
+    assert temps[0] == pytest.approx(expected, abs=1e-6)
+
+
+def test_the_rounds_leave_the_callers_config_alone():
+    load = _on_curve(t0=20.8, guess=[380.0] * T)
+    opt = _optimizer([load], battery=False)
+    opt.solve()
+    assert load.power_w == [380.0] * T
+    assert opt.managed_loads[0] is not load
+
+
+def test_without_a_curve_the_load_still_runs_at_its_rated_power_only():
+    load = _house(t0=21.0, power=900.0, min_runtime_slots=2)
+    result = _optimizer([load], battery=False).solve()
+    assert all(abs(energy - 900.0) < 1e-3 for energy in _running(result))
+    assert set(_power(result)) == {900.0}
+
+# --- leftover heat and leftover charge on one footing ---------------------------------------
+
+
+def _two_stores(terminal=None, t0=20.7):
+    """A house beside a full battery, the night cheaper than the day."""
+    prices = [0.00040] * 12 + [0.00050] * 12
+    store = ThermalStoreConfig(
+        capacity_wh_per_k=HOUSE_C, loss_w_per_k=[HOUSE_H] * T, ambient_c=[8.0] * T,
+        cop=[3.5] * T, gain_wh=[0.0] * T, t_initial=t0, t_min=20.5, t_max=22.0,
+        t_target=21.0, terminal_eur_per_k=terminal,
+    )
+    load = ManagedLoadConfig(id="house", demand_wh=0.0, value_eur_per_wh=0.0,
+                             max_power_w=900.0, min_runtime_slots=1, store=store)
+    opt = _optimizer([load], prices=prices)
+    # What the battery default would value its charge at: the cheapest price ahead.
+    opt.batteries[0].p_a = 0.00040
+    opt.batteries[0].s_initial = 9000
+    return opt
+
+
+def _battery_left(opt):
+    return pulp.value(opt.variables['s'][0][-1])
+
+
+def test_leftover_heat_is_valued_like_leftover_charge():
+    opt = _two_stores()
+    terminal, _ = opt._store_values(opt.managed_loads[0])  # pylint: disable=protected-access
+    assert terminal == pytest.approx(HOUSE_C * 0.00040 / 3.5)
+
+
+def test_the_battery_is_not_emptied_into_the_house():
+    """Valued at the horizon's average, heat out-bid charge, and the plan drained one
+    store into the other in the dearest hours. On one footing there is no such trade."""
+    mean_price = (0.00040 + 0.00050) / 2
+    old = _two_stores(terminal=HOUSE_C * mean_price / 3.5)
+    old_result = old.solve()
+    new = _two_stores()
+    new_result = new.solve()
+    assert new_result["status"] == old_result["status"] == "Optimal"
+
+    assert _temperature(old_result)[-1] == pytest.approx(21.0, abs=0.05)
+    assert _temperature(new_result)[-1] < 20.8, "no heat banked for after the horizon"
+    assert min(_temperature(new_result)) >= 20.5 - 1e-6, "comfort still holds"
+    assert _battery_left(new) > _battery_left(old) + 500
+
+
+def test_without_a_battery_the_cheapest_price_ahead_values_the_heat():
+    prices = [0.00040] * 12 + [0.00050] * 12
+    opt = _optimizer([_house()], prices=prices, battery=False)
+    terminal, _ = opt._store_values(opt.managed_loads[0])  # pylint: disable=protected-access
+    assert terminal == pytest.approx(HOUSE_C * 0.00040 / 3.5)

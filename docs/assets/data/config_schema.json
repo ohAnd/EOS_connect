@@ -3970,6 +3970,186 @@
       "display_group": "Temperature"
     },
     {
+      "key": "managed_loads.cop_air_sensor",
+      "type": "sensor",
+      "default": "",
+      "section": "managed_loads",
+      "level": "expert",
+      "description": "Outdoor air the heat pump draws its heat from, where that is not the store's surroundings - a hot water tank indoors heated by an air-source heat pump. The efficiency (COP) then follows the outdoor forecast, matched to this sensor hour by hour, while the losses still go to the surroundings. Leave empty where it is the same air (pool, house)",
+      "labels": [
+        "restart_required"
+      ],
+      "help_url": "config-managed-loads.html#managed-loads-cop-air",
+      "validation": {},
+      "depends_on": {
+        "type": [
+          "pool_heatpump",
+          "sauna",
+          "hot_water_tank",
+          "buffer_tank",
+          "space_heating"
+        ]
+      },
+      "hot_reload": false,
+      "display_group": "Temperature"
+    },
+    {
+      "key": "managed_loads.circuit_sensor",
+      "type": "sensor",
+      "default": "",
+      "section": "managed_loads",
+      "level": "expert",
+      "description": "Entity/item reporting whether the heat pump's own controller has the circuit switched on - e.g. its operating state, which reads 'off' in the summer shutdown. While it reads one of the off states nothing is planned or released, and the reason says so. Unavailable readings keep the last state for 30 minutes. Leave empty to ignore",
+      "labels": [
+        "restart_required"
+      ],
+      "help_url": "config-managed-loads.html#managed-loads-circuit",
+      "validation": {},
+      "depends_on": {
+        "type": [
+          "pool_heatpump",
+          "sauna",
+          "hot_water_tank",
+          "buffer_tank",
+          "space_heating"
+        ]
+      },
+      "hot_reload": false,
+      "display_group": "Temperature"
+    },
+    {
+      "key": "managed_loads.circuit_off_states",
+      "type": "str",
+      "default": "off",
+      "section": "managed_loads",
+      "level": "expert",
+      "description": "Comma-separated states of the circuit sensor that mean 'switched off' (case does not matter)",
+      "labels": [],
+      "help_url": "config-managed-loads.html#managed-loads-circuit",
+      "validation": {},
+      "depends_on": {
+        "type": [
+          "pool_heatpump",
+          "sauna",
+          "hot_water_tank",
+          "buffer_tank",
+          "space_heating"
+        ]
+      },
+      "hot_reload": true,
+      "display_group": "Temperature"
+    },
+    {
+      "key": "managed_loads.detect_controller_stop",
+      "type": "bool",
+      "default": false,
+      "section": "managed_loads",
+      "level": "expert",
+      "description": "Notice when the heat pump's own controller stops a run EOS has released - the power meter reads nothing for minutes while no group partner has the compressor (e.g. the flow got too hot at the lowest speed). The load then counts as stopped: the next plan weighs a restart as a start against a pause, and a pause blocks the release so the controller cannot start it again by itself. Needs the power sensor; the flow, target, return and compressor sensors, where set, must be readable for a stop to count. Never starts anything",
+      "labels": [],
+      "help_url": "config-managed-loads.html#managed-loads-circuit",
+      "validation": {},
+      "depends_on": {
+        "type": [
+          "pool_heatpump",
+          "sauna",
+          "hot_water_tank",
+          "buffer_tank",
+          "space_heating"
+        ]
+      },
+      "hot_reload": true,
+      "display_group": "Temperature"
+    },
+    {
+      "key": "managed_loads.flow_temp_sensor",
+      "type": "sensor",
+      "default": "",
+      "section": "managed_loads",
+      "level": "expert",
+      "description": "Flow temperature of the heat pump's circuit. Recorded with each controller stop and in the decision journal, so they say why it stopped; while it cannot be read no stop is judged (a bus outage, not a stop). Leave empty to ignore",
+      "labels": [],
+      "help_url": "config-managed-loads.html#managed-loads-circuit",
+      "validation": {},
+      "depends_on": {
+        "type": [
+          "pool_heatpump",
+          "sauna",
+          "hot_water_tank",
+          "buffer_tank",
+          "space_heating"
+        ]
+      },
+      "hot_reload": true,
+      "display_group": "Temperature"
+    },
+    {
+      "key": "managed_loads.flow_target_sensor",
+      "type": "sensor",
+      "default": "",
+      "section": "managed_loads",
+      "level": "expert",
+      "description": "The flow temperature the controller aims for (its heating curve). Recorded like the flow temperature; a stop with the flow at least 1 K above it is named 'flow above target'. Leave empty to ignore",
+      "labels": [],
+      "help_url": "config-managed-loads.html#managed-loads-circuit",
+      "validation": {},
+      "depends_on": {
+        "type": [
+          "pool_heatpump",
+          "sauna",
+          "hot_water_tank",
+          "buffer_tank",
+          "space_heating"
+        ]
+      },
+      "hot_reload": true,
+      "display_group": "Temperature"
+    },
+    {
+      "key": "managed_loads.return_temp_sensor",
+      "type": "sensor",
+      "default": "",
+      "section": "managed_loads",
+      "level": "expert",
+      "description": "Return temperature of the heat pump's circuit. Recorded like the flow temperature. Leave empty to ignore",
+      "labels": [],
+      "help_url": "config-managed-loads.html#managed-loads-circuit",
+      "validation": {},
+      "depends_on": {
+        "type": [
+          "pool_heatpump",
+          "sauna",
+          "hot_water_tank",
+          "buffer_tank",
+          "space_heating"
+        ]
+      },
+      "hot_reload": true,
+      "display_group": "Temperature"
+    },
+    {
+      "key": "managed_loads.compressor_sensor",
+      "type": "sensor",
+      "default": "",
+      "section": "managed_loads",
+      "level": "expert",
+      "description": "Whether the heat pump's compressor runs (on/off), for the controller stop detection: 'on' is a running machine whatever the power meter reads, and while it (or the flow, target or return sensor) cannot be read no stop is judged - a bus outage is not a stop. Leave empty to go by the power meter",
+      "labels": [],
+      "help_url": "config-managed-loads.html#managed-loads-circuit",
+      "validation": {},
+      "depends_on": {
+        "type": [
+          "pool_heatpump",
+          "sauna",
+          "hot_water_tank",
+          "buffer_tank",
+          "space_heating"
+        ]
+      },
+      "hot_reload": true,
+      "display_group": "Temperature"
+    },
+    {
       "key": "managed_loads.volume_m3",
       "type": "float",
       "default": 30.0,
@@ -4068,6 +4248,105 @@
       "display_group": "Physical"
     },
     {
+      "key": "managed_loads.min_power_w",
+      "type": "float",
+      "default": 0,
+      "section": "managed_loads",
+      "level": "expert",
+      "description": "For a modulating appliance such as an inverter heat pump: the least it draws while running, in watts. Rated power is then the most it draws. Its own controller picks the power in between, so the plan only switches it on or off and counts each slot at the Power Curve's figure - published as Planned Power. 0 = it runs at rated power only",
+      "labels": [
+        "restart_required"
+      ],
+      "help_url": "config-managed-loads.html#managed-loads-modulation",
+      "validation": {
+        "min": 0,
+        "max": 100000
+      },
+      "depends_on": {
+        "type": [
+          "pool_heatpump",
+          "sauna",
+          "hot_water_tank",
+          "buffer_tank",
+          "space_heating"
+        ]
+      },
+      "hot_reload": false,
+      "display_group": "Physical"
+    },
+    {
+      "key": "managed_loads.power_curve",
+      "type": "str",
+      "default": "",
+      "section": "managed_loads",
+      "level": "expert",
+      "description": "What a modulating heat pump draws while running, as 'name:value' terms of P = base + air * T_air + store * (T_store - ref), held between Minimum and Rated Power - e.g. 'base:1810, air:-109, store:-880, ref:21' (W at 0 C outside with the house at 21 C; 109 W more per kelvin colder; 880 W less per kelvin warmer inside). The starting point: with Power Curve Learning the recorded runs refine it. Empty with a minimum power = start at rated power and learn",
+      "labels": [
+        "restart_required"
+      ],
+      "help_url": "config-managed-loads.html#managed-loads-modulation",
+      "validation": {},
+      "depends_on": {
+        "type": [
+          "pool_heatpump",
+          "sauna",
+          "hot_water_tank",
+          "buffer_tank",
+          "space_heating"
+        ]
+      },
+      "hot_reload": false,
+      "display_group": "Physical"
+    },
+    {
+      "key": "managed_loads.power_curve_learning",
+      "type": "bool",
+      "default": true,
+      "section": "managed_loads",
+      "level": "expert",
+      "description": "Refine the Power Curve from the power sensor: every settled running sample (metered power, air and store temperature) of the last two weeks, with the configured curve counting as a dozen measurements spread across the weather. Off = use the configured curve as it is",
+      "labels": [
+        "restart_required"
+      ],
+      "help_url": "config-managed-loads.html#managed-loads-modulation",
+      "validation": {},
+      "depends_on": {
+        "type": [
+          "pool_heatpump",
+          "sauna",
+          "hot_water_tank",
+          "buffer_tank",
+          "space_heating"
+        ]
+      },
+      "hot_reload": false,
+      "display_group": "Physical"
+    },
+    {
+      "key": "managed_loads.modulation_cop",
+      "type": "str",
+      "default": "",
+      "section": "managed_loads",
+      "level": "expert",
+      "description": "How the efficiency changes with the power drawn, as 'W:factor' points on the COP the model works out from the air temperature - e.g. '400:1.0, 800:1.0, 1200:0.93, 1500:0.81, 1700:0.74'. Linear in between, flat below. Each slot's COP is scaled by the factor at the power the Power Curve gives it. Empty = the same COP at every power",
+      "labels": [
+        "restart_required"
+      ],
+      "help_url": "config-managed-loads.html#managed-loads-modulation",
+      "validation": {},
+      "depends_on": {
+        "type": [
+          "pool_heatpump",
+          "sauna",
+          "hot_water_tank",
+          "buffer_tank",
+          "space_heating"
+        ]
+      },
+      "hot_reload": false,
+      "display_group": "Physical"
+    },
+    {
       "key": "managed_loads.standby_threshold_w",
       "type": "float",
       "default": 0,
@@ -4125,13 +4404,13 @@
       "default": 0.03,
       "section": "managed_loads",
       "level": "expert",
-      "description": "How much the COP changes per kelvin of ambient temperature, as a fraction of the nominal value. Refined automatically",
+      "description": "How much the COP rises per kelvin of warmer ambient air, as a fraction of the nominal value - never negative. Refined automatically",
       "labels": [
         "restart_required"
       ],
       "help_url": "config-managed-loads.html#managed-loads-calibration",
       "validation": {
-        "min": -0.06,
+        "min": 0.0,
         "max": 0.06
       },
       "depends_on": {
@@ -4294,6 +4573,29 @@
       "display_group": "Operation"
     },
     {
+      "key": "managed_loads.stops_on_handover",
+      "type": "bool",
+      "default": false,
+      "section": "managed_loads",
+      "level": "expert",
+      "description": "With an exclusive group: the heat pump's own controller stops the compressor when this load is done and the group partner takes over (a Bosch heat pump after a hot water charge). The partner's run that follows is then planned as a start with its wear and start loss, so the plan prefers to put this load at the end of the partner's run. Off = going over to the partner is no start",
+      "labels": [],
+      "help_url": "config-managed-loads.html#managed-loads-exclusive",
+      "validation": {},
+      "depends_on": {
+        "type": [
+          "pool_heatpump",
+          "sauna",
+          "hot_water_tank",
+          "buffer_tank",
+          "space_heating",
+          "external_contingent"
+        ]
+      },
+      "hot_reload": true,
+      "display_group": "Operation"
+    },
+    {
       "key": "managed_loads.efficiency_source",
       "type": "select",
       "default": "off",
@@ -4389,6 +4691,58 @@
       "validation": {
         "min": 0,
         "max": 720
+      },
+      "depends_on": {
+        "type": [
+          "pool_heatpump",
+          "sauna",
+          "hot_water_tank",
+          "buffer_tank",
+          "space_heating",
+          "external_contingent"
+        ]
+      },
+      "hot_reload": true,
+      "display_group": "Operation"
+    },
+    {
+      "key": "managed_loads.start_wear_ct",
+      "type": "float",
+      "default": 0,
+      "section": "managed_loads",
+      "level": "expert",
+      "description": "What one start costs in wear, in ct (0 = not priced). The built-in optimizer then splits a run only where the pause saves more than a start costs, and counts the wear in the plan's cost. Setting this or the start loss replaces the small built-in tie-breaker",
+      "labels": [],
+      "help_url": "config-managed-loads.html#managed-loads-start-cost",
+      "validation": {
+        "min": 0,
+        "max": 500
+      },
+      "depends_on": {
+        "type": [
+          "pool_heatpump",
+          "sauna",
+          "hot_water_tank",
+          "buffer_tank",
+          "space_heating",
+          "external_contingent"
+        ]
+      },
+      "hot_reload": true,
+      "display_group": "Operation"
+    },
+    {
+      "key": "managed_loads.start_loss_kwh",
+      "type": "float",
+      "default": 0,
+      "section": "managed_loads",
+      "level": "expert",
+      "description": "Electricity one start draws without delivering anything, in kWh (0 = none) - compressor and circuit coming up to temperature. The built-in optimizer buys it in the slot the run begins, at that slot's price, from the battery or from surplus PV",
+      "labels": [],
+      "help_url": "config-managed-loads.html#managed-loads-start-cost",
+      "validation": {
+        "min": 0,
+        "max": 10
       },
       "depends_on": {
         "type": [
@@ -4513,7 +4867,7 @@
       "default": 0,
       "section": "managed_loads",
       "level": "expert",
-      "description": "Never pay more than this per kWh for this load's energy, in ct/kWh (0 = no limit). With the built-in optimizer the load is scheduled against this figure directly, so it runs whenever the energy actually costs less; with an external optimizer it is a simpler rule that skips any hour above it. Ignored when frost protection is active",
+      "description": "Never pay more than this per kWh for this load's energy, in ct/kWh (0 = no limit). With the built-in optimizer the load is scheduled against this figure directly, so it runs whenever the energy actually costs less; with an external optimizer it is a simpler rule that skips any hour above it. Ignored when frost protection is active and for the charge a soft limit calls for",
       "labels": [],
       "help_url": "config-managed-loads.html#managed-loads-price-limit",
       "validation": {
@@ -4564,12 +4918,130 @@
       "default": 4.0,
       "section": "managed_loads",
       "level": "standard",
-      "description": "Run immediately regardless of price when the medium falls to this temperature",
+      "description": "Hard limit: run immediately regardless of price, window and season when the medium falls to this temperature",
       "labels": [],
       "help_url": "config-managed-loads.html#managed-loads-operation",
       "validation": {
         "min": -20,
-        "max": 40
+        "max": 60
+      },
+      "depends_on": {
+        "type": [
+          "pool_heatpump",
+          "sauna",
+          "hot_water_tank",
+          "buffer_tank",
+          "space_heating"
+        ]
+      },
+      "hot_reload": true,
+      "display_group": "Operation"
+    },
+    {
+      "key": "managed_loads.soft_limit_temp_c",
+      "type": "float",
+      "default": 0,
+      "section": "managed_loads",
+      "level": "standard",
+      "description": "Soft limit (0 = off): below this temperature one charge back to target is planned in the next allowed window whatever the price limit says - in its cheapest slots. A hot water tank at 42 C on a dear day, for instance",
+      "labels": [],
+      "help_url": "config-managed-loads.html#managed-loads-operation",
+      "validation": {
+        "min": 0,
+        "max": 90
+      },
+      "depends_on": {
+        "type": [
+          "pool_heatpump",
+          "sauna",
+          "hot_water_tank",
+          "buffer_tank",
+          "space_heating"
+        ]
+      },
+      "hot_reload": true,
+      "display_group": "Operation"
+    },
+    {
+      "key": "managed_loads.pv_boost_temp_c",
+      "type": "float",
+      "default": 0,
+      "section": "managed_loads",
+      "level": "standard",
+      "description": "PV boost (0 = off): up to this temperature, above the target, the store takes energy that is nearly free - PV that would otherwise be exported once the battery is full, or a negative tariff - and never bought energy. Inside the deadband it may start for that alone; the release then says 'pv boost'. Built-in optimizer only, store planned by energy",
+      "labels": [],
+      "help_url": "config-managed-loads.html#managed-loads-operation",
+      "validation": {
+        "min": 0,
+        "max": 90
+      },
+      "depends_on": {
+        "type": [
+          "pool_heatpump",
+          "sauna",
+          "hot_water_tank",
+          "buffer_tank",
+          "space_heating"
+        ]
+      },
+      "hot_reload": true,
+      "display_group": "Operation"
+    },
+    {
+      "key": "managed_loads.plan_next_charge",
+      "type": "bool",
+      "default": false,
+      "section": "managed_loads",
+      "level": "expert",
+      "description": "Hot water tank planned by energy: plan one charge at a time, from the slot the tank will be below target minus deadband - where the heat pump's own controller starts one - until its limits are due. The tank is followed there by its heat loss and learned draws, from about two days of samples on. Off = the energy of the whole horizon, placed by price",
+      "labels": [],
+      "help_url": "config-managed-loads.html#managed-loads-draws",
+      "validation": {},
+      "depends_on": {
+        "type": [
+          "hot_water_tank"
+        ]
+      },
+      "hot_reload": true,
+      "display_group": "Operation"
+    },
+    {
+      "key": "managed_loads.soft_limit_hours",
+      "type": "float",
+      "default": 0,
+      "section": "managed_loads",
+      "level": "expert",
+      "description": "Hours from now within which a soft-limit charge has to be done (0 = by the end of the next allowed window). Never shorter than the charge itself from the window's start",
+      "labels": [],
+      "help_url": "config-managed-loads.html#managed-loads-operation",
+      "validation": {
+        "min": 0,
+        "max": 48
+      },
+      "depends_on": {
+        "type": [
+          "pool_heatpump",
+          "sauna",
+          "hot_water_tank",
+          "buffer_tank",
+          "space_heating"
+        ]
+      },
+      "hot_reload": true,
+      "display_group": "Operation"
+    },
+    {
+      "key": "managed_loads.limit_hysteresis_k",
+      "type": "float",
+      "default": 0.3,
+      "section": "managed_loads",
+      "level": "expert",
+      "description": "Hysteresis of the soft and hard limit, in K: once under a limit the store counts as under it until it reads this much above, so a tank hovering on the limit keeps its planned charge",
+      "labels": [],
+      "help_url": "config-managed-loads.html#managed-loads-operation",
+      "validation": {
+        "min": 0,
+        "max": 5
       },
       "depends_on": {
         "type": [
@@ -4809,6 +5281,147 @@
       },
       "hot_reload": true,
       "display_group": "Profile source"
+    },
+    {
+      "key": "managed_loads.on_release",
+      "type": "json",
+      "default": [],
+      "section": "managed_loads",
+      "level": "standard",
+      "description": "Array of Home Assistant service calls to run when the load is released, so no automation is needed for it. {{ power }} is the planned power in W, {{ setpoint }} the value the setpoint steps give for it, {{ target_temp }} the target temperature. Sent again when one of them changes. Leave empty to act on the release sensor yourself",
+      "labels": [],
+      "help_url": "config-managed-loads.html#managed-loads-actions",
+      "validation": {},
+      "depends_on": {
+        "type": [
+          "pool_heatpump",
+          "sauna",
+          "hot_water_tank",
+          "buffer_tank",
+          "space_heating",
+          "external_contingent"
+        ]
+      },
+      "hot_reload": true,
+      "display_group": "Home Assistant Service Calls"
+    },
+    {
+      "key": "managed_loads.on_block",
+      "type": "json",
+      "default": [],
+      "section": "managed_loads",
+      "level": "standard",
+      "description": "Array of Home Assistant service calls to run when the load is blocked - e.g. a setpoint low enough that the heat pump does not start",
+      "labels": [],
+      "help_url": "config-managed-loads.html#managed-loads-actions",
+      "validation": {},
+      "depends_on": {
+        "type": [
+          "pool_heatpump",
+          "sauna",
+          "hot_water_tank",
+          "buffer_tank",
+          "space_heating",
+          "external_contingent"
+        ]
+      },
+      "hot_reload": true,
+      "display_group": "Home Assistant Service Calls"
+    },
+    {
+      "key": "managed_loads.on_handback",
+      "type": "json",
+      "default": [],
+      "section": "managed_loads",
+      "level": "standard",
+      "description": "Array of Home Assistant service calls that give the appliance back to its own control. Run when the load is switched off here or its temperature cannot be read - not when EOS Connect stops: it cannot act then",
+      "labels": [],
+      "help_url": "config-managed-loads.html#managed-loads-actions",
+      "validation": {},
+      "depends_on": {
+        "type": [
+          "pool_heatpump",
+          "sauna",
+          "hot_water_tank",
+          "buffer_tank",
+          "space_heating",
+          "external_contingent"
+        ]
+      },
+      "hot_reload": true,
+      "display_group": "Home Assistant Service Calls"
+    },
+    {
+      "key": "managed_loads.setpoint_steps",
+      "type": "str",
+      "default": "",
+      "section": "managed_loads",
+      "level": "expert",
+      "description": "What {{ setpoint }} is at which planned power, as 'W:value' steps - '0:22, 900:22.5, 1500:23' raises a thermostat with the power the plan wants. The highest step the planned power reaches applies",
+      "labels": [],
+      "help_url": "config-managed-loads.html#managed-loads-actions",
+      "validation": {},
+      "depends_on": {
+        "type": [
+          "pool_heatpump",
+          "sauna",
+          "hot_water_tank",
+          "buffer_tank",
+          "space_heating",
+          "external_contingent"
+        ]
+      },
+      "hot_reload": true,
+      "display_group": "Home Assistant Service Calls"
+    },
+    {
+      "key": "managed_loads.block_waits_for_run",
+      "type": "bool",
+      "default": false,
+      "section": "managed_loads",
+      "level": "expert",
+      "description": "Run the block calls only once the appliance has been idle for 10 minutes. For an appliance that ends its run by itself, like a tank whose controller tops up the last kelvin after the plan's energy is in. Needs the power sensor",
+      "labels": [],
+      "help_url": "config-managed-loads.html#managed-loads-actions",
+      "validation": {},
+      "depends_on": {
+        "type": [
+          "pool_heatpump",
+          "sauna",
+          "hot_water_tank",
+          "buffer_tank",
+          "space_heating",
+          "external_contingent"
+        ]
+      },
+      "hot_reload": true,
+      "display_group": "Home Assistant Service Calls"
+    },
+    {
+      "key": "managed_loads.actions_repeat_minutes",
+      "type": "int",
+      "default": 30,
+      "section": "managed_loads",
+      "level": "expert",
+      "description": "Send the current calls again after this many minutes, and when an entity comes back after being unavailable - an appliance can lose a setting. 0 = once per change, for calls that must not be repeated, like pressing a start button",
+      "labels": [],
+      "help_url": "config-managed-loads.html#managed-loads-actions",
+      "validation": {
+        "min": 0,
+        "max": 1440
+      },
+      "depends_on": {
+        "type": [
+          "pool_heatpump",
+          "sauna",
+          "hot_water_tank",
+          "buffer_tank",
+          "space_heating",
+          "external_contingent"
+        ]
+      },
+      "hot_reload": true,
+      "display_group": "Home Assistant Service Calls"
     }
   ],
   "sections": {
@@ -5020,7 +5633,8 @@
         "min_runtime_minutes": 0,
         "max_runtime_hours_per_day": 0,
         "strategy": "combined",
-        "ttl_minutes": 1440
+        "ttl_minutes": 1440,
+        "actions_repeat_minutes": 0
       },
       "derived_keys": []
     },

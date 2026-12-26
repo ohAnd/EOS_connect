@@ -62,7 +62,12 @@ from interfaces.state_source import (
     fetch_remote_state_details,
     needs_access_token,
 )
-from interfaces.evcc_entities import connection_for, connections_from_section
+from interfaces.evcc_entities import (
+    connection_for,
+    connections_from_section,
+    ha_entity_connection,
+)
+from interfaces.ha_services import run_service_calls
 from loads import api as loads_api
 from loads import mqtt_topics as managed_load_topics
 from interfaces import mqtt_forecast_topics
@@ -781,6 +786,26 @@ def _managed_load_read_sensor_details(sensor):
     )
 
 
+def _managed_load_run_service_calls(steps, variables):
+    """Run a managed load's service calls against the Home Assistant it is read from."""
+    conn = ha_entity_connection(
+        *connections_from_section(config_manager.config.get("load", {}))
+    )
+    if conn is None or conn.src != "homeassistant":
+        if "" not in _managed_load_unreachable:
+            _managed_load_unreachable.add("")
+            logger.warning(
+                "[Main] a managed load has service calls configured, but no data source "
+                "is a Home Assistant that could run them "
+                "| Config: #data-source | ACTION REQUIRED"
+            )
+        return False
+    return run_service_calls(
+        conn.url, conn.access_token, steps, variables,
+        ssl_ignore=conn.ssl_ignore, label="LOADS",
+    )
+
+
 def _managed_load_base_load():
     """
     The household base load, for working out the PV surplus in each slot.
@@ -874,6 +899,7 @@ load_manager.sources = ManagedLoadSources(
     temperature_forecast=_managed_load_temperature_forecast,
     pv_counter_kwh=_managed_load_pv_counter,
     read_profile=_managed_load_read_profile,
+    run_service_calls=_managed_load_run_service_calls,
 )
 load_manager.on_release_change = publish_managed_load_release
 # The built-in optimizer places contingent loads itself, which means this module must

@@ -188,7 +188,7 @@ class TestInverterHAInitialization:
 class TestCallService:
     """Tests for _call_service() — single HA service calls."""
 
-    @patch("src.interfaces.inverters.inverter_ha.requests.post")
+    @patch("src.interfaces.ha_services.requests.post")
     def test_successful_service_call(self, mock_post, inverter):
         mock_resp = Mock()
         mock_resp.raise_for_status = Mock()
@@ -215,7 +215,7 @@ class TestCallService:
         step = {"entity_id": "switch.test"}
         assert inverter._call_service(step) is False
 
-    @patch("src.interfaces.inverters.inverter_ha.requests.post")
+    @patch("src.interfaces.ha_services.requests.post")
     def test_http_error_returns_false(self, mock_post, inverter):
         mock_resp = Mock()
         mock_resp.raise_for_status.side_effect = req_lib.exceptions.HTTPError(
@@ -226,14 +226,14 @@ class TestCallService:
         step = {"service": "switch.turn_on", "entity_id": "switch.test"}
         assert inverter._call_service(step) is False
 
-    @patch("src.interfaces.inverters.inverter_ha.requests.post")
+    @patch("src.interfaces.ha_services.requests.post")
     def test_connection_error_returns_false(self, mock_post, inverter):
         mock_post.side_effect = req_lib.exceptions.ConnectionError("unreachable")
 
         step = {"service": "switch.turn_on", "entity_id": "switch.test"}
         assert inverter._call_service(step) is False
 
-    @patch("src.interfaces.inverters.inverter_ha.requests.post")
+    @patch("src.interfaces.ha_services.requests.post")
     def test_template_rendering_full_variable(self, mock_post, inverter):
         """{{ power }} as the entire value -> replaced with int (not string)."""
         mock_resp = Mock()
@@ -250,7 +250,7 @@ class TestCallService:
         payload = mock_post.call_args[1]["json"]
         assert payload["value"] == 3000  # int, not "3000"
 
-    @patch("src.interfaces.inverters.inverter_ha.requests.post")
+    @patch("src.interfaces.ha_services.requests.post")
     def test_template_rendering_substring(self, mock_post, inverter):
         """{{ power }} as substring -> replaced as string."""
         mock_resp = Mock()
@@ -267,7 +267,7 @@ class TestCallService:
         payload = mock_post.call_args[1]["json"]
         assert payload["value"] == "power=2500W"
 
-    @patch("src.interfaces.inverters.inverter_ha.requests.post")
+    @patch("src.interfaces.ha_services.requests.post")
     def test_no_variables_passes_data_directly(self, mock_post, inverter):
         mock_resp = Mock()
         mock_resp.raise_for_status = Mock()
@@ -452,7 +452,7 @@ class TestSSLIgnoreConfiguration:
         inverter = InverterHA(config)
         assert inverter.ssl_ignore is False
 
-    @patch("src.interfaces.inverters.inverter_ha.requests.post")
+    @patch("src.interfaces.ha_services.requests.post")
     def test_service_call_with_ssl_ignore_false(self, mock_post, ssl_ignore_false_config):
         """Test service call passes verify=True when ssl_ignore=False."""
         inverter = InverterHA(ssl_ignore_false_config)
@@ -473,7 +473,7 @@ class TestSSLIgnoreConfiguration:
         call_kwargs = mock_post.call_args[1]
         assert call_kwargs.get("verify") is True
 
-    @patch("src.interfaces.inverters.inverter_ha.requests.post")
+    @patch("src.interfaces.ha_services.requests.post")
     def test_service_call_with_ssl_ignore_true(self, mock_post, ssl_ignore_true_config):
         """Test service call passes verify=False when ssl_ignore=True."""
         inverter = InverterHA(ssl_ignore_true_config)
@@ -661,7 +661,7 @@ class TestDischargeToGrid:
         default_config["discharge_to_grid"] = json.dumps(DISCHARGE_TO_GRID)
         assert InverterHA(default_config).supports_force_discharge is True
 
-    @patch("src.interfaces.inverters.inverter_ha.requests.post")
+    @patch("src.interfaces.ha_services.requests.post")
     def test_the_sequence_gets_both_powers(self, mock_post, default_config):
         mock_post.return_value = Mock(raise_for_status=Mock())
         default_config["discharge_to_grid"] = DISCHARGE_TO_GRID
@@ -675,7 +675,7 @@ class TestDischargeToGrid:
         assert payloads[2]["option"] == "Force Discharge"
         assert inverter.current_mode == "force_discharge"
 
-    @patch("src.interfaces.inverters.inverter_ha.requests.post")
+    @patch("src.interfaces.ha_services.requests.post")
     def test_without_an_export_share_both_are_the_battery_power(
         self, mock_post, default_config
     ):
@@ -685,7 +685,7 @@ class TestDischargeToGrid:
         payloads = [call[1]["json"] for call in mock_post.call_args_list]
         assert payloads[0]["value"] == payloads[1]["value"] == 1800
 
-    @patch("src.interfaces.inverters.inverter_ha.requests.post")
+    @patch("src.interfaces.ha_services.requests.post")
     def test_without_the_sequence_discharge_is_allowed(self, mock_post, inverter):
         mock_post.return_value = Mock(raise_for_status=Mock())
         inverter.set_mode_force_discharge(3000, 2400)

@@ -1267,6 +1267,62 @@ def test_a_store_with_no_solar_term_says_nothing_about_the_sun(page):
     assert _sun_note(page, {}, False) == ""
 
 
+def _draw_note(page, model):
+    page.evaluate(
+        """(model) => {
+            document.getElementById('full_screen_content').innerHTML =
+                controlsManager._managedLoadDrawNote(model);
+        }""",
+        model,
+    )
+    return " ".join(page.text_content("#full_screen_content").split())
+
+
+def test_a_tank_reports_the_hot_water_it_learned(page):
+    _open_overlay(page)
+    shown = _draw_note(page, {"draws": {"hours_known": 24, "kwh_per_day": 2.64}})
+    assert "about 2.6 kWh of heat a day" in shown
+    assert "so far" not in shown
+
+
+def test_a_tank_still_learning_says_how_far_it_got(page):
+    _open_overlay(page)
+    shown = _draw_note(page, {"draws": {"hours_known": 9, "kwh_per_day": 1.1}})
+    assert "learned for 9 of 24 hours so far" in shown
+
+
+def test_a_new_tank_says_it_is_learning_rather_than_reporting_no_use(page):
+    """An unwatched hour plans nothing, which must not read as "nobody uses water"."""
+    _open_overlay(page)
+    shown = _draw_note(page, {"draws": {"hours_known": 0, "kwh_per_day": 0.0}})
+    assert "not learned yet" in shown
+    assert "two days" in shown
+
+
+def test_a_store_without_a_tap_says_nothing_about_hot_water(page):
+    _open_overlay(page)
+    assert _draw_note(page, {"draws": None}) == ""
+    assert _draw_note(page, {}) == ""
+
+
+def test_the_energy_figure_names_the_hot_water_apart_from_the_losses(page):
+    """It is not lost through the insulation, and it is the part an owner recognises."""
+    _open_overlay(page)
+    page.evaluate(
+        """() => {
+            document.getElementById('full_screen_content').innerHTML =
+                controlsManager._managedLoadEnergy(
+                    {energy_needed_wh: 6000, planned_wh: 6000},
+                    {mean_cop: 1.0, heat_up_wh_thermal: 300,
+                     standing_losses_wh_thermal: 700, draws_wh_thermal: 5000,
+                     horizon_hours: 42, temperature_c: 49, target_temperature_c: 50});
+        }"""
+    )
+    shown = " ".join(page.text_content("#full_screen_content").split())
+    assert "0.7 kWh to hold it" in shown
+    assert "5.0 kWh for the hot water you usually use" in shown
+
+
 def test_a_store_indoors_says_nothing_about_the_sun(page):
     """
     No sunshine reaches a tank in the house, so it never learns the sun. "Not yet
@@ -1333,6 +1389,18 @@ def test_a_good_fit_carries_no_warning(page):
                                     "cop_samples": 20, "fit_quality": 0.9})
     assert "Only part of this store" not in html
     assert "measured" in html
+
+
+def test_a_house_that_learned_itself_does_not_read_as_configured(page):
+    """Its windows explain nothing, and the values in use do not come from them."""
+    _open_overlay(page)
+    html = _calibration_text(page, {"confidence": 0.1, "loss_samples": 40,
+                                    "cop_samples": 20, "fit_quality": 0.1,
+                                    "loss_identified": False,
+                                    "cop_source": "heat_meter",
+                                    "house": {"capacity_wh_per_k": 21000}})
+    assert "forecast the last days" in html and "heat meter" in html
+    assert "still the" not in html and "Only part of this store" not in html
 
 
 # ── What the overlay says these loads are (issue #362) ───────────────────────────

@@ -216,6 +216,12 @@
                         tariff slots are quarter-hourly &mdash; so <code>900</code> plans on
                         what it actually measured. What that costs is the size of the problem
                         the optimizer solves: 192 slots across the horizon instead of 48.</p>
+                    <p>The built-in optimizer keeps that cost down by planning the first
+                        24&nbsp;hours in quarter-hours and everything after them by the hour. Only
+                        the next slots are ever acted on, and the plan behind them is replaced
+                        within minutes; the second day has to be right enough to place today
+                        against it, not to the quarter-hour. The dashboard still shows a value per
+                        slot.</p>
                     <p>Solar is energy too, and how much shape survives depends on the
                         provider. <code>openmeteo</code> plans on the quarter-hourly energy
                         Open-Meteo publishes, so at <code>900</code> the sunrise and sunset

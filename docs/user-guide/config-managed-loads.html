@@ -184,6 +184,71 @@
                 </div>
 
                 <div class="content-section">
+                    <h2 id="managed-loads-actions"><i class="fas fa-house-signal" aria-hidden="true"></i>
+                        Acting on the release</h2>
+                    <p>The release is published over MQTT and in the
+                        <a href="#managed-loads-publishes">API</a>, and a relay or an automation can act on
+                        it. Where the appliance is in Home Assistant, no automation is needed: name the
+                        service calls on the load, and EOS Connect runs them. They are written like the
+                        ones of a <a href="config-battery.html#inverter">Home Assistant inverter</a>.</p>
+                    <div class="scroll-x">
+                        <table>
+                            <thead><tr><th>Setting</th><th>When it runs</th></tr></thead>
+                            <tbody>
+                                <tr><td><code>on_release</code></td><td>The load may run. Again when a value
+                                    in the calls changes.</td></tr>
+                                <tr><td><code>on_block</code></td><td>The load may not run.</td></tr>
+                                <tr><td><code>on_handback</code></td><td>Nobody is deciding: the load was
+                                    switched off in the settings, or its temperature cannot be
+                                    read. Sent once.</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                    <p>Three placeholders can stand in <code>data</code>: <code>{{ power }}</code>, the
+                        planned power in watts; <code>{{ target_temp }}</code>, the target temperature, or the
+                        ceiling of a PV boost while one runs; and <code>{{ setpoint }}</code>, which
+                        <code>setpoint_steps</code> derives from the planned power. A modulating heat pump is
+                        steered through its room thermostat this way. With <code>0:22, 900:22.5, 1500:23</code>
+                        this heats at 22 to 23&nbsp;&deg;C by plan and rests at 19&nbsp;&deg;C otherwise:</p>
+                    <pre><code>on_release
+[{"service": "number.set_value", "entity_id": "number.thermostat_manual",
+  "data": {"value": "{{ setpoint }}"}},
+ {"service": "select.select_option", "entity_id": "select.thermostat_mode",
+  "data": {"option": "manual"}}]
+
+on_block
+[{"service": "number.set_value", "entity_id": "number.thermostat_manual",
+  "data": {"value": 19}},
+ {"service": "select.select_option", "entity_id": "select.thermostat_mode",
+  "data": {"option": "manual"}}]
+
+on_handback
+[{"service": "select.select_option", "entity_id": "select.thermostat_mode",
+  "data": {"option": "auto"}}]</code></pre>
+                    <p>A hot water tank whose heat pump has an economy mode needs no setpoint, only the
+                        mode, and one more setting. The plan&rsquo;s energy is in before the controller has
+                        topped up the last kelvin, so <code>block_waits_for_run</code> holds the calls on
+                        block back until the power sensor has read idle for ten minutes.</p>
+                    <p>Home Assistant accepts a call to an entity that is unavailable and does nothing with
+                        it. EOS Connect therefore looks first and waits until the entity is back; a call that
+                        failed is tried again every minute. <code>actions_repeat_minutes</code> (30 by
+                        default) sends the current calls again in case the appliance lost a setting, and when
+                        an entity returns. Set it to <strong>0</strong> for a call that must run once, like
+                        the start button of a dishwasher: it is pressed once for every energy budget
+                        pushed, however often the plan moves the rest of it.</p>
+                    <p>Before you delete a load, switch it off and give it a minute. A load that is gone
+                        from the settings cannot hand its appliance back.</p>
+                    <div class="alert alert-info">
+                        <p><strong>When EOS Connect itself is gone</strong> it cannot hand anything back. The
+                            appliance stays in the state it was last given, which is right for an update that
+                            takes a minute and wrong for a server that stays down. If that matters &mdash; a
+                            heat pump left at 19&nbsp;&deg;C in January &mdash; keep one automation in Home
+                            Assistant that runs the hand-back calls once an entity of EOS Connect has been
+                            unavailable for 20 minutes.</p>
+                    </div>
+                </div>
+
+                <div class="content-section">
                     <h2 id="managed-load-profiles"><i class="fas fa-shapes" aria-hidden="true"></i>
                         Choosing a profile</h2>
                     <p>A load's <strong>type</strong> is the first thing you set, and it decides which of
@@ -321,6 +386,10 @@
                         the tank is heated by a heat pump rather than an immersion element, raise
                         <code>cop_nominal</code>; the calibration will find the real figure, but a
                         closer start reaches it sooner.</p>
+                    <p>It is the one profile that learns <a href="#managed-loads-draws">when hot
+                        water is drawn</a>: a shower in the morning, the dishes at night. The plan
+                        then has the tank hot before those hours instead of spreading the
+                        energy over the day.</p>
                     <div data-managed-load-profile="hot_water_tank"></div>
 
                     <h3 id="profile-buffer-tank">Buffer tank</h3>
@@ -417,8 +486,29 @@
                             moved.</li>
                         <li><strong>Minimum ambient temperature</strong> &mdash; an air source heat pump
                             barely works in the cold and its heat exchanger can freeze.</li>
-                        <li><strong>Frost protection</strong> &mdash; below this the appliance runs
-                            immediately and price stops mattering.</li>
+                        <li><strong>Frost protection</strong> (hard limit) &mdash; below this the appliance
+                            runs immediately and price, window and season stop mattering.</li>
+                        <li><strong>Soft limit</strong> &mdash; below this one charge back to target is
+                            planned in the next allowed window whatever the <em>Max Price</em> says, in its
+                            cheapest slots. A hot water tank whose price limit keeps it cold on a dear day
+                            still gets its midday charge; above the soft limit the price limit rules as
+                            before. <em>Soft limit hours</em> can pull the deadline in from the end of the
+                            window. Both limits have a small hysteresis (<em>Limit hysteresis</em>,
+                            0.3 K by default): once under, the store counts as under until it reads that much
+                            above, so a tank hovering on 42.0 / 41.9 C keeps its plan. A temperature sensor
+                            that drops out is bridged with its last reading for as long as the store
+                            cannot have moved by more than its deadband, 30 minutes at most.</li>
+                        <li><strong>Deadline</strong> &mdash; hours from now by which the energy has to be
+                            in. A sauna wanted this evening sets it, a dishwasher sends it along with
+                            its <a href="#managed-loads-push">pushed</a> energy. No slot after it is
+                            offered to the optimizer.</li>
+                        <li><strong>PV boost</strong> &mdash; a temperature above the target up to which
+                            the store takes energy that is nearly free: surplus PV that would be exported
+                            because the battery is full, or a negative tariff. Energy is never bought for
+                            it, so the surplus has to cover what the appliance draws. The release reason then reads <em>pv boost</em>, and the appliance has to be
+                            told to go past its target, for example with <code>{{ target_temp }}</code> in the
+                            <a href="#managed-loads-actions">calls on release</a>. Built-in optimizer
+                            only.</li>
                         <li><strong>Strategy</strong> &mdash; <em>Combined</em> uses the grid price but
                             values your own PV surplus at the feed-in tariff, so free solar beats cheap
                             grid energy.</li>
@@ -519,6 +609,34 @@
                             yesterday's figure.</p>
                     </div>
 
+                    <h3 id="managed-loads-start-cost">What a start costs</h3>
+                    <p><strong>Min Runtime Minutes</strong> bounds how short a run may be, and
+                        the rest between two runs is held to the same length. Within that the
+                        built-in optimizer is free to split a run wherever a pause saves money.
+                        By default a start carries only a small tie-breaker &mdash; half a
+                        slot's energy at the price limit &mdash; which keeps the plan from
+                        scattering a run across equally priced hours, but a pause that saves a
+                        few cent is still taken. For a compressor that is often the wrong trade.
+                        Two settings price a start properly:</p>
+                    <ul>
+                        <li><strong>Start Wear Ct</strong> &mdash; a fixed amount per start for
+                            wear. It does not depend on the tariff, and it is counted in the
+                            cost the plan reports.</li>
+                        <li><strong>Start Loss Kwh</strong> &mdash; electricity a start draws
+                            without delivering anything: the compressor ramping up, the circuit
+                            coming up to temperature. It is bought in the slot the run begins
+                            like any other energy &mdash; at that slot's tariff, from the battery
+                            or from surplus PV &mdash; so it costs more in a dear hour and almost
+                            nothing in the sun.</li>
+                    </ul>
+                    <p>A pause is then planned only where it saves more than wear plus loss.
+                        Setting either one replaces the tie-breaker; leave both at
+                        <strong>0</strong> for the previous behaviour. A store planned by
+                        temperature keeps its comfort floor either way: a start priced high
+                        moves heat to other hours, it does not let the rooms go cold. The plan
+                        summary reports <em>planned_runs</em>, the number of runs left in the
+                        horizon.</p>
+
                     <h3 id="managed-loads-temperature">Planning a store by its temperature</h3>
                     <p>Planned by <strong>energy</strong>, a heated store works out how much it
                         will need over the next two days and that amount is placed in the cheapest
@@ -574,6 +692,81 @@
                         is stopped whatever the plan says. Frost protection still releases it
                         immediately.</p>
 
+                    <h3 id="managed-loads-modulation">A heat pump that modulates</h3>
+                    <p>An inverter heat pump does not run at one power, and the power is not the
+                        plan&rsquo;s to choose: its own controller picks the compressor speed from the
+                        weather-compensation curve and from how far the water and the rooms still have
+                        to go. A release signal only decides <em>whether</em> it runs. Measured on a
+                        Bosch CS6800iAW over 35 heating runs: at &minus;1&nbsp;&deg;C outside with the
+                        house at 21.0&nbsp;&deg;C it ran flat out at 2.2&nbsp;kW; three hours later, at
+                        &minus;3&nbsp;&deg;C but with the house at 21.4&nbsp;&deg;C, it had settled to
+                        650&nbsp;W by itself; at 8&ndash;12&nbsp;&deg;C it never drew more than
+                        650&nbsp;W. Planned at one <code>rated_power_w</code> &mdash; or at a power of the
+                        optimizer&rsquo;s choosing &mdash; the heat, the battery and the grid plan are all off
+                        by the difference.</p>
+                    <p>So a modulating heat pump is planned <strong>on or off</strong>, and while it is
+                        on it is counted at what it will really draw in that slot, from a
+                        <strong>Power Curve</strong>:</p>
+                    <p><code>P = base + air &times; T_air + store &times; (T_store &minus; ref)</code>, held
+                        between <code>min_power_w</code> and <code>rated_power_w</code>.</p>
+                    <p><code>T_air</code> is the air the COP is worked out from (outdoors for an
+                        air-source pump), <code>T_store</code> the temperature of what it heats at the start
+                        of the slot. For the house above: <code>base:1810, air:-109, store:-880,
+                            ref:21</code> &mdash; 1810&nbsp;W at 0&nbsp;&deg;C outside with the rooms at
+                        21&nbsp;&deg;C, 109&nbsp;W more per kelvin colder outside, 880&nbsp;W less per kelvin
+                        warmer inside. Planned by temperature, the built-in optimizer works each
+                        slot&rsquo;s power out from the temperature it plans for that slot and solves again
+                        until the two agree, so a run starts flat out and tails off as the house warms,
+                        as the real one does.</p>
+                    <div class="scroll-x">
+                        <table>
+                            <thead><tr><th>Setting</th><th>What it is</th></tr></thead>
+                            <tbody>
+                                <tr><td><code>min_power_w</code></td><td>The least it draws while running.
+                                    Set, it makes the appliance modulating: planned on/off at the curve&rsquo;s
+                                    power.</td></tr>
+                                <tr><td><code>rated_power_w</code></td><td>The most it draws &mdash; the
+                                    power it reaches flat out, from the meter, not the nameplate.</td></tr>
+                                <tr><td><code>power_curve</code></td><td>The starting curve. Empty: start at
+                                    the rated power everywhere and learn.</td></tr>
+                                <tr><td><code>power_curve_learning</code></td><td>On (default): the runs of
+                                    the last two weeks refine the curve.</td></tr>
+                                <tr><td><code>modulation_cop</code></td><td>How the COP changes with the
+                                    power, as <code>W:factor</code> points.</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                    <p><strong>Learning.</strong> With a <code>power_sensor</code>, every running sample
+                        &mdash; metered power, air and store temperature, recorded each cycle anyway &mdash;
+                        enters a robust fit once the compressor has had ten minutes to settle. The
+                        configured curve counts as a dozen measurements spread across a heating season, so
+                        a fresh install follows it, a week across a wide range of weather replaces it, and a
+                        week of mild days moves the mild end only. A reading at the rated power while the
+                        curve already asks for more says only &ldquo;flat out&rdquo; and is not taken for a
+                        point on the line. The curve is then held to the energy the meter counted while
+                        running over the last three days, because that is what a plan has to get
+                        right. The card and the API show the curve in force, where it came
+                        from, the samples and the fit&rsquo;s error. On the house above, two weeks of runs
+                        from a flat start came to <code>base:1671, air:-102, store:-523</code>,
+                        &plusmn;400&nbsp;W per sample &mdash; the pump&rsquo;s own minute-to-minute wander.</p>
+                    <p><strong>The COP across the range.</strong> <code>modulation_cop</code> describes how
+                        the efficiency changes with the power, as <code>W:factor</code> points on the COP the
+                        model already works out from the air temperature &mdash; for example
+                        <code>400:1.0, 800:1.0, 1200:0.93, 1500:0.81, 1700:0.74</code>. Each slot&rsquo;s COP is
+                        scaled by the factor at the power the curve gives it. With a
+                        <a href="#managed-loads-cop"><code>heat_sensor</code></a> as well, every reading is
+                        divided by the factor at the power it was taken at before it enters the COP fit, so
+                        the level the model learns is the COP at factor 1.0.</p>
+                    <p><strong>Leave the pump its setpoint.</strong> The curve describes the pump under the
+                        setpoint it had while the curve was measured. An automation that raises the room or
+                        flow setpoint when the plan wants more makes it draw more than the curve says
+                        &mdash; on the house above about 500&nbsp;W per kelvin of room setpoint &mdash; and the
+                        plan is off again. Keep the setpoint the pump runs at while released fixed, or let
+                        the <a href="#managed-loads-actions">setpoint steps</a> do it from the start, so that
+                        the curve is learned with them. The power of the slot that is running is still published as
+                        <strong>Planned Power</strong> (<code>managed_load/&lt;id&gt;/planned_power_w</code>),
+                        for display.</p>
+
                     <h3 id="managed-loads-exclusive">One machine, two loads</h3>
                     <p>A heat pump that heats the house and makes hot water is one compressor: at
                         any moment it does one or the other. Configured as two loads &mdash; a
@@ -587,6 +780,15 @@
                         them in <strong>Priority</strong> order, slot by slot. A slot both are
                         already running in is left alone &mdash; if the sensors say so, it is not
                         the plan's to argue with.</p>
+                    <p>One load taking over from the other is not a start: the compressor keeps
+                        turning and only the valve moves. So the load that is running stays released
+                        until its partner has been, and a run followed by a hot water charge costs one
+                        <a href="#managed-loads-start-cost">start</a>, not two. Some controllers do stop
+                        the compressor in one direction &mdash; a Bosch heat pump rests after a hot
+                        water charge before it goes back to heating. Set <strong>Stops On
+                            Handover</strong> on the load after which that happens, and what follows it is
+                        planned as the start it is; the plan then prefers to put the hot water at the end
+                        of a heating run.</p>
 
                     <h3 id="managed-loads-efficiency">Preferring the hours that do more</h3>
                     <p>A heat pump needs less electricity for the same heat when it is warmer
@@ -748,6 +950,80 @@
                             discarded, and the overlay says nothing about the sun.</p>
                     </div>
 
+                    <h3 id="managed-loads-draws">Hot water drawn from a tank</h3>
+                    <p>A hot water tank loses heat two ways: slowly through its insulation, a
+                        few tenths of a kelvin an hour, and all at once through the tap. A
+                        shower takes about 1&nbsp;kWh in ten minutes, three kelvin off a
+                        300&nbsp;litre tank. A model without a term for the tap blames that on
+                        the insulation, or on the heater delivering less than it does, and
+                        spreads it evenly over a day in which it is anything but even.</p>
+                    <p>So the <a href="#profile-hot-water-tank">hot water tank</a> recognises a
+                        draw by itself: at rest, the tank fell clearly faster than its
+                        insulation allows, and did not get the heat back. Such a stretch is
+                        kept out of the calibration and learned instead, per hour
+                        of the day, with recent days counting most. The plan then counts the
+                        hot water you usually use in each hour, so the tank is hot
+                        <em>before</em> the morning shower rather than after it. With
+                        <code>planning_mode: temperature</code> the solver follows that slot by
+                        slot; planned by energy, the amount is right and the timing is left to
+                        price, as it is for every store.</p>
+                    <p>A heat pump charges a tank in one go, and its controller starts only once the
+                        tank is cold enough. Turn on <code>plan_next_charge</code> for that:
+                        EOS Connect follows the tank to the slot where it will be below the target
+                        minus the deadband, and offers the slots from there until a
+                        <a href="#managed-loads-operation">limit</a> is due, for the heat back to
+                        target. The charge is due then whatever the <em>Max Price</em> says; the price
+                        only chooses the hours. Set the deadband so that this is where the controller
+                        starts. A tank
+                        that stays warm enough for the whole horizon asks for nothing, which matters
+                        when it shares its <a href="#managed-loads-exclusive">compressor</a> with the
+                        house, and a charge under way is planned on until it is done. With a heat
+                        meter, the heat a kelvin takes is measured from the charges.</p>
+                    <p>Otherwise there is nothing to configure. The overlay says how much heat a day it has
+                        learned, and the energy figure names the hot water apart from what the
+                        insulation loses.</p>
+                    <div data-level="expert">
+                        <p>What counts as a draw is set on the safe side. A draw that is missed
+                            stays in the heat loss coefficient and makes the plan ask for a
+                            little more than needed. Ordinary cooling taken for a draw would make
+                            it ask for less. So the tank must have lost at least half a kelvin,
+                            and twice what one measurement window can leave unexplained, beyond
+                            what the model expected. That is well clear of a tank's standing
+                            loss, and small draws &mdash; washing hands &mdash; stay in the
+                            losses.</p>
+                        <p>A bath or a long shower is judged as a whole. It takes only a few tenths
+                            of a kelvin from one reading to the next, so readings that follow one
+                            another are added up while the tank falls at least three times faster
+                            than in its own quiet hours.</p>
+                        <p>The heat loss itself is read from the hours at rest too, once a day of
+                            them has been recorded. A heat pump&rsquo;s COP falls while the tank
+                            warms, and a fit that looks at the charges as well takes that for a
+                            loss growing with the temperature: on a real 360&nbsp;litre tank it
+                            came out four times too high.</p>
+                        <p>Only a tank at rest is judged, because a single sensor does not read
+                            the tank's mean temperature while it heats. Mounted part-way up a
+                            tank heated through a coil, it drops by 2&ndash;5&nbsp;K the moment a
+                            charge starts, and then rises by less than the heat put in would
+                            warm the whole tank. Both look like hot water drawn, at the hour the
+                            charge was planned for. After a run the layers settle, and the
+                            reading can fall for a while with no tap open, so nothing in the
+                            first hour after a run counts either.</p>
+                        <p>A fall is booked only once the tank has not given it back. Water
+                            drawn is gone; a tank that climbs again at rest by half of what it
+                            fell was heated by something the power reading did not see &mdash;
+                            for instance a heat pump's own anti-legionella run.</p>
+                        <p>So a draw the heater answers at once &mdash; a tank on its own
+                            thermostat, heating as soon as the tap opens &mdash; is not
+                            learned. It stays in the calibration, as it would without draw
+                            recognition. A tank whose charges EOS Connect releases is not
+                            answered at once, and its draws are learned.</p>
+                        <p>An hour of the day plans nothing for hot water until it has been
+                            watched on two days; until then its draws are where they always
+                            were, in the heat loss coefficient. The habit is rebuilt from the
+                            recorded samples at every start, and a calibration
+                            <strong>Reset</strong> clears it with the rest.</p>
+                    </div>
+
                     <h3 id="managed-loads-building">Starting values for a house</h3>
                     <p>A house starts from five things its owner knows, and the calibration takes
                         over from there. The values below are deliberately rough: they are close
@@ -786,6 +1062,36 @@
                         one and a half times it only 0.2&nbsp;K: a model that thinks the house is light
                         expects it to react faster than it does.</p>
 
+                    <h3 id="managed-loads-house-learning">How a house learns its capacity and losses</h3>
+                    <p>The calibration above learns from windows, each a stretch over which the
+                        temperature moved. For a house with floor heating that does not work: the
+                        screed holds a run's heat back for hours, so a window during a run sees less
+                        warming than the heat went in, and the window after it sees warming with the
+                        heat pump off. On the measured house the windows explained 8&nbsp;% of the heat
+                        flow, the loss stayed at its starting value, and the stored heat was never
+                        learned at all.</p>
+                    <p>So a house learns four numbers from how well it <em>forecast</em> instead:
+                        the stored heat per kelvin, the loss per kelvin, the heat per watt of sun and
+                        the heat the house makes for itself (people, appliances, a hot water tank).
+                        From every hour of the last two weeks the model is run twelve hours ahead on
+                        the heat that was actually delivered, and the numbers that bring those
+                        forecasts closest to what the rooms then did are kept &mdash; but only if they
+                        forecast the last two days, held back while fitting, better than the numbers
+                        in use. This needs a heat meter (<code>heat_sensor</code>; without one the heat
+                        is estimated from the electrical power and the COP) and runs twice a day in
+                        the background, never in the optimizer's way. Where the gateway in front of
+                        the heat pump dropped out, the heat its meter counted meanwhile is spread over
+                        the gap; a sample whose power could not be read is never taken for a heat pump
+                        that stood still.</p>
+                    <p>On the measured house it found 38&nbsp;kWh/K and 105&nbsp;W/K where the starting
+                        values had 21&nbsp;kWh/K and 51&nbsp;W/K: twelve hours ahead the forecast was
+                        0.17&nbsp;K out instead of 0.44&nbsp;K, and six hours into a cold morning no longer
+                        0.38&nbsp;K too warm but 0.13&nbsp;K. The values in use, where they came from and the last attempt with its
+                        scores are in the load's <code>model</code>: <code>capacity_wh_per_k</code>,
+                        <code>capacity_source</code>, <code>effective_loss_coefficient</code>,
+                        <code>effective_solar_gain</code>, <code>internal_gain_w</code> and
+                        <code>house_fit</code>.</p>
+
                     <h3 id="managed-loads-cop">The efficiency of a heat pump</h3>
                     <p>A pool learns its heat pump's efficiency from how fast the water warms. A
                         house cannot, and the reason is worth knowing: a heat pump planned around
@@ -802,7 +1108,9 @@
                             one. Many heat pumps count the heat they deliver. Heat out over electricity
                             in, per running window, against the outdoor temperature: the level settled
                             within two days on the measured house, the slope once it had seen a cold
-                            spell. The overlay then reports the COP as measured.</li>
+                            spell. The overlay then reports the COP as measured. The level is held to
+                            what the meter counted in total &mdash; the median of the windows alone can sit
+                            a few per cent off, and every planned hour with it.</li>
                         <li><strong>The starting value</strong> otherwise, held fixed &mdash; from the
                             heat emitter, or from your data sheet: set <code>cop_nominal</code> and
                             <code>cop_air_coeff</code> so that the curve passes through its A7/W35
@@ -819,6 +1127,36 @@
                         losses and the sun learned from the hours describe how the rooms react,
                         not a daily energy balance, and a fortnight has too few days with both
                         heating and no sun to separate them.</p>
+
+                    <h3 id="managed-loads-cop-air">A tank indoors, a heat pump outdoors</h3>
+                    <p>A hot water tank loses its heat to the room it stands in, but an
+                        air-source heat pump takes the heat it puts in from the outdoor air. One
+                        ambient temperature cannot be both: at the room's 18&nbsp;&deg;C the COP is
+                        the same in every slot, and the plan sees no reason to make hot water at a
+                        mild midday rather than on a frosty morning. Set to the outdoor air instead,
+                        the losses come out half again too high in winter.</p>
+                    <p><code>cop_air_sensor</code> separates the two. Point it at the heat pump's
+                        outdoor sensor (EMS-ESP, Modbus) or any outdoor thermometer: the COP then
+                        follows the outdoor forecast, matched to that sensor hour by hour in the same
+                        way as an outdoor load's <a href="#managed-loads-ambient">ambient</a>, while
+                        the losses keep using the tank's surroundings. A heat meter
+                        (<code>heat_sensor</code>) is then fitted against the outdoor air too, so the
+                        slope can be measured. An air limit (<code>min_ambient_temp_c</code>) applies to
+                        the heat pump's air as well. Leave it empty where the store and the heat pump
+                        share the air &mdash; a pool, or a house heated by its own heat pump.</p>
+                    <p data-level="expert">Expect a smaller effect than on the space heating. Measured on a 360-litre tank
+                        behind a floor-heating heat pump, the hot water COP rose by about 0.015&ndash;0.025
+                        per kelvin of outdoor air (2.8 at 3&nbsp;&deg;C, 3.0 at 13&nbsp;&deg;C), where the
+                        space heating from the same unit rose by 0.065: at 50&ndash;55&nbsp;&deg;C in the
+                        tank the outdoor air is a smaller part of the lift. Five to eight per cent between a
+                        frosty morning and a mild afternoon is still enough to decide a day of flat prices.</p>
+                    <p data-level="expert">The fitted slope is never allowed below zero, here or anywhere
+                        else: no heat pump gets worse as its air warms. A falling slope means the windows
+                        caught something the air did not cause &mdash; a hotter tank in the afternoon,
+                        tapping, a defrost &mdash; and the same 360-litre tank once fitted
+                        &minus;0.009 that way, which would have moved its heating into the coldest
+                        hours. It comes out flat instead, at the COP the meter measured, until the
+                        history shows the real rise.</p>
 
                     <h3 id="managed-loads-cover">The cover</h3>
                     <p>A pool cover is worth roughly two thirds of the heat loss, and it goes on
@@ -843,6 +1181,42 @@
                         &mdash; fewer than about three days &mdash; defers to the switch instead of
                         being guessed at.</p>
 
+                    <h3 id="managed-loads-circuit" data-level="expert">When the heat pump's controller switches the circuit off</h3>
+                    <p data-level="expert">A weather-compensated controller has the last word over its heating circuit.
+                        In summer mode it shuts the circuit down once the damped outdoor
+                        temperature is above its threshold, and then no release, setpoint or room
+                        thermostat makes the pump heat. EOS Connect cannot see that on its own: it
+                        would keep planning heat into hours that deliver none, size the battery
+                        around a load that never appears, and report the house as released while
+                        it cools.</p>
+                    <p data-level="expert">Point <strong>Circuit Sensor</strong> at whatever reports the circuit's state
+                        &mdash; on an EMS-ESP Bosch/Buderus system the circuit's heat pump
+                        operating state, which reads <code>off</code> in the summer shutdown and
+                        <code>heating</code> otherwise, also while the pump is idle. While it
+                        reads one of the <strong>Circuit Off States</strong> (default
+                        <code>off</code>) nothing is planned or offered to the optimizer, the
+                        release is withdrawn (a minimum-runtime hold included) and the reason reads
+                        <em>heating circuit off</em>; the energy the house would need stays on the
+                        card. The first cycle after it reads otherwise plans again. A gateway that
+                        drops out reads <code>unavailable</code>; that is not an off circuit, so the
+                        last definite state stands for 30 minutes before the circuit counts as on
+                        again.</p>
+                    <div class="alert alert-info" data-level="expert">
+                        <p>Use a state that only goes off when the controller itself blocks the
+                            circuit. A signal that also reads off whenever the room is warm enough
+                            would stop the plan from ever asking for heat.</p>
+                    </div>
+                    <p data-level="expert">The controller can also end a single run EOS Connect has
+                        released. A heat pump at its lowest speed may still deliver more than a warm floor
+                        takes; the flow climbs over its target and the compressor stops, only to start
+                        again on its own once the water has cooled &mdash; starts no plan contained.
+                        <strong>Detect Controller Stop</strong> notices a released load whose power meter
+                        reads nothing for a few minutes, and the load then counts as stopped: the next plan
+                        weighs a restart against a pause, and a pause withdraws the release. Flow, flow
+                        target, return and compressor sensors are optional. They name the cause in the
+                        <a href="#managed-loads-decisions">journal</a>, and while one of them cannot be read
+                        nothing is judged, because a gateway that dropped out looks exactly like a machine
+                        that stopped.</p>
                     <h3 id="managed-loads-ambient">Outdoor loads need an outdoor temperature</h3>
                     <p>A pool's losses and its heat pump's efficiency both turn on the air
                         temperature, so an outdoor managed load is only as good as the

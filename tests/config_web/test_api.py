@@ -1656,3 +1656,27 @@ class TestResolvingAConfigurationThatIsNotSavedYet:
 
     def test_an_empty_body_is_the_saved_answer(self, wizard_client):
         assert wizard_client.post("/api/config/resolved", json={}).get_json() == {}
+
+
+class TestManagedLoadContent:
+    """Fields of a managed load that are a small language of their own."""
+
+    @pytest.mark.parametrize("field, good, bad", [
+        ("setpoint_steps", "0:22, 900:22.5", "900"),
+        ("modulation_cop", "400:1.0, 1200:0.9", "400:9"),
+        ("power_curve", "base:1810, air:-109", "slope:3"),
+        ("on_release", '[{"service": "button.press", "entity_id": "button.x"}]',
+         '{"service": "button.press"}'),
+        ("on_block", [{"service": "switch.turn_off"}], '[{"entity_id": "switch.x"}]'),
+        ("on_handback", "[]", "[{"),
+    ])
+    def test_what_cannot_be_read_is_refused_on_save(self, client, field, good, bad):
+        key = f"managed_loads.0.{field}"
+        assert client.put(
+            "/api/config/", data=json.dumps({key: good}), content_type="application/json"
+        ).status_code == 200
+        response = client.put(
+            "/api/config/", data=json.dumps({key: bad}), content_type="application/json"
+        )
+        assert response.status_code == 422
+        assert response.get_json()["errors"][0]["key"] == key
