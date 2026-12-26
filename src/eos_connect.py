@@ -26,6 +26,7 @@ from restart import RESTART
 from web_routes import register_log_routes, register_static_routes
 from config import ConfigManager
 from log_handler import MemoryLogHandler
+import log_redaction
 from startup_validator import StartupValidator
 from interface_factory import InterfaceFactory
 from constants import CURRENCY_SYMBOL_MAP, CURRENCY_MINOR_UNIT_MAP
@@ -67,6 +68,7 @@ from loads import mqtt_topics as managed_load_topics
 from interfaces import mqtt_forecast_topics
 from loads.manager import ManagedLoadManager, ManagedLoadSources
 from config_web import ConfigWebModule
+from config_web.schema import ConfigSchema
 
 # Check Python version early
 if sys.version_info < (3, 11):
@@ -107,6 +109,9 @@ basic_formatter = logging.Formatter(
 )
 streamhandler = logging.StreamHandler(sys.stdout)
 streamhandler.setFormatter(basic_formatter)
+# Before the first line is written: the patterns apply from here on, the secret
+# values join as soon as the configuration is read.
+log_redactor = log_redaction.install([streamhandler])
 logger.addHandler(streamhandler)
 logger.setLevel(LOGLEVEL)
 logger.info("[Main] Starting eos_connect - version: %s", __version__)
@@ -137,6 +142,7 @@ memory_handler = MemoryLogHandler(
     max_alerts=2000,  # Dedicated alert buffer (WARNING/ERROR/CRITICAL only)
 )
 memory_handler.setFormatter(timezone_formatter)  # Use timezone formatter for web logs
+log_redaction.install([memory_handler], log_redactor)
 logger.addHandler(memory_handler)
 logger.debug("[Main] Memory log handler initialized successfully")
 
@@ -145,6 +151,9 @@ logger.info(
     config_manager.config["time_zone"],
     LOGLEVEL,
 )
+
+_secret_schema = ConfigSchema()
+log_redactor.add_secrets(*log_redaction.secret_values(config_manager.config, _secret_schema))
 
 # Timestamp marker for startup-scoped alert filtering in the web UI.
 STARTUP_ALERTS_SINCE = datetime.now(time_zone).isoformat()
@@ -166,6 +175,13 @@ except (OSError, RuntimeError):
         "[Main] Config database startup failed — continuing with config.yaml values. "
         "Check data directory permissions and disk space."
     )
+
+# The settings database may hold tokens config.yaml does not; and a token
+# changed in the web UI is masked from the moment it is saved.
+log_redactor.add_secrets(*log_redaction.secret_values(config_manager.config, _secret_schema))
+config_web.register_hot_reload_callback(
+    log_redaction.config_change_callback(log_redactor, _secret_schema)
+)
 
 ###################################################################################################
 # Phase 1b: bind the web server, right here, before anything that can block.

@@ -472,6 +472,17 @@ curl -X POST "http://localhost:8081/api/backup/import?dry_run=1" \
 
                     <pre><code>curl -s "http://localhost:8081/logs/alerts?startup_only=true" | jq '.alert_counts'</code></pre>
 
+                    <p>Secrets do not reach these buffers, nor the add-on log on stdout. Before a line is
+                        written, the value of every password-type setting (tokens, API keys, passwords) is
+                        replaced by <code>***</code>, and so is anything shaped like a credential:
+                        <code>Bearer &hellip;</code>, an <code>Authorization</code> header, a Digest
+                        <code>response=</code>, query parameters such as <code>token=</code> or
+                        <code>api_key=</code>, and <code>user:password@</code> in a URL. Tracebacks are
+                        masked the same way. A token saved in the web UI is masked from that moment on.
+                        Values shorter than six characters and the placeholder defaults are only caught by
+                        those patterns, not by value: masking a four-digit PIN everywhere would blank out
+                        ordinary numbers.</p>
+
                     <h3 id="status-api">Status</h3>
 
                     <div class="scroll-x">
