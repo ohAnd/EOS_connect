@@ -1855,7 +1855,14 @@ def _mask_passwords(config: dict, prefix: str = "") -> dict:
         if isinstance(value, dict):
             result[key] = _mask_passwords(value, full_key)
         elif isinstance(value, list):
-            result[key] = value
+            # A list section holds one dict per entry, and its schema keys carry no
+            # index: managed_loads.0.data_token is the field managed_loads.data_token.
+            # Nothing that saves reads this route - the settings page and the wizard
+            # load from /export - so a masked entry never travels back into the store.
+            result[key] = [
+                _mask_passwords(entry, full_key) if isinstance(entry, dict) else entry
+                for entry in value
+            ]
         elif _is_secret(full_key):
             result[key] = "********" if value else ""
         else:

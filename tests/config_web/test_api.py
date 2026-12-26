@@ -295,6 +295,37 @@ class TestConfigAPI:
         assert everything["inverter"]["token"] == "********"
         assert "ha_long_lived_token" not in json.dumps(everything)
 
+    def test_a_managed_loads_token_is_masked_in_every_entry(self, client):
+        """Lists used to pass through unmasked, so ``GET /api/config/`` handed out
+        each managed load's data_token while the section route masked it."""
+        client.store.set_batch(
+            {
+                "managed_loads.0.id": "pool",
+                "managed_loads.0.name": "Pool",
+                "managed_loads.0.type": "pool_heatpump",
+                "managed_loads.0.data_token": "pool_load_secret",
+                "managed_loads.1.id": "sauna",
+                "managed_loads.1.name": "Sauna",
+                "managed_loads.1.type": "sauna",
+            }
+        )
+
+        loads = client.get("/api/config/").get_json()["managed_loads"]
+
+        assert loads[0]["data_token"] == "********"
+        assert loads[0]["name"] == "Pool"
+        assert loads[1].get("data_token", "") == ""
+        assert "pool_load_secret" not in json.dumps(loads)
+
+    def test_the_settings_page_still_reads_the_real_token(self, client):
+        """It loads from /export and saves what it read: a masked value there would be
+        written back as the token. Only the read routes mask."""
+        client.store.set("managed_loads.0.data_token", "pool_load_secret")
+
+        exported = client.get("/api/config/export").get_json()
+
+        assert exported["managed_loads.0.data_token"] == "pool_load_secret"
+
     def test_empty_password_not_masked(self, client):
         """Empty password should show as empty, not asterisks."""
         client.put(
