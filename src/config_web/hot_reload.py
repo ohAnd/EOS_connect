@@ -774,7 +774,13 @@ class HotReloadAdapter:
             # change affects them. A bare setattr would leave the toggle inert.
             autoscaler.update_config(**{attr: coerced})
             self._applied_keys.append(key)
-            logger.info("[HotReload] Updated pv_autoscaler.%s = %s (was %s)", attr, coerced, old_val)
+            if attr == "access_token":
+                # The token itself never goes into the log, old or new.
+                logger.info("[HotReload] Updated pv_autoscaler.access_token")
+            else:
+                logger.info(
+                    "[HotReload] Updated pv_autoscaler.%s = %s (was %s)", attr, coerced, old_val
+                )
         except Exception as exc:
             logger.warning("[HotReload] Failed to apply pv_autoscaler change %s: %s", key, exc)
 
