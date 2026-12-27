@@ -170,7 +170,7 @@ class TestSSLIgnoreSelfSignedCertificateProof:
         inverter_ha_config_with_ssl["ssl_ignore"] = False
         inverter = InverterHA(inverter_ha_config_with_ssl)
         
-        with patch("src.interfaces.inverters.inverter_ha.requests.post") as mock_post:
+        with patch("src.interfaces.ha_services.requests.post") as mock_post:
             # Mock successful response
             mock_resp = MagicMock()
             mock_resp.raise_for_status.return_value = None
@@ -196,7 +196,7 @@ class TestSSLIgnoreSelfSignedCertificateProof:
         inverter_ha_config_with_ssl["ssl_ignore"] = True
         inverter = InverterHA(inverter_ha_config_with_ssl)
         
-        with patch("src.interfaces.inverters.inverter_ha.requests.post") as mock_post:
+        with patch("src.interfaces.ha_services.requests.post") as mock_post:
             # Mock successful response (simulating self-signed cert server)
             mock_resp = MagicMock()
             mock_resp.raise_for_status.return_value = None

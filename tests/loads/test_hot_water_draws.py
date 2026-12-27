@@ -52,7 +52,7 @@ def _drawing(moment, draws):
 
 
 def _simulate_tank(days=10, draws=DRAWS, settling_k=0.0, step_minutes=5,
-                   heat_hours=None, start_dip_k=0.0, unmetered_hours=()):
+                   heat_hours=None, start_dip_k=0.0, unmetered_hours=(), cop=None):
     """
     Roll a tank forward and emit what an install records.
 
@@ -65,7 +65,8 @@ def _simulate_tank(days=10, draws=DRAWS, settling_k=0.0, step_minutes=5,
     sees as a fall with no tap open. *start_dip_k* is how far it reads below as the
     heater starts, decaying over a quarter of an hour: cold water stirred past a sensor
     part-way up. Heat put in during *unmetered_hours* is recorded at 0 W, as a heat
-    pump's own anti-legionella run was in #440.
+    pump's own anti-legionella run was in #440. *cop* gives the heat per Wh at a tank
+    temperature, for a heat pump instead of an element.
     """
     capacity = WH_PER_M3_PER_K * VOLUME
     step_h = step_minutes / 60.0
@@ -102,7 +103,7 @@ def _simulate_tank(days=10, draws=DRAWS, settling_k=0.0, step_minutes=5,
             "solar_w": 0.0,
         })
         loss_w = TRUE_K * SURFACE * (temp - AMBIENT)
-        heat_w = HEATER_W if heating else 0.0
+        heat_w = HEATER_W * (cop(temp) if cop else 1.0) if heating else 0.0
         temp += (heat_w - loss_w - _drawing(moment, draws)) * step_h / capacity
         if since_stop_h is not None:
             since_stop_h += step_h
@@ -159,6 +160,57 @@ def test_a_draw_the_thermostat_answers_is_left_where_it_was():
     assert cal.loss_coefficient == pytest.approx(TRUE_K, rel=0.15)
     assert cal.draws.mean_w(7) <= 1100.0
     assert cal.draws.mean_w(3) == pytest.approx(0.0, abs=50.0)
+
+
+def test_a_long_draw_is_judged_as_a_whole():
+    """
+    A bath over fifty minutes takes a few tenths per reading. Each window on its own
+    stays under the bar, and the draw used to end up in the losses.
+    """
+    bath = ((18, 0, 50, 2000.0),)
+    cal = _tank_calibrator()
+    cal.observe_series(_simulate_tank(draws=bath, heat_hours=NIGHT))
+
+    assert cal.draws.mean_w(18) == pytest.approx(2000.0, rel=0.2)
+    assert cal.draws.kwh_per_day() == pytest.approx(2.0, rel=0.2)
+    assert cal.loss_coefficient == pytest.approx(TRUE_K, rel=0.1)
+
+
+def test_a_guess_far_too_low_does_not_turn_cooling_into_a_draw():
+    """
+    Windows are added up only when they fall faster than the tank's own quiet hours, so
+    a night of cooling stays cooling however wrong the configured loss is.
+    """
+    cal = ThermalCalibrator(VOLUME, SURFACE, 1.0, 1.0, learn_draws=True)
+    cal.observe_series(_simulate_tank(draws=(), heat_hours=NIGHT))
+
+    assert cal.draws.kwh_per_day() == pytest.approx(0.0, abs=0.05)
+
+
+def test_the_drop_of_a_starting_charge_read_at_no_power_is_not_a_draw():
+    """The power reading can lag the start of a charge by one sample."""
+    samples = _simulate_tank(draws=(), heat_hours=NIGHT, start_dip_k=4.0)
+    for sample, following in zip(samples[1:], samples[2:]):
+        if following["power_w"] > 0 and sample["power_w"] <= 0:
+            sample["medium_c"] -= 3.0
+    cal = _tank_calibrator()
+    cal.observe_series(samples)
+
+    assert cal.draws.kwh_per_day() == pytest.approx(0.0, abs=0.05)
+
+
+def test_a_heat_pump_tiring_as_the_tank_warms_is_not_a_loss():
+    """
+    Its COP falls while it charges, which looks like a loss growing with the tank's
+    temperature. The hours at rest know better, and there are far more of them.
+    """
+    cal = ThermalCalibrator(VOLUME, SURFACE, 4.5, 3.0, learn_draws=True)
+    cal.observe_series(_simulate_tank(
+        heat_hours=NIGHT, cop=lambda tank_c: 3.0 - 0.1 * (tank_c - 40.0),
+    ))
+
+    assert cal.loss_coefficient == pytest.approx(TRUE_K, rel=0.1)
+    assert cal.state()["loss_identified"] is True
 
 
 def test_a_tank_nobody_draws_from_learns_no_draws():
@@ -422,13 +474,15 @@ def test_a_real_tank_learns_no_draw_where_a_charge_started(recorded):
 def test_a_real_tank_plans_no_draws_at_night(recorded):
     """
     It was charged at 03:00 and 05:00 local time. Learned as draws there, the plan
-    would charge ahead of them, and learn them again.
+    would charge ahead of them, and learn them again. The one thing learned at night is
+    1 K drawn on 18 Dec at 04:05, most of an hour before that night's charge.
     """
-    cal, _, _ = recorded
-    for utc_hour in range(17, 24):
-        assert cal.draws.mean_w(utc_hour) == pytest.approx(0.0, abs=1.0)
-    for utc_hour in range(0, 5):
-        assert cal.draws.mean_w(utc_hour) == pytest.approx(0.0, abs=1.0)
+    cal, _, booked = recorded
+    at_night = {moment.date().day for moment in booked
+                if moment.hour >= 17 or moment.hour < 5}
+    assert at_night <= {18}
+    for utc_hour in (*range(17, 24), *range(0, 5)):
+        assert cal.draws.mean_w(utc_hour) < 50.0
 
 
 def test_a_real_anti_legionella_run_is_not_a_draw(recorded):
@@ -445,7 +499,7 @@ def test_a_real_tank_keeps_what_it_learned_small(recorded):
     cooling. What is learned is the few clear falls at rest - nothing to plan around.
     """
     cal, _, booked = recorded
-    assert len(booked) <= 4
+    assert len({(moment.date(), moment.hour) for moment in booked}) <= 7
     assert cal.draws.kwh_per_day() < 0.5
 
 

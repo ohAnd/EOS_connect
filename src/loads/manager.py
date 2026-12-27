@@ -21,18 +21,21 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 
 try:  # running from src/ — src/ is on sys.path
-    from timeseries_grid import local_midnight
+    from timeseries_grid import local_midnight, slots_between
 except ImportError:  # imported as src.loads (tests)
-    from ..timeseries_grid import local_midnight
+    from ..timeseries_grid import local_midnight, slots_between
 
+from .actions import LoadActions
 from .ambient_bias import IMPLAUSIBLE_GAP_K, MAX_OFFSET_K, AmbientBias
 from .contribution import (
     KIND_PROFILE, SOURCE_API, SOURCE_INTERNAL, SOURCE_PULL,
     LoadContribution, LoadContributionRegistry, ttl_from_minutes,
 )
+from .controller_watch import compressor_state
 from .injection import InjectionError, parse_push, profile_from_entries
 from .instance import ManagedLoad
 from .models.base import DemandContext
+from .models.calibration import IDLE_POWER_W
 from .presets import (
     EXTERNAL_TYPES, fallback_ambient_c, pulls_its_profile, uses_outdoor_ambient,
 )
@@ -49,6 +52,10 @@ DEFAULT_HORIZON_HOURS = 48
 # OptimizationInterface.calculate_next_run_time), so a couple of late runs do not flap
 # between planners - but small enough that a dead solver keeps no load latched for long.
 SCHEDULER_GRACE_SECONDS = 120
+
+# The shortest remainder of a slot a planned energy is turned back into a power over.
+# Below it the figure is all rounding - and the appliance's rating caps it anyway.
+MIN_PLANNED_HOURS = 10.0 / 3600.0
 
 
 def _noop(*_args, **_kwargs):
@@ -112,6 +119,16 @@ ORIGIN_SELF = "self"
 STANDBY_SUFFIX = "::standby"
 
 
+def _cop_air_sensor(item):
+    """The entity naming a heat pump's own air, or '' where the COP uses the ambient."""
+    return str((item.config or {}).get("cop_air_sensor") or "").strip()
+
+
+def _cop_air_key(load_id):
+    """Where a load's heat-pump-air offsets live beside its ambient ones."""
+    return f"{load_id}:cop_air"
+
+
 def standby_contribution_id(load_id):
     """The registry key a load's standby contribution is published under."""
     return f"{load_id}{STANDBY_SUFFIX}"
@@ -154,6 +171,10 @@ class ManagedLoadSources:
     # to Wh per entry - normalising a timeseries needs `interfaces`, which this package
     # deliberately cannot import.
     read_profile: object = _noop
+    # (steps, variables) -> bool: run a sequence of Home Assistant service calls and say
+    # whether Home Assistant accepted them. None where there is no Home Assistant to
+    # call; the loads' `on_release` and `on_block` then stay unused.
+    run_service_calls: object = None
 
 
 # What a Wh is worth to a load with no price limit set: high enough that the solver
@@ -171,11 +192,34 @@ UNCAPPED_VALUE_EUR_PER_WH = 0.01
 # another start only if it saves more than half a slot's worth of running.
 START_COST_SLOTS = 0.5
 
+# How old the newest journal entry may be for a restarted gate to pick up from it. A
+# restart takes under a minute and the journal is written every optimizer answer, so
+# twenty minutes covers a slow rebuild while never reviving a run from hours ago.
+GATE_RESTORE_MAX_AGE_S = 20 * 60
+
 
 def _padded(mask, length):
     """A feasibility mask at exactly the horizon length, missing slots allowed."""
     values = [bool(value) for value in (mask or [])][:length]
     return values + [True] * (length - len(values))
+
+
+def _until_deadline(mask, demand):
+    """
+    The mask closed after the demand's deadline, for a solver that places the load.
+
+    The fallback planner has always stopped at ``deadline_slot``; the solver only ever
+    saw the mask, so it was free to place a contingent anywhere in the horizon. On a
+    live install a dishwasher due at 04:45 was planned for 20:00 the next evening.
+
+    Not for a store: its deadline bounds how far the demand is worked out, while the
+    store still has to be held for the rest of the horizon.
+    """
+    deadline = getattr(demand, "deadline_slot", None)
+    if deadline is None or getattr(demand, "store", None) is not None:
+        return mask
+    cut = int(deadline)
+    return [bool(ok) and index <= cut for index, ok in enumerate(mask)]
 
 
 def _padded_efficiency(values, length):
@@ -184,6 +228,21 @@ def _padded_efficiency(values, length):
         return None
     series = [float(value) for value in values][:length]
     return series + [1.0] * (length - len(series))
+
+
+def _padded_series(values, length):
+    """A per-slot series at the horizon length, the last value carried on; or None."""
+    if not values:
+        return None
+    series = [float(value) for value in values][:length]
+    return series + [series[-1]] * (length - len(series))
+
+
+def _padded_curve(curve, length):
+    """A power curve record with its per-slot base at the horizon length; or None."""
+    if not isinstance(curve, dict) or not curve.get("base_w"):
+        return None
+    return {**curve, "base_w": _padded_series(curve["base_w"], length)}
 
 
 @dataclass
@@ -252,8 +311,12 @@ class ManagedLoadManager:
         # Recent store temperatures, so the card can draw where the water has been as
         # well as where the plan takes it: id -> deque of (when, celsius).
         self._medium_history = {}
+        # Loads whose gate has had its one chance to be taken over at startup - from
+        # the journal, else from what the appliance is drawing.
+        self._gate_settled = set()
         self._stop = threading.Event()
         self._thread = None
+        self.actions = LoadActions(self)
 
         self._build(entries or [])
 
@@ -334,7 +397,8 @@ class ManagedLoadManager:
         weather - which is the one thing it exists to do.
         """
         return any(
-            item.enabled and uses_outdoor_ambient(item.type) for item in self.instances
+            item.enabled and (uses_outdoor_ambient(item.type) or _cop_air_sensor(item))
+            for item in self.instances
         )
 
     # -- the optimizer-facing call ---------------------------------------------------------
@@ -393,10 +457,12 @@ class ManagedLoadManager:
             target=self._loop, name="managed-loads", daemon=True
         )
         self._thread.start()
+        self.actions.start()
         logger.info("[LOADS] poll thread started, cycle %ds", self.cycle_seconds)
 
     def shutdown(self):
         """Stop the poll thread and wait briefly for it to finish."""
+        self.actions.shutdown()
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=5)
@@ -432,12 +498,12 @@ class ManagedLoadManager:
                 self.registry.drop(item.id)
                 self.registry.drop(standby_contribution_id(item.id))
                 continue
-            ctx = self._context_for(item, ctx_base)
-            self._last_ctx_for[item.id] = ctx
+            ctx = self._fresh_context(item, ctx_base)
             self._pull_profile(item, ctx)
             if uses_outdoor_ambient(item.type) and not self.has_pv_counter():
                 self._hint_pv_counter(item)
             self._record_sample(item, ctx)
+            self._adopt_running_at_startup(item, ctx)
             defer = self.external_scheduler and item.kind_is_contingent()
             if not defer:
                 item.fallback_active = False
@@ -469,6 +535,7 @@ class ManagedLoadManager:
             self._take_group_slots(item, taken)
             self._publish_standby(item, ctx)
 
+        self._watch_controllers(ctx_base.now)
         self.stats.cycles += 1
         self.stats.last_cycle = ctx_base.now.isoformat()
         return self.stats.cycles
@@ -595,17 +662,35 @@ class ManagedLoadManager:
             )
             records.append({
                 "id": item.id,
+                # The midnight every per-slot field below counts from. The optimizer
+                # re-indexes onto its own when the day has turned in between.
+                "anchor": ctx.anchor.isoformat() if ctx else None,
                 "demand_wh": round(float(demand.total_wh), 1),
                 "max_power_w": float(demand.max_power_w),
-                "value_eur_per_wh": self._value_of(item),
-                "feasible": _padded(demand.feasible, slots),
+                # An appliance whose power its controller decides: per slot, what it
+                # draws while running, and the power curve behind it so a solver that
+                # follows the store can work it out from the temperature it plans
+                # (loads.power_curve). Absent for an appliance at its rating.
+                "power_w": _padded_series(demand.power_w, slots),
+                "power_curve": _padded_curve(demand.power_curve, slots),
+                "value_eur_per_wh": self._value_of(item, demand),
+                "feasible": _until_deadline(_padded(demand.feasible, slots), demand),
                 # Per slot, what a Wh is worth against the best slot; the demand above
                 # is in those units. Absent means every slot is equal.
                 "efficiency": _padded_efficiency(demand.efficiency, slots),
                 "exclusive_group": item.exclusive_group,
+                # The machine stops when this load hands it over (Bosch after hot
+                # water): the group partner taking over pays a start.
+                "stops_on_handover": bool(
+                    item.exclusive_group and item.stops_on_handover
+                ),
                 "min_runtime_slots": item.min_runtime_slots(ctx) if ctx else 1,
+                # A hard floor, but not for a store under a limit: its value already
+                # outbids every tariff, and a floor the slots it may use cannot hold
+                # makes every solve infeasible.
                 "urgent_wh": (
-                    float(demand.total_wh) if demand.urgent and demand.store is None
+                    float(demand.total_wh)
+                    if demand.urgent and demand.store is None and not demand.uncapped
                     else 0.0
                 ),
                 "store": demand.store,
@@ -620,10 +705,22 @@ class ManagedLoadManager:
                     [index // ctx.slots_per_day() for index in range(slots)]
                     if ctx else []
                 ),
+                # A start priced from its wear and its loss replaces the tie-breaker:
+                # either one already makes a contiguous run the cheaper plan, and the
+                # tie-breaker is scaled by the price limit, which a store does not use.
                 "start_cost_eur": (
+                    0.0 if item.prices_starts() else
                     START_COST_SLOTS * self._value_of(item)
                     * demand.max_power_w * (ctx.hours_per_slot() if ctx else 1.0)
                 ),
+                "start_wear_eur": item.start_wear_eur(),
+                "start_loss_wh": item.start_loss_wh(),
+                # The PV boost (pv_boost_temp_c): energy the solver may only place
+                # out of PV surplus, valued below the battery so the battery fills
+                # first (worked out by the solver, which knows both).
+                **({
+                    "boost_wh": round(float(demand.boost_wh), 1),
+                } if (getattr(demand, "boost_wh", 0) or 0) > 0 else {}),
             })
             # Only now, with the record actually going out: a load dropped by one of
             # the guards above was never offered and must keep whatever it had.
@@ -671,6 +768,12 @@ class ManagedLoadManager:
         adopted = 0
         unanswered = []
         max_age = self._schedule_max_age()
+        # First: whether a controller stopped a released run decides how the gate
+        # below, and the solver's next record, see that machine.
+        self._watch_controllers(now)
+        # Read before any gate in this pass is settled, so the order the loads are
+        # evaluated in cannot decide whether a hand-over overlaps.
+        slot_idle, taking_over = self._partners_in(schedules, anchor, now)
         for item in self.instances:
             if not item.enabled or not item.kind_is_contingent():
                 continue
@@ -684,6 +787,7 @@ class ManagedLoadManager:
                 continue
             # The optimizer has spoken, so the offer is settled and the solver owns
             # the placement until it stops answering.
+            offered_at = item.offered_at
             item.offered_at = None
             item.fallback_active = False
             ctx = self._last_ctx_for.get(item.id)
@@ -691,7 +795,15 @@ class ManagedLoadManager:
                 continue
             ctx = self._at_now(ctx, now)
             schedule = self._onto_anchor(schedule, anchor, ctx.anchor)
-            release = item.adopt_schedule(schedule, ctx, cost=cost)
+            item.group_slot_idle = item.id in slot_idle
+            item.group_handover_pending = item.id in taking_over
+            try:
+                release = item.adopt_schedule(
+                    schedule, ctx, cost=cost, planned_from=offered_at
+                )
+            finally:
+                item.group_slot_idle = False
+                item.group_handover_pending = False
             if release is not None:
                 self._publish_release(item, release)
                 self._record_decision(item, ctx, release, origin=ORIGIN_OPTIMIZER)
@@ -709,6 +821,149 @@ class ManagedLoadManager:
             )
             self.refresh(entry_id)
         return adopted
+
+    def _exclusive_groups(self):
+        """The loads of every exclusive group in which two or more could run."""
+        groups = {}
+        for item in self.instances:
+            if (item.enabled and item.kind_is_contingent() and item.exclusive_group
+                    and item.last_demand is not None):
+                groups.setdefault(item.exclusive_group, []).append(item)
+        return [members for members in groups.values() if len(members) > 1]
+
+    def _partners_in(self, schedules, anchor, now):
+        """
+        What the partners of each load in an exclusive group are up to, as two sets of
+        ids: ``(slot_idle, taking_over)``.
+
+        *slot_idle*: a partner has the running slot planned but no use for it. The
+        solver gives each slot of a shared compressor to one load. When that load cannot
+        run once the slot comes - a hot water tank planned from a forecast that is still
+        above the temperature its controller starts at - the slot is nobody's, and the
+        next plan, which sees the tank as it is, hands it back anyway.
+
+        *taking_over*: a partner is about to run and has not been released yet. "About
+        to" is the partner's own release rule: a real run in the running slot, or in the
+        one that starts within seconds - the quarter-hour run finishes a second before
+        the boundary, and the plan it hands back already gives the next slot to the
+        partner.
+
+        Both only ever keep a running load on, see `ManagedLoad._gate_on`.
+        """
+        slot_idle, taking_over = set(), set()
+        for members in self._exclusive_groups():
+            unused, starting = set(), set()
+            for item in members:
+                ctx = self._last_ctx_for.get(item.id)
+                if ctx is None or schedules.get(item.id) is None:
+                    continue
+                ctx = self._at_now(ctx, now)
+                plan = self._onto_anchor(schedules[item.id], anchor, ctx.anchor)
+                if not item.has_use_for_a_slot():
+                    if item.slot_is_planned(plan, ctx):
+                        unused.add(item.id)
+                elif not item.gate.released and item.is_about_to_run(plan, ctx):
+                    starting.add(item.id)
+            slot_idle |= {item.id for item in members if unused - {item.id}}
+            taking_over |= {item.id for item in members if starting - {item.id}}
+        return slot_idle, taking_over
+
+    def _group_has_compressor(self, item):
+        """Whether a partner in *item*'s exclusive group is released or drawing power."""
+        return any(
+            (other.gate is not None and other.gate.released)
+            or (self._fresh_power(other) or 0.0) > self._idle_w(other)
+            for other in self.instances
+            if other is not item and other.enabled and item.exclusive_group
+            and other.exclusive_group == item.exclusive_group
+        )
+
+    def _watch_controllers(self, now):
+        """
+        Look at the power meter of every load that watches its controller.
+
+        Read fresh rather than from the cycle's context: the optimizer answers every
+        two to three minutes and the cycle's readings can be five minutes old, which
+        is the whole time a stop takes to show. A group partner that is released or
+        drawing power has the compressor - the meter of this load reading nothing then
+        is the hand-over, not a stop.
+        """
+        for item in self.instances:
+            if not (item.enabled and item.detect_controller_stop and item.gate):
+                continue
+            # The machine's own sensors: one that cannot be read means the bus to the
+            # heat pump is out, and the power meter (often a template on that bus)
+            # cannot be trusted to read 0 W for a stop then.
+            temps = {}
+            unseen = []
+            for key, field_name in (("flow_c", "flow_temp_sensor"),
+                                    ("flow_target_c", "flow_target_sensor"),
+                                    ("return_c", "return_temp_sensor")):
+                sensor = str(item.config.get(field_name, "") or "").strip()
+                if sensor:
+                    value = self._read_float(sensor)
+                    if value is not None:
+                        temps[key] = value
+                    else:
+                        unseen.append(sensor)
+            compressor_on = None
+            sensor = str(item.config.get("compressor_sensor", "") or "").strip()
+            if sensor:
+                compressor_on = compressor_state(self.read_state(sensor))
+                if compressor_on is None:
+                    unseen.append(sensor)
+            item.controller_watch.observe(
+                now, item.gate.released, item.gate.released_since,
+                self._fresh_power(item), self._idle_w(item),
+                partner_busy=self._group_has_compressor(item), temps=temps,
+                unseen=unseen, compressor_on=compressor_on,
+            )
+
+    def _fresh_power(self, item):
+        """The load's power meter right now, None when there is none or no reading."""
+        sensor = str(item.config.get("power_sensor", "") or "").strip()
+        return self._read_float(sensor) if sensor else None
+
+    def drawing_now(self, item):
+        """Whether the appliance is drawing power, None when that cannot be told."""
+        power = self._fresh_power(item)
+        return None if power is None else power > self._idle_w(item)
+
+    def read_state(self, sensor):
+        """One entity right now, None when it cannot be read."""
+        try:
+            return self.sources.read_sensor(sensor)
+        except Exception:  # pylint: disable=broad-except
+            logger.debug("[LOADS] could not read %s", sensor, exc_info=True)
+            return None
+
+    def _read_float(self, sensor):
+        return self._reading_as_float(self.read_state(sensor), None)
+
+    @staticmethod
+    def _idle_w(item):
+        model = getattr(item, "model", None)
+        return max(float(getattr(model, "standby_threshold_w", 0) or 0), IDLE_POWER_W)
+
+    def _fresh_context(self, item, ctx_base):
+        """
+        *item*'s context for this pass, remembered for the optimizer's answers.
+
+        When the day has turned since the last one, the plan the load is holding is
+        moved onto the new midnight first. A load the optimizer places keeps its
+        schedule across cycles, and that schedule was indexed from yesterday's
+        midnight: read on today's grid it put the running slot a whole day early and
+        released nothing until the next optimizer run.
+        """
+        previous = self._last_ctx_for.get(item.id)
+        ctx = self._context_for(item, ctx_base)
+        if previous is not None:
+            item.reanchor_plan(
+                slots_between(previous.anchor, ctx.anchor, self.time_frame_base),
+                ctx.slot_count, ctx.anchor,
+            )
+        self._last_ctx_for[item.id] = ctx
+        return ctx
 
     def _onto_anchor(self, schedule, anchor, ctx_anchor):
         """*schedule*, counted from *anchor*, re-indexed to count from *ctx_anchor*."""
@@ -737,7 +992,7 @@ class ManagedLoadManager:
         current_slot = int((now - ctx.anchor).total_seconds() // self.time_frame_base)
         return replace(ctx, now=now, current_slot=current_slot)
 
-    def _value_of(self, item):
+    def _value_of(self, item, demand=None):
         """
         What a Wh delivered to this load is worth, which is also its price limit.
 
@@ -745,8 +1000,13 @@ class ManagedLoadManager:
         prefers running to not running, so the demand is met whatever it costs - but
         finite, so an unreachable target still degrades to a short plan rather than to
         an unbounded objective.
+
+        A demand whose price limit does not hold - a store under its soft or hard
+        limit - is worth the same as a load with none: where it may run is the
+        feasibility mask's business, and inside it the cheapest slots still win.
         """
-        if item.max_price_eur_per_wh is not None:
+        uncapped = demand is not None and demand.uncapped
+        if item.max_price_eur_per_wh is not None and not uncapped:
             return float(item.max_price_eur_per_wh)
         prices = self._series(self.sources.price, self.horizon_hours) or [0.0]
         return max(max(prices) * 10.0, UNCAPPED_VALUE_EUR_PER_WH)
@@ -779,7 +1039,7 @@ class ManagedLoadManager:
                 if other.id != item.id:
                     self._consume_budget(budget, other.last_plan)
 
-        ctx = self._context_for(item, ctx_base)
+        ctx = self._fresh_context(item, ctx_base)
         contribution, release = item.evaluate(ctx, budget_wh=budget)
         self._store_result(item, contribution, release)
         self._publish_standby(item, ctx)
@@ -853,6 +1113,59 @@ class ManagedLoadManager:
             )
         )
 
+    def planned_power_now_w(self, item):
+        """
+        The power the last plan gives *item* in the slot that is running, in W.
+
+        For a modulating heat pump that is the power curve's figure for the slot - what
+        the plan counts it at, not a setpoint: the release decides whether it runs, its
+        own controller how hard. None before the first plan.
+
+        Read from *now*, as `adopt_schedules` does and for the same reason: the context
+        of the last poll cycle is up to a cycle old, and its slot may have ended. Asked
+        of that slot, a plan that starts in the running one answers 0 W for an appliance
+        it has just released.
+        """
+        ctx = self._last_ctx_for.get(item.id)
+        plan = item.last_plan or []
+        if ctx is None or not plan:
+            return None
+        ctx = self._at_now(ctx, self._clock()[1])
+        index = ctx.current_slot
+        if not 0 <= index < len(plan):
+            return 0.0
+        power = float(plan[index]) / self._planned_hours(item, ctx)
+        # The remainder of a slot can be seconds long, and a second of disagreement
+        # about where it began then doubles the figure. The rating is the one bound
+        # that is always true.
+        limit = float(getattr(item.last_demand, "max_power_w", 0.0) or 0.0)
+        if limit > 0:
+            power = min(power, limit)
+        return round(power, 1)
+
+    @staticmethod
+    def _planned_hours(item, ctx):
+        """
+        The hours the plan in force spread the running slot's energy over.
+
+        A whole slot, unless a solver drew the plan up partway through this very slot:
+        its first step runs from that moment to the slot's end, so 150 Wh planned ten
+        minutes into a quarter hour is 1800 W for the five minutes left and not 600 W.
+        """
+        whole = ctx.hours_per_slot() or 1.0
+        planned_from = item.last_plan_from
+        if planned_from is None:
+            return whole
+        slot_start = ctx.anchor + timedelta(
+            seconds=ctx.current_slot * ctx.time_frame_base
+        )
+        if planned_from <= slot_start:
+            return whole
+        left = (
+            slot_start + timedelta(seconds=ctx.time_frame_base) - planned_from
+        ).total_seconds() / 3600.0
+        return min(whole, max(left, MIN_PLANNED_HOURS))
+
     def _record_decision(self, item, ctx, release, origin):
         """
         Journal one release decision and the plan behind it.
@@ -873,8 +1186,12 @@ class ManagedLoadManager:
             "released": bool(release.get("released")),
             "reason": release.get("reason", ""),
             "current_slot": ctx.current_slot,
+            # The gate's own verdict where it gave one. "Any energy in the slot" read
+            # true on the very decisions that stopped a load for too little of it.
             "planned_now": bool(
-                0 <= ctx.current_slot < len(plan) and plan[ctx.current_slot] > 0
+                release["planned_now"] if "planned_now" in release else (
+                    0 <= ctx.current_slot < len(plan) and plan[ctx.current_slot] > 0
+                )
             ),
             # A short digest of *which* slots, so churn is one GROUP BY rather than a
             # walk over a week of arrays.
@@ -890,6 +1207,16 @@ class ManagedLoadManager:
             "price_eur_per_wh": getattr(demand, "plan_price_eur_per_wh", None)
             if demand else None,
         }
+        if getattr(item, "detect_controller_stop", False):
+            # What the machine was doing when this was decided: whether its controller
+            # had stopped the run, and the flow, its target and the return then.
+            watch = item.controller_watch.status()
+            record["controller"] = {
+                key: watch.get(key) for key in (
+                    "stopped", "stopped_since", "cause", "power_w",
+                    "flow_c", "flow_target_c", "return_c", "compressor_on", "unseen",
+                )
+            }
         try:
             self.store.record_decision(item.id, ctx.now, record)
         except Exception:  # pylint: disable=broad-except
@@ -946,6 +1273,9 @@ class ManagedLoadManager:
         readings = self._read_sensors(item)
         measured, forecast_now = self._ambient_inputs(item, ctx_base, readings)
         ambient, ambient_source = self._ambient_series(item, ctx_base, readings)
+        cop_air, cop_air_measured, cop_air_forecast = self._cop_air_series(
+            item, ctx_base, readings
+        )
         return DemandContext(
             now=ctx_base.now,
             anchor=ctx_base.anchor,
@@ -961,6 +1291,9 @@ class ManagedLoadManager:
             ambient_source=ambient_source,
             ambient_measured_c=measured,
             ambient_forecast_c=forecast_now,
+            cop_air_temp_c=cop_air,
+            cop_air_measured_c=cop_air_measured,
+            cop_air_forecast_c=cop_air_forecast,
             readings=readings,
         )
 
@@ -1029,6 +1362,34 @@ class ManagedLoadManager:
             self._warn_missing_ambient(item)
         return [fallback_ambient_c(item.type)] * ctx.slot_count, AMBIENT_FALLBACK
 
+    def _cop_air_series(self, item, ctx, readings):
+        """
+        The air the heat pump itself draws from, one value per slot - or nothing.
+
+        Only for an instance with a ``cop_air_sensor``: an indoor store heated by an
+        outdoor air-source heat pump. Its losses go to the room it stands in, its COP
+        follows the weather, and one ambient series cannot be both. The outdoor
+        forecast, shifted onto this sensor hour by hour exactly like an outdoor load's
+        ambient; the reading held flat where there is no forecast; nothing where there
+        is neither, so the COP falls back to the surroundings as before.
+
+        Returns ``(series, measured, forecast_now)``.
+        """
+        if not _cop_air_sensor(item):
+            return [], None, None
+        measured = self._reading_as_float(readings.get("cop_air_sensor"), None)
+        hourly = self.sources.temperature_forecast() or []
+        if hourly:
+            raw = self._expand_hourly(hourly, ctx.slot_count)
+            slot = min(max(0, ctx.current_slot), len(raw) - 1)
+            series, _ = self._corrected_forecast(
+                item, raw, measured, ctx, key=_cop_air_key(item.id)
+            )
+            return series, measured, raw[slot]
+        if measured is not None:
+            return [measured] * ctx.slot_count, measured, None
+        return [], None, None
+
     @staticmethod
     def _sensor_ambient(readings):
         """The instance's own outdoor reading, or None."""
@@ -1040,7 +1401,7 @@ class ManagedLoadManager:
         except (ValueError, IndexError):
             return None
 
-    def _corrected_forecast(self, item, raw, measured, ctx):
+    def _corrected_forecast(self, item, raw, measured, ctx, key=None):
         """
         The forecast shifted onto this site, hour by hour.
 
@@ -1050,15 +1411,19 @@ class ManagedLoadManager:
         ends, and at the current cap it applied a night-time correction to tomorrow's
         afternoon.
         """
-        bias = self._ambient_bias.get(item.id)
+        # *key* keeps a second series of the same instance - the heat pump's own air -
+        # apart from its ambient: its own offsets, its own nowcast, its own trace.
+        key = key or item.id
+        bias = self._ambient_bias.get(key)
         if bias is None:
-            bias = self._ambient_bias[item.id] = AmbientBias()
+            bias = self._ambient_bias[key] = AmbientBias()
 
         slot = min(max(0, ctx.current_slot), len(raw) - 1)
         forecast_now = raw[slot]
         if measured is not None:
             bias.observe(ctx.now, measured, forecast_now)
-            self._warn_if_implausible(item, measured - forecast_now)
+            if key == item.id:
+                self._warn_if_implausible(item, measured - forecast_now)
 
         slots_per_day = max(1, 86400 // ctx.time_frame_base)
         slots_per_hour = max(1, ctx.slots_per_hour())
@@ -1078,14 +1443,16 @@ class ManagedLoadManager:
         # is a measurement and stands, but a sensor reporting nonsense must not drag a
         # two-day horizon with it.
         if measured is not None and 0 <= slot < len(corrected):
-            residual = self._smoothed_residual(item, ctx, measured - corrected[slot])
+            residual = self._smoothed_residual(
+                item, ctx, measured - corrected[slot], key=key
+            )
             projected = max(-MAX_OFFSET_K, min(MAX_OFFSET_K, residual))
             hours_per_slot = ctx.time_frame_base / 3600.0
             for index in range(slot, len(corrected)):
                 ahead = (index - slot) * hours_per_slot
                 corrected[index] += projected * 0.5 ** (ahead / NOWCAST_HALF_LIFE_HOURS)
 
-        self._ambient_trace[item.id] = (list(raw), list(corrected))
+        self._ambient_trace[key] = (list(raw), list(corrected))
 
         source = AMBIENT_CORRECTED if bias.offset(
             (slot % slots_per_day) // slots_per_hour
@@ -1142,7 +1509,7 @@ class ManagedLoadManager:
             "target_c": None if target is None else round(float(target), 2),
         }
 
-    def _smoothed_residual(self, item, ctx, gap):
+    def _smoothed_residual(self, item, ctx, gap, key=None):
         """
         Today's departure from the typical day, filtered.
 
@@ -1155,7 +1522,8 @@ class ManagedLoadManager:
         something, or a fixed clock would freeze the estimate forever; one poll
         interval is the floor.
         """
-        previous = self._ambient_residual.get(item.id)
+        key = key or item.id
+        previous = self._ambient_residual.get(key)
         if previous is None:
             smoothed = gap
         else:
@@ -1166,7 +1534,7 @@ class ManagedLoadManager:
             )
             keep = 0.5 ** (minutes / RESIDUAL_HALF_LIFE_MIN)
             smoothed = value * keep + gap * (1.0 - keep)
-        self._ambient_residual[item.id] = (ctx.now, smoothed)
+        self._ambient_residual[key] = (ctx.now, smoothed)
         return smoothed
 
     def ambient_series_state(self, item):
@@ -1470,7 +1838,7 @@ class ManagedLoadManager:
                 "timestamp": ctx.now,
                 "medium_c": float(str(temperature).strip().split()[0]),
                 "ambient_c": float(ambient) if ambient is not None else None,
-                "power_w": self._reading_as_float(ctx.readings.get("power_sensor"), 0.0),
+                "power_w": self._sampled_power(item, ctx.readings),
                 "cover_factor": item.model.cover_factor(ctx.readings)
                 if hasattr(item.model, "cover_factor") else 1.0,
                 # The state, not the multiplier. The multiplier is now an output of the
@@ -1491,12 +1859,27 @@ class ManagedLoadManager:
                 "solar_w": self._forecast_solar_w(ctx),
                 "ambient_measured_c": ctx.ambient_measured_c,
                 "ambient_forecast_c": ctx.ambient_forecast_c,
+                # The heat pump's own air, where it has one: what the COP is fitted
+                # against, and the two inputs its offsets are relearned from.
+                "cop_air_c": (
+                    ctx.cop_air_temp_c[min(ctx.current_slot, len(ctx.cop_air_temp_c) - 1)]
+                    if ctx.cop_air_temp_c else None
+                ),
+                "cop_air_measured_c": ctx.cop_air_measured_c,
+                "cop_air_forecast_c": ctx.cop_air_forecast_c,
             }
         except (ValueError, IndexError, TypeError):
             return
 
         if sample["ambient_c"] is None:
             return
+
+        # Whether the heat pump's controller had the circuit off, where a circuit
+        # sensor says so: a sample taken then shows a pump that was not allowed to
+        # run, not one that chose not to, and anything learning from runs can tell
+        # the two apart. Only recorded where the sensor is configured.
+        if getattr(item.model, "circuit_sensor", "") and hasattr(item.model, "circuit_off"):
+            sample["circuit_off"] = bool(item.model.circuit_off(ctx)[0])
 
         self.stats.samples_recorded += 1
         self._remember_medium(item.id, sample.get("timestamp"), sample.get("medium_c"))
@@ -1509,6 +1892,17 @@ class ManagedLoadManager:
                 self.store.save_model_state(item.id, item.model.status())
             except Exception:  # pylint: disable=broad-except
                 logger.debug("[LOADS] could not persist a sample", exc_info=True)
+
+    def _sampled_power(self, item, readings):
+        """
+        The power to record: 0 W without a meter, None where there is one it cannot read.
+
+        A meter that is briefly unavailable says nothing. Recorded as 0 W it told the
+        calibration that a running appliance had switched off.
+        """
+        if not str(item.config.get("power_sensor", "") or "").strip():
+            return 0.0
+        return self._reading_as_float(readings.get("power_sensor"), None)
 
     @staticmethod
     def _reading_as_float(value, default=0.0):
@@ -1541,11 +1935,53 @@ class ManagedLoadManager:
                 self._remember_medium(
                     item.id, sample.get("timestamp"), sample.get("medium_c")
                 )
+        self.restore_gates()
         if restored:
             logger.info(
                 "[LOADS] calibration seeded from %d recorded sample pairs", restored
             )
         return restored
+
+    def restore_gates(self):
+        """
+        Give every gate back the state it had before the restart, from the journal.
+
+        Returns how many were restored. A gate the journal cannot speak for is left to
+        the first cycle, which takes the appliance as running if it measurably is.
+        """
+        if self.store is None:
+            return 0
+        now = self._now()
+        restored = 0
+        for item in self.instances:
+            if item.gate is None or item.id in self._gate_settled:
+                continue
+            try:
+                rows = self.store.load_decisions(item.id, hours=12, limit=500)
+            except Exception:  # pylint: disable=broad-except
+                logger.debug("[LOADS] could not read the journal of '%s'", item.id,
+                             exc_info=True)
+                continue
+            if item.gate.restore(rows, now, GATE_RESTORE_MAX_AGE_S):
+                self._gate_settled.add(item.id)
+                restored += 1
+        return restored
+
+    def _adopt_running_at_startup(self, item, ctx):
+        """First cycle only: an appliance drawing power counts as running."""
+        if item.id in self._gate_settled:
+            return
+        self._gate_settled.add(item.id)
+        # Thermal loads only: a heat pump on at startup is one EOS let run. A dishwasher
+        # drawing power is one somebody started, and releasing it says nothing useful.
+        model = getattr(item, "model", None)
+        if item.gate is None or not hasattr(model, "standby_threshold_w"):
+            return
+        reading = ctx.readings.get("power_sensor")
+        if reading is None:
+            return
+        threshold = model.standby_threshold_w or IDLE_POWER_W
+        item.gate.adopt_running(self._reading_as_float(reading, None), threshold)
 
     # -- external control --------------------------------------------------------------------
 
@@ -1556,17 +1992,25 @@ class ManagedLoadManager:
         Samples written before the measurement was stored simply carry neither field and
         are skipped, so an upgraded install relearns over a day rather than failing.
         """
-        if not samples or not uses_outdoor_ambient(item.type):
+        if not samples:
             return
-        bias = self._ambient_bias.get(item.id)
-        if bias is None:
-            bias = self._ambient_bias[item.id] = AmbientBias()
-        for sample in samples:
-            bias.observe(
-                sample.get("timestamp"),
-                sample.get("ambient_measured_c"),
-                sample.get("ambient_forecast_c"),
+        series = []
+        if uses_outdoor_ambient(item.type):
+            series.append((item.id, "ambient_measured_c", "ambient_forecast_c"))
+        if _cop_air_sensor(item):
+            series.append(
+                (_cop_air_key(item.id), "cop_air_measured_c", "cop_air_forecast_c")
             )
+        for key, measured_field, forecast_field in series:
+            bias = self._ambient_bias.get(key)
+            if bias is None:
+                bias = self._ambient_bias[key] = AmbientBias()
+            for sample in samples:
+                bias.observe(
+                    sample.get("timestamp"),
+                    sample.get(measured_field),
+                    sample.get(forecast_field),
+                )
 
     def push(self, entry_id, payload, source=SOURCE_API):
         """
@@ -1734,6 +2178,7 @@ class ManagedLoadManager:
 
     def _publish_release(self, item, release):
         """Notify the outside world, but only when the decision actually changed."""
+        self.actions.wake()
         if release is None or self.on_release_change is None:
             return
         previous = self._published_release.get(item.id)
@@ -1765,6 +2210,9 @@ class ManagedLoadManager:
         medium = self.medium_series_state(item, self._last_ctx_for.get(item.id))
         if medium is not None:
             status["water_series"] = medium
+        actions = self.actions.status(item)
+        if actions is not None:
+            status["actions"] = actions
         return status
 
     def status(self):

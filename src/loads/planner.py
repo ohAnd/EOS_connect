@@ -77,6 +77,9 @@ def reasons_for_schedule(plan, demand, ctx):
     slot_wh = demand.max_power_w * ctx.hours_per_slot()
     outstanding = demand.total_wh - effective_wh(plan, demand.efficiency)
     covered = outstanding < slot_wh if slot_wh > 0 else outstanding <= 0
+    # The solver is given the mask closed after the deadline (see the manager's
+    # `_until_deadline`), so the slots it left out there were the deadline's doing.
+    deadline = demand.deadline_slot if demand.store is None else None
 
     reasons = []
     for index in range(ctx.slot_count):
@@ -84,6 +87,8 @@ def reasons_for_schedule(plan, demand, ctx):
             reasons.append(SLOT_PAST)
         elif index < len(plan) and plan[index] > 0:
             reasons.append(SLOT_PLANNED)
+        elif deadline is not None and index > deadline:
+            reasons.append(SLOT_DEADLINE)
         elif index < len(mask) and not mask[index]:
             reasons.append(
                 (detail[index] if index < len(detail) else None) or SLOT_INFEASIBLE
@@ -232,6 +237,7 @@ def _candidates(demand, ctx, caps, costs, options, reasons):
         if (
             options.max_price_eur_per_wh is not None
             and not demand.urgent
+            and not demand.uncapped
             and options.strategy != STRATEGY_PV_SURPLUS
             and cost > options.max_price_eur_per_wh
         ):
@@ -283,8 +289,8 @@ def plan_contingent(demand, ctx, options, budget_wh=None):
     if remaining <= 0:
         return plan
 
-    slot_capacity = demand.max_power_w * ctx.hours_per_slot()
-    if slot_capacity <= 0:
+    hours = ctx.hours_per_slot()
+    if demand.max_power_w * hours <= 0:
         logger.warning(
             "[LOADS] managed load has demand but no power rating - cannot place it"
         )
@@ -292,7 +298,9 @@ def plan_contingent(demand, ctx, options, budget_wh=None):
 
     caps = []
     for index in range(length):
-        cap = slot_capacity
+        # An appliance on a power curve draws its own power per slot (see
+        # `EnergyDemand.power_w`); everything else its rating.
+        cap = demand.power_at(index) * hours
         if budget_wh is not None:
             cap = min(cap, max(0.0, budget_wh[index]))
         caps.append(cap)

@@ -16,6 +16,10 @@ import os
 import time
 from datetime import timedelta
 
+try:
+    from timeseries_grid import parse_anchor, reanchor, slots_between
+except ImportError:  # imported as src.interfaces (tests)
+    from ...timeseries_grid import parse_anchor, reanchor, slots_between
 from .optimization_backend_evopt import (
     DEFAULT_TERMINAL_SOC_VALUE,
     EVOptBackend,
@@ -25,6 +29,7 @@ from .local_evopt.optimizer import (
     CbcSolverUnavailableError,
     GridConfig,
     ManagedLoadConfig,
+    PowerCurveConfig,
     ThermalStoreConfig,
     OptimizationStrategy,
     Optimizer,
@@ -33,6 +38,7 @@ from .local_evopt.optimizer import (
     probe_cbc_solver,
 )
 from .local_evopt import plan_stability
+from .local_evopt.horizon_grid import HorizonGrid
 
 logger = logging.getLogger("__main__")
 
@@ -76,6 +82,15 @@ MIN_RUN_SECONDS = 2.0
 #: loads and solves in well under a second; the floor only keeps a spent budget from
 #: turning it into a zero time limit.
 BASELINE_MIN_SECONDS = 5.0
+
+#: Beyond this many hours ahead the solver plans in steps of `COARSE_STEP_SECONDS`
+#: instead of single slots (see local_evopt.horizon_grid). Only the next hours are
+#: acted on and every plan is replaced minutes later; the far end only has to be good
+#: enough to place them against. Measured on a live install, the solve time grows
+#: far faster than the slot count: 2-4 s with ~100 quarter-hour slots, 6-38 s with
+#: ~200 after midnight. 0 plans the whole horizon in slots.
+FINE_HORIZON_HOURS = 24
+COARSE_STEP_SECONDS = 3600
 
 
 class LocalEVOptBackend(EVOptBackend):
@@ -123,6 +138,7 @@ class LocalEVOptBackend(EVOptBackend):
         max_grid_charge_w=None,
         plan_stability_weight=plan_stability.DEFAULT_WEIGHT,
         plan_stability_scope=plan_stability.SCOPE_MANAGED_LOADS,
+        fine_horizon_hours=FINE_HORIZON_HOURS,
     ):
         # base_url is not used in-process; pass a placeholder so parent __init__ is happy
         super().__init__(
@@ -152,6 +168,10 @@ class LocalEVOptBackend(EVOptBackend):
         self.plan_stability_weight = plan_stability_weight
         self.plan_stability_scope = plan_stability_scope
         self.plan_memory = plan_stability.PlanMemory(time_frame_base)
+        # Hours planned slot by slot before the horizon turns hourly; see HorizonGrid.
+        self.fine_horizon_hours = fine_horizon_hours
+        # The grid of the optimization in progress, for lining up the previous plan.
+        self._grid = None
         # Initialize rolling average runtime tracking (5-element circular buffer)
         self.last_optimization_runtimes = [0.0] * 5
         self.last_optimization_runtime_number = 0
@@ -275,12 +295,19 @@ class LocalEVOptBackend(EVOptBackend):
 
             budget_s = self._solve_budget(timeout)
             loads = self._managed_load_configs(managed_loads)
+            # Beyond the first day the solver works in hourly steps: the request and
+            # the loads go onto that grid here, the plan comes back off it below, and
+            # everything outside this method keeps seeing one value per slot.
+            grid = self._horizon_grid(evopt_request, loads)
+            self._grid = grid
+            solver_request = grid.compress_request(evopt_request)
+            solver_loads = [grid.compress_load(load) for load in loads]
             # Worked out here rather than per run: the charging curve may solve
             # several times, and every run has to be held against the same previous
             # plan, lined up from the same instant.
             plan_start = self._plan_start()
-            optimizer, evopt_response = self._solve_with_charge_curve(
-                evopt_request, eos_request, budget_s, loads,
+            optimizer, solver_response = self._solve_with_charge_curve(
+                solver_request, eos_request, budget_s, solver_loads,
                 managed_load_budget_w, charge_power_limit, plan_start,
             )
 
@@ -288,18 +315,26 @@ class LocalEVOptBackend(EVOptBackend):
             minutes, seconds = divmod(elapsed, 60)
             status_text = (
                 "best plan found within the time limit"
-                if evopt_response.get("time_limit_reached")
-                else evopt_response.get("status", "unknown")
+                if solver_response.get("time_limit_reached")
+                else solver_response.get("status", "unknown")
             )
             logger.info(
                 "[OPT-LocalEVopt] Solved in %d min %.2f sec (budget %s) — status: %s "
-                "(cbc: %s)",
+                "(cbc: %s) — %s",
                 int(minutes),
                 seconds,
                 f"{budget_s:.0f} s" if budget_s is not None else "none",
                 status_text,
                 self.cbc_path or "unresolved",
+                grid.describe(),
             )
+            rounds = getattr(optimizer, "power_curve_rounds", 0) if optimizer else 0
+            if rounds:
+                logger.info(
+                    "[OPT-LocalEVopt] Power curve: %d re-solve(s) to match heat pump "
+                    "power to the planned temperature",
+                    rounds,
+                )
 
             # Update rolling average runtime
             if all(r == 0 for r in self.last_optimization_runtimes):
@@ -310,7 +345,7 @@ class LocalEVOptBackend(EVOptBackend):
             avg_runtime = sum(self.last_optimization_runtimes) / 5
 
             # Guard: handle infeasible / non-optimal result
-            status = evopt_response.get("status", "")
+            status = solver_response.get("status", "")
             status_lower = status.lower() if isinstance(status, str) else ""
             if status_lower in ("infeasible", "unbounded", "undefined", "not solved"):
                 logger.warning(
@@ -318,17 +353,22 @@ class LocalEVOptBackend(EVOptBackend):
                     "returning safe EOS infeasible payload.",
                     status,
                 )
-                return self._infeasible_eos_response(evopt_response), avg_runtime
+                return self._infeasible_eos_response(solver_response), avg_runtime
 
+            # Back to one value per slot, as if the solver had planned in slots.
+            evopt_response = grid.expand_response(
+                solver_response, solver_request, solver_loads
+            )
             self._write_debug_file(evopt_response, "optimize_response_local_evopt.json")
-            self.plan_memory.remember(plan_start, optimizer.plan_series())
+            self.plan_memory.remember(plan_start, grid.expand_plan(optimizer.plan_series()))
 
             eos_response = self._transform_response_from_evopt_to_eos(
                 evopt_response, evopt_request, eos_request
             )
             eos_response["managed_loads"] = self._managed_load_schedules(evopt_response)
+            # On the solver's grid: the counterfactual solves the same steps again.
             eos_response["managed_loads_cost"] = self._managed_load_cost(
-                optimizer, evopt_request, evopt_response,
+                optimizer, solver_request, solver_response,
                 None if budget_s is None else budget_s - (time.time() - start_time),
             )
             return eos_response, avg_runtime
@@ -373,6 +413,29 @@ class LocalEVOptBackend(EVOptBackend):
             params["anchor"] + timedelta(seconds=params["current_slot"] * self.time_frame_base)
         ).astimezone(self.time_zone)
 
+    def _horizon_grid(self, evopt_request, loads=()):
+        """
+        The solver grid of this optimization: slots for the first `fine_horizon_hours`,
+        hourly steps aligned to the clock after - see local_evopt.horizon_grid.
+        """
+        n_slots = len((evopt_request.get("time_series") or {}).get("dt") or [])
+        try:
+            hours = float(getattr(self, "fine_horizon_hours", FINE_HORIZON_HOURS) or 0)
+        except (TypeError, ValueError):
+            hours = float(FINE_HORIZON_HOURS)
+        held = max(
+            [max(int(load.committed_on_slots or 0), int(load.committed_off_slots or 0),
+                 int(load.min_runtime_slots or 1)) for load in loads or ()] or [0]
+        )
+        return HorizonGrid(
+            n_slots=n_slots,
+            slot_seconds=self.time_frame_base,
+            fine_seconds=hours * 3600.0,
+            coarse_seconds=COARSE_STEP_SECONDS,
+            first_slot_of_day=self._calculate_time_parameters()["current_slot"],
+            min_fine_slots=held,
+        )
+
     def _attach_previous_plan(self, optimizer, plan_start):
         """Hand the optimizer the last plan, lined up with this one - see plan_stability."""
         scope = self.plan_stability_scope
@@ -384,7 +447,14 @@ class LocalEVOptBackend(EVOptBackend):
             else max(0.0, float(self.plan_stability_weight or 0.0))
         )
         if optimizer.plan_stability_weight > 0:
-            optimizer.previous_plan = self.plan_memory.previous(plan_start, optimizer.T)
+            grid = getattr(self, "_grid", None)
+            if grid is None or grid.n_steps != optimizer.T:
+                optimizer.previous_plan = self.plan_memory.previous(plan_start, optimizer.T)
+            else:
+                # Remembered in slots; lined up in slots, then summed onto the steps.
+                optimizer.previous_plan = grid.compress_previous(
+                    self.plan_memory.previous(plan_start, grid.n_slots)
+                )
 
     # pylint: disable=too-many-arguments,too-many-positional-arguments
     def _solve_with_charge_curve(self, evopt_request, eos_request, budget_s, loads,
@@ -658,9 +728,11 @@ class LocalEVOptBackend(EVOptBackend):
         for entry in managed_loads or []:
             if not isinstance(entry, dict):
                 continue
+            entry = self._on_run_anchor(entry)
             try:
                 power = float(entry.get("max_power_w", 0) or 0)
                 demand = float(entry.get("demand_wh", 0) or 0)
+                boost = max(0.0, float(entry.get("boost_wh", 0) or 0))
             except (TypeError, ValueError):
                 logger.warning(
                     "[OPT-LocalEVopt] managed load %r has unreadable numbers - skipping",
@@ -668,7 +740,7 @@ class LocalEVOptBackend(EVOptBackend):
                 )
                 continue
             store = self._solver_store(entry.get("store"))
-            if power <= 0 or (demand <= 0 and store is None):
+            if power <= 0 or (demand <= 0 and boost <= 0 and store is None):
                 continue
 
             mask = entry.get("feasible")
@@ -683,6 +755,8 @@ class LocalEVOptBackend(EVOptBackend):
                 min_runtime_slots=max(1, int(entry.get("min_runtime_slots", 1) or 1)),
                 urgent_wh=float(entry.get("urgent_wh", 0) or 0),
                 start_cost_eur=float(entry.get("start_cost_eur", 0) or 0),
+                start_wear_eur=max(0.0, float(entry.get("start_wear_eur", 0) or 0)),
+                start_loss_wh=max(0.0, float(entry.get("start_loss_wh", 0) or 0)),
                 max_slots_per_day=max(0, int(entry.get("max_slots_per_day", 0) or 0)),
                 day_index=self.to_solver_slots(entry.get("day_index"), fill=-1),
                 committed_on_slots=max(0, int(entry.get("committed_on_slots", 0) or 0)),
@@ -690,7 +764,14 @@ class LocalEVOptBackend(EVOptBackend):
                 committed_off_slots=max(0, int(entry.get("committed_off_slots", 0) or 0)),
                 efficiency=self._solver_efficiency(entry.get("efficiency")),
                 exclusive_group=str(entry.get("exclusive_group", "") or "").strip(),
+                stops_on_handover=bool(entry.get("stops_on_handover", False)),
                 store=store,
+                power_w=self._solver_power(entry.get("power_w")),
+                power_curve=(
+                    self._solver_power_curve(entry.get("power_curve"))
+                    if store is not None else None
+                ),
+                boost_wh=boost if store is None else 0.0,
             ))
         if configs:
             logger.debug(
@@ -698,6 +779,54 @@ class LocalEVOptBackend(EVOptBackend):
                 len(configs), ", ".join(c.id for c in configs),
             )
         return configs
+
+    # Per-slot record fields and their padding; undescribed slots stay closed.
+    _RECORD_SLOT_FIELDS = (("feasible", False), ("efficiency", 1.0), ("day_index", -1))
+    # Physical per-slot series: the last value is carried on rather than a fill.
+    _RECORD_CARRIED_FIELDS = ("power_w",)
+    _STORE_SLOT_FIELDS = ("loss_w_per_k", "ambient_c", "cop", "gain_wh")
+
+    def _on_run_anchor(self, entry):
+        """
+        *entry* with its per-slot fields counted from this run's midnight.
+
+        The manager stamps its records with the midnight its own cycle counted from.
+        For the first minutes of a day that is not this run's: a record from 23:59
+        rotated by a 00:03 clock handed the solver yesterday's air temperatures and
+        COPs. Re-indexed here, the solver sees the right hours whichever side of
+        midnight the record was made. Without an anchor it is taken as on this grid.
+        """
+        anchor = parse_anchor(entry.get("anchor"))
+        if anchor is None:
+            return entry
+        shift = slots_between(
+            anchor, self._calculate_time_parameters()["anchor"], self.time_frame_base
+        )
+        if shift == 0:
+            return entry
+        moved = dict(entry)
+        for key, fill in self._RECORD_SLOT_FIELDS:
+            if moved.get(key):
+                moved[key] = reanchor(moved[key], shift, fill)
+        for key in self._RECORD_CARRIED_FIELDS:
+            values = moved.get(key)
+            if values:
+                moved[key] = reanchor(values, shift, values[-1])
+        curve = moved.get("power_curve")
+        if isinstance(curve, dict) and curve.get("base_w"):
+            moved["power_curve"] = {
+                **curve, "base_w": reanchor(curve["base_w"], shift, curve["base_w"][-1]),
+            }
+        store = moved.get("store")
+        if isinstance(store, dict):
+            store = dict(store)
+            for key in self._STORE_SLOT_FIELDS:
+                values = store.get(key)
+                if values:
+                    # Carried on, not zeroed: the last air temperature beats 0 C.
+                    store[key] = reanchor(values, shift, values[-1])
+            moved["store"] = store
+        return moved
 
     def _solver_store(self, store):
         """
@@ -733,6 +862,46 @@ class LocalEVOptBackend(EVOptBackend):
                 "[OPT-LocalEVopt] unreadable thermal store - falling back to the "
                 "load's energy demand, and where it has none the load is left to "
                 "plan itself this cycle"
+            )
+            return None
+
+    def _solver_power(self, series):
+        """A per-slot power series in solver space, or None for a load at its rating."""
+        if not series:
+            return None
+        try:
+            values = [float(value) for value in series]
+        except (TypeError, ValueError):
+            logger.warning("[OPT-LocalEVopt] unreadable power series - planning at the rating")
+            return None
+        return self.to_solver_slots(values, fill=values[-1])
+
+    def _solver_power_curve(self, curve):
+        """
+        A load's power curve in solver space, or None.
+
+        Unreadable is not fatal: the per-slot powers the model worked out still go to
+        the solver, only without being moved to the temperature it plans.
+        """
+        if not isinstance(curve, dict) or not curve.get("base_w"):
+            return None
+        try:
+            base = [float(value) for value in curve["base_w"]]
+            return PowerCurveConfig(
+                base_w=self.to_solver_slots(base, fill=base[-1]),
+                store_w_per_k=float(curve.get("store_w_per_k") or 0.0),
+                ref_c=float(curve.get("ref_c") or 0.0),
+                min_w=float(curve.get("min_w") or 0.0),
+                max_w=float(curve.get("max_w") or 0.0),
+                cop_factor=[
+                    (float(power), float(factor))
+                    for power, factor in (curve.get("cop_factor") or [])
+                ],
+            )
+        except (KeyError, TypeError, ValueError):
+            logger.warning(
+                "[OPT-LocalEVopt] unreadable power curve - planning the load at the "
+                "per-slot powers it came with"
             )
             return None
 

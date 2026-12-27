@@ -207,6 +207,16 @@ PRESETS = {
             # A window has to span a real change of the house, not a flicker of one
             # room: 0.2 K, against the three sensor ticks that serve a pool.
             "min_window_change_k": 0.2,
+            # Its windows move by tenths, so a loss they cannot explain is noise.
+            "prove_loss": True,
+            # And the windows cannot learn a house at all: the screed holds a run's heat
+            # back for hours, so they explained 8 % of the heat flow and the loss stayed
+            # at its guess, while the capacity was never learned in the first place. A
+            # house learns both from how well it forecast instead (house_fit).
+            "learn_capacity": True,
+            # A heat meter's COP line held to the meter's own total of the last days,
+            # defrosts included (see calibration.BALANCE_DAYS).
+            "heat_balance": True,
         },
         "defaults": {
             **building.DEFAULT_INPUTS,
@@ -253,6 +263,8 @@ PRESETS = {
             "max_runtime_hours_per_day": 0,
             "strategy": "combined",
             "ttl_minutes": 1440,
+            # Usually a program to start, and starting it twice is one time too many.
+            "actions_repeat_minutes": 0,
         },
     },
     TYPE_EXTERNAL_PROFILE: {
