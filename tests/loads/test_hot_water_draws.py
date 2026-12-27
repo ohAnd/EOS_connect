@@ -52,7 +52,8 @@ def _drawing(moment, draws):
 
 
 def _simulate_tank(days=10, draws=DRAWS, settling_k=0.0, step_minutes=5,
-                   heat_hours=None, start_dip_k=0.0, unmetered_hours=(), cop=None):
+                   heat_hours=None, start_dip_k=0.0, unmetered_hours=(), cop=None,
+                   loss=TRUE_K):
     """
     Roll a tank forward and emit what an install records.
 
@@ -66,7 +67,8 @@ def _simulate_tank(days=10, draws=DRAWS, settling_k=0.0, step_minutes=5,
     heater starts, decaying over a quarter of an hour: cold water stirred past a sensor
     part-way up. Heat put in during *unmetered_hours* is recorded at 0 W, as a heat
     pump's own anti-legionella run was in #440. *cop* gives the heat per Wh at a tank
-    temperature, for a heat pump instead of an element.
+    temperature, for a heat pump instead of an element. *loss* is the tank's true heat
+    loss coefficient.
     """
     capacity = WH_PER_M3_PER_K * VOLUME
     step_h = step_minutes / 60.0
@@ -102,7 +104,7 @@ def _simulate_tank(days=10, draws=DRAWS, settling_k=0.0, step_minutes=5,
             "power_w": HEATER_W if metered else 0.0,
             "solar_w": 0.0,
         })
-        loss_w = TRUE_K * SURFACE * (temp - AMBIENT)
+        loss_w = loss * SURFACE * (temp - AMBIENT)
         heat_w = HEATER_W * (cop(temp) if cop else 1.0) if heating else 0.0
         temp += (heat_w - loss_w - _drawing(moment, draws)) * step_h / capacity
         if since_stop_h is not None:
@@ -365,6 +367,36 @@ def _tank(learned=True):
     if learned:
         model.calibrator.observe_series(_simulate_tank(heat_hours=NIGHT))
     return model
+
+
+# A 300 l tank of energy class B: about 2.2 W/K over its 3.5 m2.
+WELL_INSULATED_K = 0.63
+
+
+def test_a_well_insulated_tank_is_measured_below_the_pool_s_floor():
+    """The floor of 1.0 is a pool's; a tank of class B sits at 0.63 (#440)."""
+    tank = build_model({
+        "id": "dhw", "type": TYPE_HOT_WATER_TANK, "temp_sensor": "sensor.dhw",
+        "volume_m3": VOLUME, "surface_m2": SURFACE, "heat_loss_w_per_m2_k": 1.5,
+        "cop_nominal": 1.0, "cop_air_coeff": 0.0, "target_temp": 50.0,
+    })
+    tank.calibrator.observe_series(
+        _simulate_tank(heat_hours=NIGHT, loss=WELL_INSULATED_K)
+    )
+    assert tank.calibrator.loss_coefficient == pytest.approx(WELL_INSULATED_K, rel=0.15)
+
+
+@pytest.mark.parametrize("type_name", ["hot_water_tank", "buffer_tank"])
+def test_a_tank_keeps_a_low_loss_typed_in(type_name):
+    """A value the settings accept is not raised to 1.0 without a word."""
+    tank = build_model({"id": "x", "type": type_name, "heat_loss_w_per_m2_k": 0.6})
+    assert tank.calibrator.loss_coefficient == pytest.approx(0.6)
+
+
+@pytest.mark.parametrize("type_name", ["pool_heatpump", "sauna"])
+def test_the_other_stores_keep_their_floor(type_name):
+    store = build_model({"id": "x", "type": type_name, "heat_loss_w_per_m2_k": 0.6})
+    assert store.calibrator.loss_coefficient == pytest.approx(1.0)
 
 
 def test_only_a_hot_water_tank_learns_draws():

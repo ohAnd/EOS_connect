@@ -58,6 +58,13 @@ PROFILE_SOURCE_TIMESERIES = "timeseries"
 COVER_TYPES = (TYPE_POOL_HEATPUMP,)
 SEASON_TYPES = (TYPE_POOL_HEATPUMP,)
 
+# The lowest heat loss coefficient, in W/(m2 K), a tank indoors is believed at. The
+# general floor of 1.0 suits a pool; a foam-insulated tank sits below it - a 300 l tank
+# of energy class B loses about 2.2 W/K over 3.5 m2, which is 0.63, and class A about
+# half that. The floor also bounds a value typed in, which would otherwise be raised
+# to 1.0 without a word.
+TANK_LOSS_COEFFICIENT_MIN = 0.2
+
 
 PRESETS = {
     TYPE_POOL_HEATPUMP: {
@@ -128,7 +135,10 @@ PRESETS = {
         # The one store with a tap: a fast fall while idle is hot water drawn, learned
         # per hour of the day rather than spread over it as heat loss. See
         # ThermalCalibrator.learn_draws.
-        "calibration": {"learn_draws": True},
+        "calibration": {
+            "learn_draws": True,
+            "loss_coefficient_min": TANK_LOSS_COEFFICIENT_MIN,
+        },
         "default_ambient_c": 18.0,
         "defaults": {
             "volume_m3": 0.3,
@@ -155,6 +165,7 @@ PRESETS = {
         "label": "Buffer tank",
         "model": ThermalStorageModel,
         "ambient": AMBIENT_INDOOR,
+        "calibration": {"loss_coefficient_min": TANK_LOSS_COEFFICIENT_MIN},
         "default_ambient_c": 18.0,
         "defaults": {
             "volume_m3": 0.8,
