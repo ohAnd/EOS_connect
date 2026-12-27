@@ -284,6 +284,21 @@ def test_a_restart_during_the_run_does_not_press_it_again(make_manager, installa
     assert house.tick() == []
 
 
+def test_a_restart_during_the_run_keeps_the_power_deadband(make_manager, installation):
+    """A run taken over after a restart counts as sent at its power, deadband included."""
+    entry = dict(
+        HEATING, actions_repeat_minutes=0, on_release=[_set_temperature("{{ power }}")]
+    )
+    house = House(make_manager, installation, entry)
+    installation.sensors["sensor.power"] = 2000.0
+    house.release(True, 1000.0)
+    assert house.tick() == []
+    house.release(True, 1040.0)
+    assert house.tick() == [], "within the deadband"
+    house.release(True, 1500.0)
+    assert len(house.tick()) == 1, "beyond it"
+
+
 def _pushed(house, wh=950.0):
     house.manager.push("dishwasher", {"total_wh": wh, "ttl_minutes": 1440})
 

@@ -245,6 +245,7 @@ class LoadActions:
         repeat = self._repeat_seconds(item) if phase != PHASE_HANDBACK else 0.0
         if self._already_started(item, sent, phase, repeat):
             sent.phase, sent.signature, sent.sent_at = phase, signature, self._clock()
+            sent.power_w = power_w
         due = (
             sent.phase != phase
             or sent.signature != signature
