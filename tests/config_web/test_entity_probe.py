@@ -234,6 +234,47 @@ class TestItProbesTheConnectionTheSectionActuallyUses:
         assert args.args[0] == "homeassistant"
         assert args.args[2] == "http://central.local:8123"
 
+    EVCC_CENTRAL = {
+        "data_source.type": "evcc",
+        "data_source.url": "http://evcc.local:7070",
+        "data_source.supplementary_type": "homeassistant",
+        "data_source.supplementary_url": "http://ha.local:8123",
+    }
+
+    def test_an_ha_entity_id_is_probed_from_the_supplementary_source(self, client):
+        """With EVCC as the central source, the name decides the connection.
+
+        ``is_evcc_state_key`` used to claim every dotted name that did not start
+        with ``sensor.``, so a binary_sensor circuit gate was probed - and read
+        by the interface - from EVCC's state document, which reports exactly
+        that it has no such key.
+        """
+        args = self._probe_args(
+            client,
+            {
+                "key": "managed_loads.circuit_sensor",
+                "managed_loads.circuit_sensor": "binary_sensor.warmepumpe_kreis_hk1_aktiv",
+                **self.EVCC_CENTRAL,
+            },
+        )
+
+        assert args.args[0] == "homeassistant"
+        assert args.args[2] == "http://ha.local:8123"
+
+    def test_an_evcc_state_key_is_still_probed_from_evcc_itself(self, client):
+        """The fix only widens the entity-id shape test, nothing else."""
+        args = self._probe_args(
+            client,
+            {
+                "key": "battery.soc_sensor",
+                "battery.soc_sensor": "battery.soc",
+                **self.EVCC_CENTRAL,
+            },
+        )
+
+        assert args.args[0] == "evcc"
+        assert args.args[2] == "http://evcc.local:7070"
+
 
 class TestEvccVirtualEntityProbes:
     """Virtual entities answer from history, not from /api/states.

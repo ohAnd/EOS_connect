@@ -79,8 +79,27 @@ def test_a_state_key_may_or_may_not_be_dotted(name):
     assert is_evcc_state_key(name)
 
 
-@pytest.mark.parametrize("name", ["sensor.house_power", "group:home", "", None])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "sensor.house_power",
+        "binary_sensor.warmepumpe_kreis_hk1_aktiv",
+        "switch.heating_circuit",
+        "input_boolean.away_mode",
+        "select.run_mode",
+        "number.charge_limit",
+        "group:home",
+        "",
+        None,
+    ],
+)
 def test_entity_ids_and_references_are_not_state_keys(name):
+    """Any dotted Home Assistant id, not only ``sensor.``, is not a state key.
+
+    The circuit, compressor and controller-stop gates of the heat pump loads
+    are ``binary_sensor.`` ids; with ``sensor.`` alone as the tell, the EVCC
+    connection was asked for them and nothing came back, forever.
+    """
     assert not is_evcc_state_key(name)
 
 
@@ -114,6 +133,18 @@ class TestWhichConnectionAnswers:
 
     def test_a_home_assistant_entity_goes_to_the_second_connection(self):
         assert connection_for("sensor.washer", self.EVCC, self.HA) is self.HA
+
+    def test_a_binary_sensor_entity_goes_to_the_second_connection(self):
+        """The heat pump loads' circuit and compressor gates are binary_sensor ids.
+
+        With only ``sensor.`` recognized as an entity id, these went to the
+        EVCC connection, which answered for them in its state document with
+        exactly nothing. Without a second connection there is no answer at
+        all - None, not a request EVCC could only 404.
+        """
+        name = "binary_sensor.warmepumpe_kreis_hk1_aktiv"
+        assert connection_for(name, self.EVCC, self.HA) is self.HA
+        assert connection_for(name, self.EVCC, None) is None
 
     def test_nothing_answers_when_there_is_no_second_connection(self):
         """None, not the EVCC connection - a request there could only 404."""

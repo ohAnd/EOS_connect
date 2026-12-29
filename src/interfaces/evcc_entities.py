@@ -93,17 +93,90 @@ def evcc_entity_parts(name):
     return parts[1], (parts[2] if len(parts) == 3 else None)
 
 
+# Home Assistant entity ids and EVCC state keys are dotted in exactly the same
+# way, so only the domain tells them apart: ``sensor.house_power`` is an entity
+# id, ``battery.soc`` is a path into EVCC's state document. Curated to the
+# domains these settings read - no EVCC state key starts with one of them, while
+# a binary_sensor, switch, input_boolean or select is as unmistakable as sensor.
+# used to be. A custom integration outside the list keeps answering False here;
+# extend it when one bites.
+_HA_ENTITY_DOMAINS = (
+    "alarm_control_panel",
+    "air_quality",
+    "automation",
+    "binary_sensor",
+    "button",
+    "calendar",
+    "camera",
+    "climate",
+    "cover",
+    "datetime",
+    "device_tracker",
+    "event",
+    "fan",
+    "group",
+    "humidifier",
+    "image",
+    "input_boolean",
+    "input_button",
+    "input_datetime",
+    "input_number",
+    "input_select",
+    "input_text",
+    "light",
+    "lock",
+    "media_player",
+    "number",
+    "person",
+    "remote",
+    "scene",
+    "script",
+    "select",
+    "sensor",
+    "siren",
+    "switch",
+    "time",
+    "todo",
+    "update",
+    "valve",
+    "vacuum",
+    "water_heater",
+    "weather",
+)
+
+
+def is_home_assistant_entity_id(name) -> bool:
+    """Whether *name* is shaped like a Home Assistant entity id.
+
+    ``<known-domain>.<rest>`` - the shape that answers from ``/api/states``
+    rather than from inside EVCC's state document. Deliberately generous about
+    the slug - an empty one still counts, because ``ha_entity_connection`` uses
+    ``sensor.`` itself as the name it asks the rule about.
+    """
+    if not name or not isinstance(name, str):
+        return False
+    parts = name.strip().split(".", 1)
+    return len(parts) == 2 and parts[0] in _HA_ENTITY_DOMAINS
+
+
 def is_evcc_state_key(name) -> bool:
     """Whether *name* addresses EVCC's live state document.
 
     ``battery.soc`` is dotted, ``pvEnergy`` is not - both are keys in the same
-    document, so the dot cannot be the test. What it is *not* is a Home Assistant
-    entity id, and ``sensor.`` is what makes one unmistakable.
+    document, so the dot cannot be the test. What it is *not* is a Home
+    Assistant entity id, and an entity id opens with an integration domain:
+    ``sensor.`` was only ever the one such prefix this knew, so a binary_sensor
+    circuit gate was served to the EVCC connection - which has no such key in
+    its state document - and read back as nothing at all, forever.
     """
     if not name or not isinstance(name, str):
         return False
     stripped = name.strip()
-    return bool(stripped) and ":" not in stripped and not stripped.startswith("sensor.")
+    return (
+        bool(stripped)
+        and ":" not in stripped
+        and not is_home_assistant_entity_id(stripped)
+    )
 
 
 def evcc_history_params(entity, start, end, aggregate="15m"):
