@@ -153,6 +153,7 @@ class BatteryInterface:
         self.on_bat_max_changed = on_bat_max_changed
         self.base_control = base_control  # Store reference to base_control
         self.min_soc_set = config.get("min_soc_percentage", 0)
+        self._inverter_min_soc = 0.0
         self.max_soc_set = config.get("max_soc_percentage", 100)
         self.price_euro_per_wh = float(config.get("price_euro_per_wh_accu", 0.0))
         self.price_sensor = config.get("price_euro_per_wh_sensor", "")
@@ -559,13 +560,37 @@ class BatteryInterface:
         """
         Returns the current usable capacity of the battery.
         """
-        return round(self.current_usable_capacity, 2)
+        return round(self._calculate_usable_capacity(), 2)
 
     def get_min_soc(self):
         """
         Returns the minimum state of charge (SOC) percentage of the battery.
         """
-        return self.min_soc_set
+        return max(self.min_soc_set, self._inverter_min_soc)
+
+    def set_inverter_min_soc(self, min_soc_pct: float) -> None:
+        """Apply the inverter's runtime floor alongside the local setting."""
+        previous_min_soc = self.get_min_soc()
+        self._inverter_min_soc = min_soc_pct
+        effective_min_soc = self.get_min_soc()
+        if effective_min_soc != previous_min_soc:
+            logger.info(
+                "[BATTERY-IF] EOS Connect minimum SoC updated from %g%% to %g%% "
+                "(inverter-based limit %g%%, local minimum %g%%, current SoC %g%%)",
+                previous_min_soc,
+                effective_min_soc,
+                min_soc_pct,
+                self.min_soc_set,
+                self.current_soc,
+            )
+
+    def _calculate_usable_capacity(self) -> float:
+        return (
+            self.battery_data.get("capacity_wh", 0)
+            * self.battery_data.get("discharge_efficiency", 1.0)
+            * max(0, self.current_soc - self.get_min_soc())
+            / 100
+        )
 
     def get_price_euro_per_wh(self):
         """
@@ -891,18 +916,7 @@ class BatteryInterface:
             try:
                 self.__battery_request_current_soc()
                 self.__battery_request_current_temp()
-                self.current_usable_capacity = max(
-                    0,
-                    (
-                        self.battery_data.get("capacity_wh", 0)
-                        * self.battery_data.get("discharge_efficiency", 1.0)
-                        * (
-                            self.current_soc
-                            - self.battery_data.get("min_soc_percentage", 0)
-                        )
-                        / 100
-                    ),
-                )
+                self.current_usable_capacity = self._calculate_usable_capacity()
                 self.__get_max_charge_power_dyn()
                 self.__update_price_euro_per_wh()
 
@@ -956,15 +970,7 @@ class BatteryInterface:
         # Ensure we have current SOC, temperature and usable capacity before calculation
         self.__battery_request_current_soc()
         self.__battery_request_current_temp()
-        self.current_usable_capacity = max(
-            0,
-            (
-                self.battery_data.get("capacity_wh", 0)
-                * self.battery_data.get("discharge_efficiency", 1.0)
-                * (self.current_soc - self.battery_data.get("min_soc_percentage", 0))
-                / 100
-            ),
-        )
+        self.current_usable_capacity = self._calculate_usable_capacity()
 
         # **FIX: Set timestamp BEFORE calculation to prevent race condition**
         self.price_handler.last_price_calculation = (
