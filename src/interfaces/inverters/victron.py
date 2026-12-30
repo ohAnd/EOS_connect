@@ -158,6 +158,9 @@ class VictronInverter(BaseInverter):
         # ESS state management
         self._saved_ess_state: dict[Reg, int] | None = None
         self._pv_priority_restore_pending = False
+        # The control command that arrived while that restore was pending, replayed
+        # once it goes through: (name, args). Only the latest one counts.
+        self._deferred_command: tuple[str, tuple] | None = None
         # True while "avoid discharge" holds the battery via a raised ESS min SoC
         self._min_soc_override_active: bool = False
         # The minimum this hold has written, so the refresh only ever ratchets up
@@ -868,6 +871,7 @@ class VictronInverter(BaseInverter):
                     "needed, and send dynamic setpoints to registers 37, 40 and 41."
                 )
             return
+        self._deferred_command = None
         if self.avoid_discharge_method == AVOID_DISCHARGE_MIN_SOC:
             logger.info(
                 "[VictronModbus] Setting hold mode, avoid discharge (ESS minimum SoC)"
@@ -880,6 +884,7 @@ class VictronInverter(BaseInverter):
         targets = dict.fromkeys(_VE_BUS_SETPOINTS, 0)
         if self.avoid_discharge_method == AVOID_DISCHARGE_PV_PRIORITY:
             if self._pv_priority_restore_pending:
+                self._defer("set_mode_avoid_discharge")
                 return
             if self._pv_priority_error:
                 # Raising here would escape change_control_state() and take the
@@ -960,6 +965,30 @@ class VictronInverter(BaseInverter):
             return
         self._saved_ess_state = None
         self._pv_priority_restore_pending = False
+        self._replay_deferred_command()
+
+    def _defer(self, name, *args):
+        """Keep a command the pending restore turned away, to send it afterwards.
+
+        Dropping it instead left the inverter in whatever mode the restore
+        produced until the next state change - for a grid charge requested
+        during a short Modbus outage, that could be the whole night window.
+        """
+        if self._deferred_command != (name, args):
+            logger.info(
+                "[VictronModbus] %s waits until the previous ESS mode is restored",
+                name,
+            )
+        self._deferred_command = (name, args)
+
+    def _replay_deferred_command(self):
+        """Send the command that waited for the restore, once."""
+        if self._deferred_command is None:
+            return
+        name, args = self._deferred_command
+        self._deferred_command = None
+        logger.info("[VictronModbus] ESS mode restored, applying %s now", name)
+        getattr(self, name)(*args)
 
     def set_mode_allow_discharge(self):
         """Set the inverter back to normal ESS operation (allow discharge)."""
@@ -972,6 +1001,9 @@ class VictronInverter(BaseInverter):
                     "switched it, so the GX can resume its own regulation."
                 )
             return
+        # The latest command wins: a charge that was waiting for the restore is
+        # no longer wanted.
+        self._deferred_command = None
         logger.info("[VictronModbus] Setting discharge mode, allow discharge")
 
         # Release a min_soc hold first: it lives in normal ESS mode, so the
@@ -1080,7 +1112,9 @@ class VictronInverter(BaseInverter):
             return
         if charge_power_w is None:
             raise TypeError("charge_power_w must be a number")
+        self._deferred_command = None
         if self._pv_priority_restore_pending:
+            self._defer("set_mode_force_charge", charge_power_w)
             return
 
         charge_power_w = float(charge_power_w)
@@ -1172,7 +1206,9 @@ class VictronInverter(BaseInverter):
                     "Would stop the PV-priority discharge hold."
                 )
             return False
+        self._deferred_command = None
         if self._pv_priority_restore_pending:
+            self._defer("set_mode_force_discharge", discharge_power_w, grid_export_w)
             return False
 
         power = grid_export_w if grid_export_w is not None else discharge_power_w

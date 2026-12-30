@@ -1474,3 +1474,93 @@ class TestVictronRestoreBatteryLifeState:
 
         assert (ADDR_BL_STATE, 10) in gx_victron.client.writes
         assert (ADDR_BL_STATE, 0) not in gx_victron.client.writes
+
+
+def _restore_pending_after_a_hold(inv, monkeypatch):
+    """A PV priority hold released while the GX does not answer: restore pending."""
+
+    def offline(*args, **kwargs):
+        raise RuntimeError("GX unavailable")
+
+    inv.set_mode_avoid_discharge()
+    with monkeypatch.context() as unavailable:
+        unavailable.setattr(inv, "write_register_verified", offline)
+        inv.set_mode_allow_discharge()
+    # pylint: disable-next=protected-access
+    assert inv._pv_priority_restore_pending
+
+
+def _spy(inv, monkeypatch, name):
+    calls = []
+    original = getattr(inv, name)
+
+    def spy(*args):
+        calls.append(args)
+        return original(*args)
+
+    monkeypatch.setattr(inv, name, spy)
+    return calls
+
+
+def test_a_charge_turned_away_by_a_pending_restore_follows_it(
+    make_min_soc_victron, monkeypatch
+):
+    """A short Modbus outage at the start of a night window must not cost the window.
+
+    The charge used to be dropped while the previous ESS mode was still to be
+    restored, and nothing sent it again until the next state change.
+    """
+    inv = make_min_soc_victron(victron_avoid_discharge_method="pv_priority")
+    try:
+        _restore_pending_after_a_hold(inv, monkeypatch)
+        charges = _spy(inv, monkeypatch, "set_mode_force_charge")
+
+        inv.set_mode_force_charge(5000)
+        assert inv.client.store[ADDR_HUB4MODE] == 3  # still the hold's mode
+        assert charges == [(5000,)]
+
+        inv.retry_pv_priority_restore()
+        # pylint: disable-next=protected-access
+        assert not inv._pv_priority_restore_pending
+        assert charges == [(5000,), (5000,)]
+        assert inv._vebus_keepalive_thread is not None  # charging setpoints run
+
+        inv.retry_pv_priority_restore()
+        assert len(charges) == 2  # replayed once, not on every pass
+    finally:
+        inv.set_mode_allow_discharge()
+
+
+def test_a_later_allow_discharge_drops_the_waiting_charge(
+    make_min_soc_victron, monkeypatch
+):
+    """Only the latest command counts - the plan has moved on."""
+    inv = make_min_soc_victron(victron_avoid_discharge_method="pv_priority")
+    try:
+        _restore_pending_after_a_hold(inv, monkeypatch)
+        charges = _spy(inv, monkeypatch, "set_mode_force_charge")
+
+        inv.set_mode_force_charge(5000)
+        inv.set_mode_allow_discharge()  # restore goes through here
+
+        assert charges == [(5000,)]
+        assert inv.client.store[ADDR_HUB4MODE] == 1
+        assert inv._vebus_keepalive_thread is None
+    finally:
+        inv.set_mode_allow_discharge()
+
+
+def test_a_discharge_to_grid_turned_away_follows_the_restore(
+    make_min_soc_victron, monkeypatch
+):
+    inv = make_min_soc_victron(victron_avoid_discharge_method="pv_priority")
+    try:
+        _restore_pending_after_a_hold(inv, monkeypatch)
+        discharges = _spy(inv, monkeypatch, "set_mode_force_discharge")
+
+        assert inv.set_mode_force_discharge(3000, 2000) is False
+        inv.retry_pv_priority_restore()
+
+        assert discharges == [(3000, 2000), (3000, 2000)]
+    finally:
+        inv.set_mode_allow_discharge()
