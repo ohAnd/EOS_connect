@@ -1076,7 +1076,7 @@ class ControlsManager {
             : 'How this was worked out &middot; calibration '
               + this._managedLoadCalibrationState(model).headline;
 
-        return `<details data-load="${this.escapeHtml(key)}"${open}
+        return `<details class="ml-workings" data-load="${this.escapeHtml(key)}"${open}
                      ontoggle="controlsManager.rememberDisclosure(this)"
                      style="margin-top:10px;border-top:1px solid rgba(255,255,255,0.08);
                             padding-top:8px;">

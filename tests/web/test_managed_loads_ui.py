@@ -1538,3 +1538,20 @@ def test_a_plan_without_an_anchor_still_counts_from_today(page):
         }"""
     )
     assert now_bar == 3
+
+
+def test_the_fold_shows_an_arrow_that_turns_when_opened(page):
+    """
+    The summary line hides the browser's own marker, so without a chevron of its own
+    it reads as plain text and nobody finds what is behind it (#452).
+    """
+    _open_overlay(page)
+    rotation = """() => getComputedStyle(
+        document.querySelector('#full_screen_content details.ml-workings > summary'),
+        '::before').transform"""
+    shut = page.evaluate(rotation)
+    assert shut not in ("none", ""), shut
+
+    page.click("#full_screen_content summary:has-text('How this was worked out')")
+    page.wait_for_timeout(300)
+    assert page.evaluate(rotation) != shut
