@@ -181,6 +181,24 @@ def test_every_managed_load_type_has_a_profile_section():
     )
 
 
+
+def test_the_evcc_keys_kept_beside_openhab_are_the_ones_documented():
+    """The data source page names EVCC's undotted keys that stay with EVCC.
+
+    Beside an openHAB connection every other undotted name is read as an openHAB
+    item, so the sentence is a complete list - and a key added in
+    ``evcc_entities`` without it would route differently from what the page says.
+    """
+    # pylint: disable-next=import-outside-toplevel
+    from src.interfaces.evcc_entities import _EVCC_UNDOTTED_STATE_KEYS
+
+    html = (DOCS / "user-guide/config-data.html").read_text(encoding="utf-8")
+    sentence = re.search(r"only EVCC's own (.*?) stay with EVCC", html, re.S)
+    assert sentence, "the openHAB sentence is gone from config-data.html"
+    documented = set(re.findall(r"<code>([^<]+)</code>", sentence.group(1)))
+
+    assert documented == set(_EVCC_UNDOTTED_STATE_KEYS)
+
 def test_schema_section_mounts_name_real_sections():
     """``data-schema-section`` renders nothing for a section that does not exist.
 

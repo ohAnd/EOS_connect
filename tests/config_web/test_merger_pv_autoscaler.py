@@ -194,6 +194,13 @@ class TestEvccAsTheCentralSource:
         )["pv_autoscaling"]
         assert pv_auto["sensor_entity_id"] == "pvEnergy"
 
+    def test_a_counter_in_any_entity_domain_is_replaced(self, store, schema):
+        """``input_number.*`` is as unreadable on EVCC as ``sensor.*``."""
+        pv_auto = self._evcc(
+            store, schema, pv_autoscaling__sensor_entity_id="input_number.pv_total"
+        )["pv_autoscaling"]
+        assert pv_auto["sensor_entity_id"] == "pvEnergy"
+
     def test_a_name_the_user_chose_is_kept(self, store, schema):
         """A site reading some other key of EVCC's state keeps it."""
         pv_auto = self._evcc(
