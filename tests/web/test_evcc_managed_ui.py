@@ -400,11 +400,13 @@ def test_and_goes_again_when_the_inverter_changes_back(evcc_page):
 
 
 def _open_wizard(page):
-    page.evaluate("() => showSetupWizard()")
-    page.wait_for_function("typeof setupWizard !== 'undefined' && !!setupWizard")
-    # show() loads the schema before it can render anything; without waiting for
-    # that, driving it to a step renders an empty one.
-    page.wait_for_function("!!setupWizard.schema && setupWizard.schema.length > 0")
+    # Waits for all of show(), not just its schema: after loading, show() still
+    # puts itself on the first step and renders it, which would undo a step the
+    # test drives the wizard to in the meantime.
+    page.evaluate("""async () => {
+            if (!setupWizard) { setupWizard = new SetupWizard(); }
+            await setupWizard.show();
+        }""")
 
 
 def _wizard_field(page, key):

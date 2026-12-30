@@ -791,17 +791,20 @@ class OptimizationInterface:
                 "dyn_override_allowed_array"
             ] = dyn_override_allowed_array
 
-        if (
-            "start_solution" in optimized_response_in
-            and len(optimized_response_in["start_solution"]) > 1
+        # EOS 0.4 sends the key with null when it has no warm start for the next run,
+        # so the value is checked, not just the key (#430).
+        start_solution = optimized_response_in.get("start_solution")
+        if start_solution and len(start_solution) > 1:
+            self.set_last_start_solution(start_solution)
+
+        # Whether the run produced a plan is told by its control arrays. The start
+        # solution stood in for them, which held while every backend sent one; EOS
+        # 0.4 answers a good plan with start_solution null, and every run would have
+        # been flagged and skipped by the control loop.
+        if not all(
+            isinstance(optimized_response_in.get(key), list)
+            for key in ("ac_charge", "dc_charge", "discharge_allowed")
         ):
-            self.set_last_start_solution(optimized_response_in["start_solution"])
-            # logger.debug(
-            #     "[OPTIMIZATION] Start solution for current hour %s:00 %s",
-            #     current_hour,
-            #     self.get_last_start_solution(),
-            # )
-        else:
             logger.error("[OPTIMIZATION] No control data in optimized response")
             response_error = True
 

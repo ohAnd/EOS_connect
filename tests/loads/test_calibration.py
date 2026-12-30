@@ -741,6 +741,34 @@ def test_unbroken_overcast_does_not_invent_a_gain():
     assert cal.solar_gain == pytest.approx(0.0, abs=1e-6)
 
 
+def test_a_store_that_may_not_learn_the_sun_leaves_it_at_zero():
+    """
+    A tank in the house sees no sunshine. A gain fitted to the PV forecast there is
+    heat from somewhere else, and spending it cancelled the tank's demand.
+    """
+    cal = ThermalCalibrator(VOLUME, SURFACE, 25.0, 3.0, learn_solar=False)
+    cal.observe_series(_simulate(
+        hours=96, step_minutes=15, medium_c=26.0, ambient_c=16.0, power_w=0.0,
+        sun=_sun))
+
+    assert cal.solar_identified is False
+    assert cal.solar_gain == pytest.approx(0.0, abs=1e-6)
+
+
+def test_a_gain_learned_before_the_rule_is_not_restored():
+    cal = ThermalCalibrator(VOLUME, SURFACE, 25.0, 3.0, learn_solar=False)
+    cal.restore({"solar_gain": 1.86})
+
+    assert cal.solar_gain == 0.0
+
+
+def test_the_state_says_whether_the_store_may_learn_the_sun():
+    """The overlay needs it to stay silent about a sun that never reaches the store."""
+    assert ThermalCalibrator(VOLUME, SURFACE, 25.0, 3.0).state()["learn_solar"] is True
+    indoors = ThermalCalibrator(VOLUME, SURFACE, 25.0, 3.0, learn_solar=False)
+    assert indoors.state()["learn_solar"] is False
+
+
 def test_the_gain_is_never_negative():
     """Sunshine does not cool a pool; a negative fit would be absorbing something else."""
     cal = _calibrator(loss=25.0)

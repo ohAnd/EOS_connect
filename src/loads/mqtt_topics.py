@@ -109,6 +109,16 @@ def _topics_for(manager, item):
         "device_class": "energy",
         "icon": "mdi:calendar-clock",
     }
+    # What the plan counts it at right now - for a modulating heat pump the power
+    # curve's figure. For display: the release decides whether it runs, its own
+    # controller how hard.
+    topics[f"{base}/planned_power_w"] = {
+        "name": f"{label} Planned Power",
+        "unit": "W",
+        "type": "sensor",
+        "device_class": "power",
+        "icon": "mdi:speedometer",
+    }
 
     if item.type in THERMAL_TYPES:
         topics[f"{base}/standby_w"] = {
@@ -259,6 +269,9 @@ def build_values(manager):
         if demand is not None:
             values[f"{base}/energy_needed_wh"] = {"value": round(demand.total_wh, 1)}
             values[f"{base}/planned_wh"] = {"value": round(sum(item.last_plan), 1)}
+            planned_now = manager.planned_power_now_w(item)
+            if planned_now is not None:
+                values[f"{base}/planned_power_w"] = {"value": planned_now}
 
             detail = demand.detail or {}
             if item.type in THERMAL_TYPES:

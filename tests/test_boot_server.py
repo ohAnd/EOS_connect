@@ -226,6 +226,7 @@ def test_index_and_assets_are_the_real_ones(boot_app):
 def test_log_routes_answer_during_boot(boot_app):
     with boot_app.test_client() as client:
         assert client.get("/logs").status_code == 200
+        assert client.get("/logs/download").status_code == 200
         alerts = client.get("/logs/alerts?startup_only=1").get_json()
         assert alerts["startup_since"] == STARTUP_SINCE
         assert client.post("/logs/clear").status_code == 200

@@ -637,7 +637,7 @@ class FroniusLegacy(BaseInverter):
                 raise RuntimeError(
                     f"[Inverter] Request {i} failed with {response.status_code}-"
                     f"{response.reason}. \n"
-                    f"\t path:{path}, \n\tparams:{params} \n\theaders {headers} \n"
+                    f"\t path:{path}, \n\tparams:{params} \n"
                     f"\tnonce {self.nonce} \n"
                     f"\tpayload {payload}"
                 )
@@ -701,7 +701,7 @@ class FroniusLegacy(BaseInverter):
 
         logger.error("[Inverter] Request failed without response after %d attempts.", max_retries)
         raise RuntimeError(
-            f"\turl:{url}, \n\tparams:{params} \n\theaders {headers} \n"
+            f"\turl:{url}, \n\tparams:{params} \n"
             f"\tnonce {self.nonce} \n"
             f"\tpayload {payload}"
         )

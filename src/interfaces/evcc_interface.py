@@ -54,6 +54,41 @@ BATTERY_HOLD_MODE_LEGACY = "hold"
 # raw loadpoint mode values understood without translation
 LEGACY_MODES = ("off", "pv", "minpv", "now")
 
+# EVCC battery modes that mean EVCC is holding or driving the battery right now.
+# "normal" and "unknown" leave it to the inverter. Names as EVCC publishes them in
+# /api/state (api.BatteryMode, lower-cased).
+EVCC_BATTERY_CONTROL_MODES = ("holddischarge", "charge", "holdcharge", "discharge")
+
+
+def evcc_battery_control(state):
+    """What EVCC itself does with the home battery, read from its state document.
+
+    EVCC can control a battery it has a Modbus or API connection to - a GEN24, a
+    Victron - on its own: lock discharge while a vehicle (or a heat pump on its
+    price limit) charges, or charge from the grid below a price limit. When EOS
+    Connect controls the same battery through the inverter, the two overwrite
+    each other, and which one wins is up to the inverter (#438).
+
+    Returns:
+        ``(mode, settings)``: the battery mode EVCC is applying right now, or None
+        while it leaves the battery alone; and the EVCC settings that make it
+        take control, as short labels - empty when none is on.
+    """
+    if not isinstance(state, dict):
+        return None, ()
+
+    mode = state.get("batteryMode")
+    if mode not in EVCC_BATTERY_CONTROL_MODES:
+        mode = None
+
+    settings = []
+    if state.get("batteryDischargeControl") is True:
+        settings.append("discharge lock while charging")
+    limit = state.get("batteryGridChargeLimit")
+    if isinstance(limit, (int, float)) and not isinstance(limit, bool):
+        settings.append(f"grid charging below {limit:g}")
+    return mode, tuple(settings)
+
 
 class EvccInterface:
     """
@@ -84,7 +119,12 @@ class EvccInterface:
     """
 
     def __init__(
-        self, url, ext_bat_mode=False, update_interval=15, on_charging_state_change=None
+        self,
+        url,
+        ext_bat_mode=False,
+        update_interval=15,
+        on_charging_state_change=None,
+        watch_battery_control=False,
     ):
         """
         Initializes the EVCC interface and starts the update service.
@@ -96,6 +136,9 @@ class EvccInterface:
             the charging state. Defaults to 15.
             on_charging_state_change (callable, optional): A callback function to be called
             when the charging state or mode changes. Defaults to None.
+            watch_battery_control (bool, optional): EOS Connect controls the battery
+            through an inverter of its own, so EVCC controlling it as well is a
+            conflict worth a warning. Defaults to False.
         """
         self.url = url
         self.last_known_charging_state = False
@@ -121,6 +164,8 @@ class EvccInterface:
         ]
         self.external_battery_mode_en = ext_bat_mode
         self.external_battery_mode = "off"  # Default mode
+        self.watch_battery_control = watch_battery_control
+        self._battery_control_reported = (None, ())  # last (mode, settings) logged
 
         # Initialize with safe defaults
         self.last_known_charging_state = False
@@ -130,6 +175,7 @@ class EvccInterface:
         self.evcc_version = None  # Placeholder for EVCC version if needed
         self.uses_new_mode_labels = False  # True once smart/alwaysCharge scheme is detected
         self._unknown_modes_warned = set()  # avoid log spam for unrecognized mode values
+        self._heating_loadpoints_logged = set()  # titles of skipped heating loadpoints
         # battery mode name for "avoid discharge"; unknown version -> assume current EVCC
         self.battery_hold_mode = BATTERY_HOLD_MODE_NEW
 
@@ -274,6 +320,28 @@ class EvccInterface:
             )
         return "off"
 
+    def __drop_heating_loadpoints(self, loadpoints):
+        """
+        Returns the loadpoints without heating devices (heat pumps, heating rods).
+
+        EVCC runs heaters as loadpoints flagged with "chargerFeatureHeating". They are
+        always connected and draw power whenever they heat, so counting them would make
+        EOS Connect see a car charging - "fast" while a smart price limit boosts them -
+        and lock the home battery for it.
+        """
+        kept = []
+        for loadpoint in loadpoints:
+            if loadpoint.get("chargerFeatureHeating", False) is True:
+                title = loadpoint.get("title", "")
+                if title not in self._heating_loadpoints_logged:
+                    self._heating_loadpoints_logged.add(title)
+                    logger.info(
+                        "[EVCC] Ignoring heating loadpoint '%s' - not a vehicle", title
+                    )
+                continue
+            kept.append(loadpoint)
+        return kept
+
     def __normalize_loadpoints(self, loadpoints):
         """
         Returns a copy of loadpoints with each "mode" translated to the legacy vocabulary.
@@ -359,7 +427,10 @@ class EvccInterface:
         """
         while not self._stop_event.is_set():
             try:
-                result = self.__get_evcc_loadpoints_vehicles()
+                data = self.__fetch_evcc_state_via_api()
+                if data and self.watch_battery_control:
+                    self.check_battery_control(data)
+                result = self.__get_evcc_loadpoints_vehicles(data)
                 if result is None:
                     # EVCC server unreachable, use last known values and continue
                     logger.warning("[EVCC] Server unreachable, using last known values")
@@ -372,7 +443,9 @@ class EvccInterface:
                     continue
 
                 loadpoints, vehicles = result
-                loadpoints = self.__normalize_loadpoints(loadpoints)
+                loadpoints = self.__normalize_loadpoints(
+                    self.__drop_heating_loadpoints(loadpoints)
+                )
                 self.__get_states_of_loadpoints(loadpoints, vehicles)
 
                 sum_states = self.__get_states_modes_of_connected_loadpoints(loadpoints)
@@ -404,8 +477,7 @@ class EvccInterface:
                     return  # Exit immediately if stop event is set
                 sleep_interval -= 1
 
-    def __get_evcc_loadpoints_vehicles(self):
-        data = self.__fetch_evcc_state_via_api()
+    def __get_evcc_loadpoints_vehicles(self, data):
         if not data or not isinstance(data.get("loadpoints"), list):
             logger.error("[EVCC] Invalid or missing loadpoints in the response.")
             return None
@@ -570,6 +642,37 @@ class EvccInterface:
                 "[EVCC] Request failed while fetching EVCC state. Error: %s.", e
             )
             return None  # Default SOC value in case of request failure
+
+    def check_battery_control(self, state):
+        """Warn once when EVCC starts controlling the battery EOS Connect controls.
+
+        Logged on a change only - the state is polled every few seconds, and a
+        warning that repeats at that rate buries everything else in the alerts
+        panel. A setting switched on in EVCC warns even while it is idle: it is
+        what takes the battery over the next time a car or heat pump charges,
+        and that is when nobody is looking.
+        """
+        mode, settings = evcc_battery_control(state)
+        if (mode, settings) == self._battery_control_reported:
+            return
+        self._battery_control_reported = (mode, settings)
+
+        if mode is None and not settings:
+            logger.info("[EVCC] EVCC no longer controls the home battery.")
+            return
+
+        what = []
+        if mode is not None:
+            what.append(f"battery mode '{mode}' active")
+        if settings:
+            what.append("enabled in EVCC: " + ", ".join(settings))
+        logger.warning(
+            "[EVCC] EVCC controls the home battery too (%s). EOS Connect controls it "
+            "through the inverter, and the two override each other - turn EVCC's "
+            "battery control off so only one system manages the battery. "
+            "| ACTION REQUIRED",
+            "; ".join(what),
+        )
 
     def set_external_battery_mode(self, mode):
         """

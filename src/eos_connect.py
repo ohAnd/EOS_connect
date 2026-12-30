@@ -26,6 +26,7 @@ from restart import RESTART
 from web_routes import register_log_routes, register_static_routes
 from config import ConfigManager
 from log_handler import MemoryLogHandler
+import log_redaction
 from startup_validator import StartupValidator
 from interface_factory import InterfaceFactory
 from constants import CURRENCY_SYMBOL_MAP, CURRENCY_MINOR_UNIT_MAP
@@ -61,12 +62,18 @@ from interfaces.state_source import (
     fetch_remote_state_details,
     needs_access_token,
 )
-from interfaces.evcc_entities import connection_for, connections_from_section
+from interfaces.evcc_entities import (
+    connection_for,
+    connections_from_section,
+    ha_entity_connection,
+)
+from interfaces.ha_services import run_service_calls
 from loads import api as loads_api
 from loads import mqtt_topics as managed_load_topics
 from interfaces import mqtt_forecast_topics
 from loads.manager import ManagedLoadManager, ManagedLoadSources
 from config_web import ConfigWebModule
+from config_web.schema import ConfigSchema
 
 # Check Python version early
 if sys.version_info < (3, 11):
@@ -107,6 +114,9 @@ basic_formatter = logging.Formatter(
 )
 streamhandler = logging.StreamHandler(sys.stdout)
 streamhandler.setFormatter(basic_formatter)
+# Before the first line is written: the patterns apply from here on, the secret
+# values join as soon as the configuration is read.
+log_redactor = log_redaction.install([streamhandler])
 logger.addHandler(streamhandler)
 logger.setLevel(LOGLEVEL)
 logger.info("[Main] Starting eos_connect - version: %s", __version__)
@@ -137,6 +147,7 @@ memory_handler = MemoryLogHandler(
     max_alerts=2000,  # Dedicated alert buffer (WARNING/ERROR/CRITICAL only)
 )
 memory_handler.setFormatter(timezone_formatter)  # Use timezone formatter for web logs
+log_redaction.install([memory_handler], log_redactor)
 logger.addHandler(memory_handler)
 logger.debug("[Main] Memory log handler initialized successfully")
 
@@ -145,6 +156,9 @@ logger.info(
     config_manager.config["time_zone"],
     LOGLEVEL,
 )
+
+_secret_schema = ConfigSchema()
+log_redactor.add_secrets(*log_redaction.secret_values(config_manager.config, _secret_schema))
 
 # Timestamp marker for startup-scoped alert filtering in the web UI.
 STARTUP_ALERTS_SINCE = datetime.now(time_zone).isoformat()
@@ -166,6 +180,13 @@ except (OSError, RuntimeError):
         "[Main] Config database startup failed — continuing with config.yaml values. "
         "Check data directory permissions and disk space."
     )
+
+# The settings database may hold tokens config.yaml does not; and a token
+# changed in the web UI is masked from the moment it is saved.
+log_redactor.add_secrets(*log_redaction.secret_values(config_manager.config, _secret_schema))
+config_web.register_hot_reload_callback(
+    log_redaction.config_change_callback(log_redactor, _secret_schema)
+)
 
 ###################################################################################################
 # Phase 1b: bind the web server, right here, before anything that can block.
@@ -514,10 +535,15 @@ mqtt_interface = interface_factory.create_mqtt_interface(
 ) or MqttInterface(config_mqtt=config_manager.config["mqtt"], on_mqtt_command=None)
 
 # EVCC interface must be created BEFORE price interface (for EVCC price source support)
+# An inverter of its own means EOS Connect controls the battery directly - EVCC doing
+# the same is then a conflict to warn about (#438). Through EVCC ("evcc") there is one
+# controller, and "default" controls nothing.
 evcc_interface = interface_factory.create_evcc_interface(
     config_manager.config.get("evcc", {}).get("url", ""),
     ext_bat_mode=config_manager.config["inverter"]["type"] == "evcc",
     critical=False,
+    watch_battery_control=config_manager.config["inverter"]["type"]
+    not in ("evcc", "default"),
 ) or EvccInterface(
     url="",
     ext_bat_mode=config_manager.config["inverter"]["type"] == "evcc",
@@ -772,6 +798,26 @@ def _managed_load_read_sensor_details(sensor):
     )
 
 
+def _managed_load_run_service_calls(steps, variables):
+    """Run a managed load's service calls against the Home Assistant it is read from."""
+    conn = ha_entity_connection(
+        *connections_from_section(config_manager.config.get("load", {}))
+    )
+    if conn is None or conn.src != "homeassistant":
+        if "" not in _managed_load_unreachable:
+            _managed_load_unreachable.add("")
+            logger.warning(
+                "[Main] a managed load has service calls configured, but no data source "
+                "is a Home Assistant that could run them "
+                "| Config: #data-source | ACTION REQUIRED"
+            )
+        return False
+    return run_service_calls(
+        conn.url, conn.access_token, steps, variables,
+        ssl_ignore=conn.ssl_ignore, label="LOADS",
+    )
+
+
 def _managed_load_base_load():
     """
     The household base load, for working out the PV surplus in each slot.
@@ -865,6 +911,7 @@ load_manager.sources = ManagedLoadSources(
     temperature_forecast=_managed_load_temperature_forecast,
     pv_counter_kwh=_managed_load_pv_counter,
     read_profile=_managed_load_read_profile,
+    run_service_calls=_managed_load_run_service_calls,
 )
 load_manager.on_release_change = publish_managed_load_release
 # The built-in optimizer places contingent loads itself, which means this module must
@@ -1657,13 +1704,19 @@ class OptimizationScheduler:
         self._immediate_run_event = threading.Event()
         self._last_avg_runtime = 120  # Initialize with a default value
         self._last_dyn_override_array = []  # Initialize override array for chart
+        self._optimization_loop_errors = LoopErrorLog(
+            logger, "[OPTIMIZATION]", "optimization loop"
+        )
         self.__start_update_service_optimization_loop()
         self._update_thread_control_loop = None
         self._stop_event_control_loop = threading.Event()
-        self._control_loop_errors = LoopErrorLog(logger, "[OPTIMIZATION]")
+        self._control_loop_errors = LoopErrorLog(
+            logger, "[OPTIMIZATION]", "control loop"
+        )
         self.__start_update_service_control_loop()
         self._update_thread_data_loop = None
         self._stop_event_data_loop = threading.Event()
+        self._data_loop_errors = LoopErrorLog(logger, "[OPTIMIZATION]", "data loop")
         self.__start_update_service_data_loop()
 
     def get_last_managed_loads(self):
@@ -1748,6 +1801,7 @@ class OptimizationScheduler:
         while not self._stop_event.is_set():
             try:
                 ran = self.__run_optimization_loop()
+                self._optimization_loop_errors.succeeded()
 
                 loop_now = datetime.now(time_zone)
                 if ran is False:
@@ -1788,6 +1842,12 @@ class OptimizationScheduler:
 
             except (requests.exceptions.RequestException, ValueError, KeyError) as e:
                 logger.error("[OPTIMIZATION] Error while updating state: %s", e)
+                actual_sleep_interval = self.update_interval  # Fallback on error
+            except Exception as e:  # pylint: disable=broad-exception-caught
+                # Like the control loop: an error this thread does not catch ends
+                # it, and no plan is made again until a restart. EOS 0.4 answering
+                # start_solution null did that (#430).
+                self._optimization_loop_errors.failed(e)
                 actual_sleep_interval = self.update_interval  # Fallback on error
 
             # Use the calculated sleep interval instead of fixed interval
@@ -2260,10 +2320,14 @@ class OptimizationScheduler:
         while not self._stop_event_data_loop.is_set():
             try:
                 self.__run_data_loop()
+                self._data_loop_errors.succeeded()
             except (requests.exceptions.RequestException, ValueError, KeyError) as e:
                 logger.error(
                     "[OPTIMIZATION] Error while running data control loop: %s", e
                 )
+            except Exception as e:  # pylint: disable=broad-exception-caught
+                # Like the control loop: an error this thread does not catch ends it.
+                self._data_loop_errors.failed(e)
             # Wait in one-second chunks so a stop is acted on at once: Event.wait()
             # returns the moment the event is set, where the time.sleep() this used
             # to call could not be woken and held the thread for the rest of it.

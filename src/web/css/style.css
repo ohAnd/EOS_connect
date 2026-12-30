@@ -314,6 +314,32 @@ body {
     transform: none;
 }
 
+/*
+ * "How this was worked out" at the foot of a managed-load card folds away. The
+ * browser's own triangle is hidden (list-style:none on the summary), which left the
+ * line looking like plain text (#452) - so it gets a chevron of its own that points
+ * right while shut and down while open.
+ */
+.ml-workings>summary::-webkit-details-marker {
+    display: none;
+}
+
+.ml-workings>summary::before {
+    content: "";
+    display: inline-block;
+    width: 0.4em;
+    height: 0.4em;
+    margin: 0 0.6em 0.15em 0.1em;
+    border-right: 2px solid currentColor;
+    border-bottom: 2px solid currentColor;
+    transform: rotate(-45deg);
+    transition: transform 0.15s ease;
+}
+
+.ml-workings[open]>summary::before {
+    transform: rotate(45deg);
+}
+
 /* One row per load: the name takes what is left after the state, and is clipped rather
    than wrapped. A wrapped name doubles the tile's height for no information. */
 .managed-load-name {

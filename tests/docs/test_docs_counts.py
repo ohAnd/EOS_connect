@@ -59,10 +59,10 @@ _TENS = {
 def spelled_number(word):
     """``"Ninety-five"`` -> 95, so the prose may keep writing numbers as words.
 
-    Only what the docs actually use: units, teens, tens, and a tens-unit pair,
-    or digits once a count passes ninety-nine. Anything else raises rather than
-    guessing, because a silently wrong parse would turn this whole module into a
-    test that always passes.
+    Only what the docs actually use: units, teens, tens, and a tens-unit pair - and
+    figures from a hundred up, where a word stops being easier to read.
+    Anything else raises rather than guessing, because a silently wrong parse
+    would turn this whole module into a test that always passes.
     """
     if word.strip().isdigit():
         return int(word)

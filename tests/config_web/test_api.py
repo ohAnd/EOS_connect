@@ -272,6 +272,60 @@ class TestConfigAPI:
         data = resp.get_json()
         assert data["password"] == "********"
 
+    def test_the_inverters_derived_token_is_masked(self, client):
+        """A Home Assistant inverter gets the data source's token copied in by the
+        merge. It has no field of its own, so the schema cannot mark it - and both
+        read routes handed out the long-lived token in clear text."""
+        resp = client.put(
+            "/api/config/",
+            data=json.dumps(
+                {
+                    "data_source.type": "homeassistant",
+                    "data_source.url": "http://ha:8123",
+                    "data_source.access_token": "ha_long_lived_token",
+                    "inverter.type": "homeassistant",
+                }
+            ),
+            content_type="application/json",
+        )
+        assert resp.status_code == 200
+        section = client.get("/api/config/section/inverter").get_json()
+        everything = client.get("/api/config/").get_json()
+        assert section["token"] == "********"
+        assert everything["inverter"]["token"] == "********"
+        assert "ha_long_lived_token" not in json.dumps(everything)
+
+    def test_a_managed_loads_token_is_masked_in_every_entry(self, client):
+        """Lists used to pass through unmasked, so ``GET /api/config/`` handed out
+        each managed load's data_token while the section route masked it."""
+        client.store.set_batch(
+            {
+                "managed_loads.0.id": "pool",
+                "managed_loads.0.name": "Pool",
+                "managed_loads.0.type": "pool_heatpump",
+                "managed_loads.0.data_token": "pool_load_secret",
+                "managed_loads.1.id": "sauna",
+                "managed_loads.1.name": "Sauna",
+                "managed_loads.1.type": "sauna",
+            }
+        )
+
+        loads = client.get("/api/config/").get_json()["managed_loads"]
+
+        assert loads[0]["data_token"] == "********"
+        assert loads[0]["name"] == "Pool"
+        assert loads[1].get("data_token", "") == ""
+        assert "pool_load_secret" not in json.dumps(loads)
+
+    def test_the_settings_page_still_reads_the_real_token(self, client):
+        """It loads from /export and saves what it read: a masked value there would be
+        written back as the token. Only the read routes mask."""
+        client.store.set("managed_loads.0.data_token", "pool_load_secret")
+
+        exported = client.get("/api/config/export").get_json()
+
+        assert exported["managed_loads.0.data_token"] == "pool_load_secret"
+
     def test_empty_password_not_masked(self, client):
         """Empty password should show as empty, not asterisks."""
         client.put(
@@ -1602,3 +1656,27 @@ class TestResolvingAConfigurationThatIsNotSavedYet:
 
     def test_an_empty_body_is_the_saved_answer(self, wizard_client):
         assert wizard_client.post("/api/config/resolved", json={}).get_json() == {}
+
+
+class TestManagedLoadContent:
+    """Fields of a managed load that are a small language of their own."""
+
+    @pytest.mark.parametrize("field, good, bad", [
+        ("setpoint_steps", "0:22, 900:22.5", "900"),
+        ("modulation_cop", "400:1.0, 1200:0.9", "400:9"),
+        ("power_curve", "base:1810, air:-109", "slope:3"),
+        ("on_release", '[{"service": "button.press", "entity_id": "button.x"}]',
+         '{"service": "button.press"}'),
+        ("on_block", [{"service": "switch.turn_off"}], '[{"entity_id": "switch.x"}]'),
+        ("on_handback", "[]", "[{"),
+    ])
+    def test_what_cannot_be_read_is_refused_on_save(self, client, field, good, bad):
+        key = f"managed_loads.0.{field}"
+        assert client.put(
+            "/api/config/", data=json.dumps({key: good}), content_type="application/json"
+        ).status_code == 200
+        response = client.put(
+            "/api/config/", data=json.dumps({key: bad}), content_type="application/json"
+        )
+        assert response.status_code == 422
+        assert response.get_json()["errors"][0]["key"] == key

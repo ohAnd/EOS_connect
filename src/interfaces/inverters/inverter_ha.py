@@ -6,11 +6,13 @@ via Home Assistant service calls. Any hardware that is controllable through HA e
 can be used as an EOS Connect inverter.
 """
 
-import json
 import logging
-import requests
 
 from ..base_inverter import BaseInverter  # pylint: disable=relative-beyond-top-level
+from ..ha_services import (  # pylint: disable=relative-beyond-top-level
+    call_service,
+    parse_service_calls,
+)
 
 logger = logging.getLogger("__main__").getChild("InverterHA")
 
@@ -101,29 +103,8 @@ class InverterHA(BaseInverter):
         return bool(self.mode_sequences.get("force_discharge"))
 
     def _parse_json_field(self, value):
-        """Parse JSON string to list, or return list as-is if already a list.
-
-        Args:
-            value: Either a JSON string or a list of service call dicts.
-
-        Returns:
-            List of service call dicts, or empty list if parsing fails.
-        """
-        if isinstance(value, list):
-            return value
-        if isinstance(value, str):
-            try:
-                parsed = json.loads(value)
-                if isinstance(parsed, list):
-                    return parsed
-                logger.warning(
-                    "[InverterHA] JSON field parsed but is not a list: %s", value
-                )
-                return []
-            except json.JSONDecodeError as e:
-                logger.error("[InverterHA] Failed to parse JSON field: %s", e)
-                return []
-        return []
+        """Parse JSON string to list, or return list as-is if already a list."""
+        return parse_service_calls(value, label="InverterHA")
 
     def _call_service(self, service_call_config: dict, variables: dict = None) -> bool:
         """
@@ -137,73 +118,10 @@ class InverterHA(BaseInverter):
         Returns:
             True if the service call succeeded, False otherwise.
         """
-        domain_service = service_call_config.get("service")
-        if not domain_service or "." not in domain_service:
-            logger.error("[InverterHA] Invalid service format: %s", domain_service)
-            return False
-
-        domain, service = domain_service.split(".", 1)
-        endpoint = f"{self.url}/api/services/{domain}/{service}"
-
-        # Prepare payload
-        payload = {}
-        if "entity_id" in service_call_config:
-            payload["entity_id"] = service_call_config["entity_id"]
-
-        # Handle data/data_template
-        data_config = service_call_config.get(
-            "data_template", service_call_config.get("data", {})
+        return call_service(
+            self.url, self.token, service_call_config, variables,
+            ssl_ignore=self.ssl_ignore, label="InverterHA",
         )
-
-        # Process templates if variables provided
-        final_data = {}
-        if variables:
-            for key, value in data_config.items():
-                final_data[key] = self._render_value(value, variables)
-        else:
-            final_data = data_config
-
-        payload.update(final_data)
-
-        try:
-            logger.debug(
-                "[InverterHA] Calling service %s with payload %s",
-                domain_service,
-                payload,
-            )
-            headers = {
-                "Authorization": f"Bearer {self.token}",
-                "Content-Type": "application/json",
-            }
-            response = requests.post(
-                endpoint, headers=headers, json=payload, timeout=10, verify=not self.ssl_ignore
-            )
-            response.raise_for_status()
-            logger.debug("[InverterHA] Service call successful")
-            return True
-        except requests.exceptions.RequestException as e:
-            logger.error(
-                "[InverterHA] Failed to call service %s: %s", domain_service, e
-            )
-            return False
-
-    @staticmethod
-    def _render_value(value, variables):
-        """
-        Fill ``{{ name }}`` placeholders in *value* from *variables*.
-
-        A value that is nothing but one placeholder becomes the variable itself
-        (an int stays an int); a placeholder inside text is replaced as text.
-        Placeholders without a variable are left as they are.
-        """
-        if not (isinstance(value, str) and "{{" in value and "}}" in value):
-            return value
-        for name, var in variables.items():
-            placeholder = "{{ " + name + " }}"
-            if value.strip() == placeholder:
-                return var
-            value = value.replace(placeholder, str(var))
-        return value
 
     def _execute_sequence(self, sequence_config, variables=None) -> bool:
         """Executes a list of service calls.

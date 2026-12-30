@@ -58,6 +58,13 @@ PROFILE_SOURCE_TIMESERIES = "timeseries"
 COVER_TYPES = (TYPE_POOL_HEATPUMP,)
 SEASON_TYPES = (TYPE_POOL_HEATPUMP,)
 
+# The lowest heat loss coefficient, in W/(m2 K), a tank indoors is believed at. The
+# general floor of 1.0 suits a pool; a foam-insulated tank sits below it - a 300 l tank
+# of energy class B loses about 2.2 W/K over 3.5 m2, which is 0.63, and class A about
+# half that. The floor also bounds a value typed in, which would otherwise be raised
+# to 1.0 without a word.
+TANK_LOSS_COEFFICIENT_MIN = 0.2
+
 
 PRESETS = {
     TYPE_POOL_HEATPUMP: {
@@ -125,6 +132,13 @@ PRESETS = {
         "label": "Hot water tank",
         "model": ThermalStorageModel,
         "ambient": AMBIENT_INDOOR,
+        # The one store with a tap: a fast fall while idle is hot water drawn, learned
+        # per hour of the day rather than spread over it as heat loss. See
+        # ThermalCalibrator.learn_draws.
+        "calibration": {
+            "learn_draws": True,
+            "loss_coefficient_min": TANK_LOSS_COEFFICIENT_MIN,
+        },
         "default_ambient_c": 18.0,
         "defaults": {
             "volume_m3": 0.3,
@@ -151,6 +165,7 @@ PRESETS = {
         "label": "Buffer tank",
         "model": ThermalStorageModel,
         "ambient": AMBIENT_INDOOR,
+        "calibration": {"loss_coefficient_min": TANK_LOSS_COEFFICIENT_MIN},
         "default_ambient_c": 18.0,
         "defaults": {
             "volume_m3": 0.8,
@@ -203,6 +218,16 @@ PRESETS = {
             # A window has to span a real change of the house, not a flicker of one
             # room: 0.2 K, against the three sensor ticks that serve a pool.
             "min_window_change_k": 0.2,
+            # Its windows move by tenths, so a loss they cannot explain is noise.
+            "prove_loss": True,
+            # And the windows cannot learn a house at all: the screed holds a run's heat
+            # back for hours, so they explained 8 % of the heat flow and the loss stayed
+            # at its guess, while the capacity was never learned in the first place. A
+            # house learns both from how well it forecast instead (house_fit).
+            "learn_capacity": True,
+            # A heat meter's COP line held to the meter's own total of the last days,
+            # defrosts included (see calibration.BALANCE_DAYS).
+            "heat_balance": True,
         },
         "defaults": {
             **building.DEFAULT_INPUTS,
@@ -249,6 +274,8 @@ PRESETS = {
             "max_runtime_hours_per_day": 0,
             "strategy": "combined",
             "ttl_minutes": 1440,
+            # Usually a program to start, and starting it twice is one time too many.
+            "actions_repeat_minutes": 0,
         },
     },
     TYPE_EXTERNAL_PROFILE: {
@@ -346,10 +373,16 @@ def build_model(entry):
             entry.get("id", "?"), entry.get("type"), ", ".join(TYPES),
         )
         return None
-    options = preset.get("calibration")
-    if options:
-        return preset["model"](entry.get("id"), entry, calibration=options)
-    return preset["model"](entry.get("id"), entry)
+    if preset["model"] is not ThermalStorageModel:
+        return preset["model"](entry.get("id"), entry)
+    # The sun is learned only where it reaches the store: outdoors. Indoors a gain
+    # fitted to the PV forecast is heat from somewhere else - see
+    # ThermalCalibrator.learn_solar. A preset's own calibration still has the last word.
+    options = {
+        "learn_solar": preset["ambient"] == AMBIENT_OUTDOOR,
+        **preset.get("calibration", {}),
+    }
+    return preset["model"](entry.get("id"), entry, calibration=options)
 
 
 def pulls_its_profile(entry):

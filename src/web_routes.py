@@ -195,6 +195,27 @@ def register_log_routes(flask_app, memory_handler, time_zone, startup_alerts_sin
             logger.error("[Web] Error retrieving logs: %s", e)
             return _json({"error": "Failed to retrieve logs"}, status=500)
 
+    @flask_app.route("/logs/download", methods=["GET"])
+    def download_logs():  # pylint: disable=unused-variable
+        """
+        The whole log buffer as a plain-text file, one record per line.
+
+        Unfiltered on purpose: it is what a user attaches to a bug report, and
+        the line that explains a problem is rarely the one a filter would keep.
+        """
+        logs = memory_handler.get_logs()
+        text = "".join(
+            f"{log.get('timestamp', '')} [{log.get('level', '')}] "
+            f"{log.get('message', '')}\n"
+            for log in logs
+        )
+        stamp = datetime.now(time_zone).strftime("%Y%m%d-%H%M%S")
+        response = Response(text, mimetype="text/plain")
+        response.headers["Content-Disposition"] = (
+            f'attachment; filename="eos_connect_{stamp}.log"'
+        )
+        return _no_store(response)
+
     @flask_app.route("/logs/alerts", methods=["GET"])
     def get_alerts():  # pylint: disable=unused-variable
         """

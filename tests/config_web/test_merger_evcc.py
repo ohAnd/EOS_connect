@@ -180,7 +180,8 @@ def test_stale_ha_sensor_names_are_prefilled_on_a_switch():
     An HA entity id fails the virtual-entity grammar, and a failed grammar check
     means the built-in default profile - silently, on a setup that looks
     configured. The prefill only claims names that are unmistakably Home
-    Assistant's ("sensor." prefix); anything else typed by a user stays.
+    Assistant's (an entity id, see is_home_assistant_entity_id); anything else
+    typed by a user stays.
     """
     result, _resolved = _run(
         EVCC_SETTINGS,
@@ -199,6 +200,24 @@ def test_stale_ha_sensor_names_are_prefilled_on_a_switch():
     # Without a consumer title configured, the additional load is dropped instead
     # of pointing somewhere wrong.
     assert result["load"]["additional_load_1_sensor"] == ""
+
+
+def test_any_entity_domain_counts_as_stale_not_only_sensor():
+    """A house load kept in a helper is as much Home Assistant's as a sensor.
+
+    The check used to be ``"sensor." in name`` - right for ``sensor.*``, right
+    by accident for ``binary_sensor.*``, and wrong for an ``input_number.*``.
+    """
+    result, _resolved = _run(
+        EVCC_SETTINGS,
+        load={
+            "source": "default",
+            "url": "",
+            "access_token": "",
+            "load_sensor": "input_number.house_load_w",
+        },
+    )
+    assert result["load"]["load_sensor"] == "group:home"
 
 
 def test_already_virtual_entities_are_kept():
@@ -245,6 +264,41 @@ def test_battery_stale_names_move_to_evcc_equivalents():
     assert result["battery"]["grid_power_sensor"] == "group:grid"
     assert result["battery"]["load_power_sensor"] == "group:home"
     assert result["battery"]["price_sensor"] == "tariff:grid"
+
+
+def test_battery_empty_names_are_filled_on_a_fresh_evcc_setup():
+    """A fresh EVCC setup starts with empty sensor names and gets EVCC's own.
+
+    The fields are EVCC-managed and read-only in the UI, so an empty name left
+    in place could never be filled - the SOC stayed at the default 5% (#437).
+    """
+    result, resolved = _run(
+        EVCC_SETTINGS,
+        battery={
+            "source": "default",
+            "url": "",
+            "access_token": "",
+            "soc_sensor": "",
+            "battery_power_sensor": "",
+            "pv_power_sensor": "",
+            "grid_power_sensor": "",
+            "load_power_sensor": "",
+            "price_sensor": "",
+        },
+    )
+    assert result["battery"]["soc_sensor"] == "battery.soc"
+    assert result["battery"]["battery_power_sensor"] == "group:battery"
+    assert result["battery"]["pv_power_sensor"] == "group:pv"
+    assert result["battery"]["grid_power_sensor"] == "group:grid"
+    assert result["battery"]["load_power_sensor"] == "group:home"
+    assert result["battery"]["price_sensor"] == "tariff:grid"
+    assert resolved["battery.soc_sensor"] == "battery.soc"
+
+
+def test_battery_missing_soc_name_is_filled():
+    """A config without the key at all gets the same EVCC reading."""
+    result, _resolved = _run(EVCC_SETTINGS, battery={"source": "default"})
+    assert result["battery"]["soc_sensor"] == "battery.soc"
 
 
 def test_battery_existing_virtual_entities_are_kept():

@@ -425,8 +425,9 @@ curl -X POST "http://localhost:8081/api/backup/import?dry_run=1" \
 
                     <h3 id="logs-api">Logs</h3>
                     <p>EOS Connect keeps a ring buffer of log records in memory and a second, smaller one for
-                        alerts. These routes read and clear those buffers; the log <em>file</em> is untouched
-                        either way.</p>
+                        alerts. These routes read and clear those buffers. There is no log file: the buffers
+                        hold the last 50&nbsp;000 records and 2&nbsp;000 alerts and start empty on every
+                        restart.</p>
 
                     <div class="scroll-x">
                         <table>
@@ -443,6 +444,12 @@ curl -X POST "http://localhost:8081/api/backup/import?dry_run=1" \
                                         (default 100), <code>since</code> (ISO timestamp).</td>
                                 </tr>
                                 <tr>
+                                    <td><code>GET /logs/download</code></td>
+                                    <td>The whole main buffer as a plain-text file, one record per line
+                                        (<code>timestamp [LEVEL] message</code>). This is what the download
+                                        button in the Logs panel fetches.</td>
+                                </tr>
+                                <tr>
                                     <td><code>GET /logs/alerts</code></td>
                                     <td>Warnings and errors only, also grouped by level with counts. Query:
                                         <code>startup_only</code>, <code>since</code>,
@@ -455,7 +462,7 @@ curl -X POST "http://localhost:8081/api/backup/import?dry_run=1" \
                                 </tr>
                                 <tr>
                                     <td><code>POST /logs/clear</code></td>
-                                    <td>Empties the main buffer.</td>
+                                    <td>Empties both buffers, the main one and the alerts.</td>
                                 </tr>
                                 <tr>
                                     <td><code>POST /logs/alerts/clear</code></td>
@@ -471,6 +478,17 @@ curl -X POST "http://localhost:8081/api/backup/import?dry_run=1" \
                         does not keep firing.</p>
 
                     <pre><code>curl -s "http://localhost:8081/logs/alerts?startup_only=true" | jq '.alert_counts'</code></pre>
+
+                    <p>Secrets do not reach these buffers, nor the add-on log on stdout. Before a line is
+                        written, the value of every password-type setting (tokens, API keys, passwords) is
+                        replaced by <code>***</code>, and so is anything shaped like a credential:
+                        <code>Bearer &hellip;</code>, an <code>Authorization</code> header, a Digest
+                        <code>response=</code>, query parameters such as <code>token=</code> or
+                        <code>api_key=</code>, and <code>user:password@</code> in a URL. Tracebacks are
+                        masked the same way. A token saved in the web UI is masked from that moment on.
+                        Values shorter than six characters and the placeholder defaults are only caught by
+                        those patterns, not by value: masking a four-digit PIN everywhere would blank out
+                        ordinary numbers.</p>
 
                     <h3 id="status-api">Status</h3>
 
@@ -975,6 +993,10 @@ mosquitto_pub -h broker -t eos_connect/control/overall_state/set -m "-2"</code><
                         latter internally so the same battery-priority logic applies either way. The dashboard
                         badge shows &ldquo;Smart&rdquo;/&ldquo;Smart+&rdquo; when talking to a 0.316.0+ instance,
                         or &ldquo;PV&rdquo;/&ldquo;Min+PV&rdquo; for older versions.</p>
+                    <p>Only charging points for cars count. A heat pump or heating rod that EVCC runs as a
+                        loadpoint (flagged <code>chargerFeatureHeating</code>) is left out, so a heater
+                        boosting on its price limit neither appears as a vehicle on the dashboard nor locks
+                        the battery as if a car were fast charging.</p>
 
                     <h3 id="openhab">openHAB</h3>
                     <p>openHAB works as a data source: set <code>data_source.type</code> to
@@ -1247,14 +1269,24 @@ python scripts/timeseries_doctor.py \
                         charging positive, some negative; some report import positive, some export positive.
                         Getting it backwards silently inverts your stored-energy costing.</p>
 
-                    <p>So EOS Connect works it out. On the first run of the battery price handler it takes the
+                    <p>So EOS Connect works it out, on every run of the battery price handler. It takes the
                         last 48 hours of battery, PV, grid and load history, tests all four sign combinations
                         against the energy balance PV + grid + battery = load, and keeps whichever produces the
-                        smallest average error. The result is cached for the session and logged, so you can
-                        confirm it:</p>
+                        smallest average error. Only moments that every one of those histories covers count:
+                        right after a Home Assistant restart a history can start at the restart, and the time
+                        before it says nothing.</p>
+
+                    <p>A battery sensor that only ever goes one way settles the battery sign by itself. A
+                        charge-power sensor that is never negative has charging positive, whatever the balance
+                        says &mdash; read the other way, it would show no charging at all. The grid sign is
+                        always left to the balance.</p>
+
+                    <p>A run with too few samples or a close call is a guess. It keeps the answer of an
+                        earlier run and is used only when there is none yet. A change is logged, so you can
+                        confirm the result:</p>
 
                     <pre><code>curl -s "http://localhost:8081/logs?limit=500" \
-  | jq -r '.logs[] | select(.message | test("Detected conventions")) | .message'</code></pre>
+  | jq -r '.logs[] | select(.message | test("Sensor conventions")) | .message'</code></pre>
 
                     <p>Detection needs battery, grid and load history to work with. Without them it falls back
                         to the common convention &mdash; charging positive, import positive &mdash; which is

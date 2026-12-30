@@ -16,12 +16,14 @@ try:  # running from src/ as a script — src/ is on sys.path
         connections_from_section,
         ha_entity_connection,
         is_evcc_reference,
+        is_home_assistant_entity_id,
     )
 except ImportError:  # imported as src.config_web (tests)
     from ..interfaces.evcc_entities import (
         connections_from_section,
         ha_entity_connection,
         is_evcc_reference,
+        is_home_assistant_entity_id,
     )
 
 from .store import ConfigStore
@@ -466,7 +468,11 @@ def _apply_evcc_virtual_entities(
 
     if evcc_now and not str(load.get("load_sensor", "") or "").strip():
         load["load_sensor"] = "group:home"
-    if evcc_now and "load_sensor" in stale and "sensor." in stale["load_sensor"]:
+    if (
+        evcc_now
+        and "load_sensor" in stale
+        and is_home_assistant_entity_id(stale["load_sensor"])
+    ):
         load["load_sensor"] = "group:home"
     if evcc_now:
         # Nothing to name for the wallbox, and naming it is actively wrong:
@@ -499,7 +505,9 @@ def _apply_evcc_battery_entities(
     result: dict, all_settings: dict[str, Any]
 ) -> dict[str, Any]:
     """
-    Switch the battery section's stale Home Assistant names to EVCC equivalents.
+    Point the battery section's sensor names at EVCC's own readings.
+
+    Stale Home Assistant names are switched, and empty names are filled.
 
     The SOC sensor moves onto the live state (``battery.soc``); the five price
     calculation sensors move onto the history groups they measure. A sensor name
@@ -517,8 +525,11 @@ def _apply_evcc_battery_entities(
     if not isinstance(battery, dict) or battery.get("source") != "evcc":
         return {}
 
+    # An empty name is filled too: a fresh EVCC setup starts with the schema's
+    # empty default, and the field is EVCC-managed - read-only in the UI - so
+    # nobody could fill it by hand (#437).
     soc = str(battery.get("soc_sensor", "") or "").strip()
-    if soc and not is_evcc_reference(soc) and not soc.startswith("battery."):
+    if not is_evcc_reference(soc) and not soc.startswith("battery."):
         battery["soc_sensor"] = "battery.soc"
 
     # The second connection is copied in by the caller, for this section and
@@ -534,7 +545,7 @@ def _apply_evcc_battery_entities(
     }
     for key, virtual in price_sensors.items():
         current = str(battery.get(key, "") or "").strip()
-        if current and not is_evcc_reference(current):
+        if not is_evcc_reference(current):
             battery[key] = virtual
 
     # Capacity is a physical fact EVCC's meter knows better than a hand-typed
@@ -593,6 +604,13 @@ def _apply_evcc_battery_entities(
             resolved[f"battery.{key}"] = battery[key]
     # Supplementary connection: computed per merge, nothing for the UI to show.
     return resolved
+
+
+# Keys the merge fills in with a credential copied from a password field. They have
+# no FieldDef of their own - the user never edits them - so nothing in the schema
+# marks them secret, and whoever masks the merged config has to be told (see
+# config_web.api._is_secret).
+DERIVED_SECRET_KEYS = frozenset({"inverter.token"})
 
 
 def _apply_inverter_data_source_injection(
@@ -769,7 +787,7 @@ def _apply_central_ha_data_source(
                 # name left from a Home Assistant setup cannot resolve there, so
                 # it is replaced rather than carried over.
                 current = str(pv_auto.get("sensor_entity_id", "") or "").strip()
-                if not current or current.startswith("sensor."):
+                if not current or is_home_assistant_entity_id(current):
                     pv_auto["sensor_entity_id"] = "pvEnergy"
                 if evcc_resolved is not None:
                     evcc_resolved["pv_autoscaling.sensor_entity_id"] = pv_auto[

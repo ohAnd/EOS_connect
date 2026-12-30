@@ -33,6 +33,15 @@ def test_thermal_types_share_one_implementation(type_name):
     assert PRESETS[type_name]["model"] is ThermalStorageModel
 
 
+@pytest.mark.parametrize("type_name", THERMAL_TYPES)
+def test_only_a_store_outdoors_learns_the_sun(type_name):
+    """Indoors no sunshine reaches the store, so the fit must not invent a gain."""
+    model = build_model({"id": "x", "type": type_name})
+    assert model.calibrator.learn_solar is uses_outdoor_ambient(type_name)
+    model.reset_calibration()
+    assert model.calibrator.learn_solar is uses_outdoor_ambient(type_name)
+
+
 @pytest.mark.parametrize("type_name", EXTERNAL_TYPES)
 def test_external_types_share_the_push_model(type_name):
     assert PRESETS[type_name]["model"] is ExternalPushModel

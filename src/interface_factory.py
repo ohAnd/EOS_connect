@@ -425,6 +425,7 @@ class InterfaceFactory:
         evcc_url: str,
         ext_bat_mode: bool,
         critical: bool = False,
+        watch_battery_control: bool = False,
     ):
         """
         Create EvccInterface with error handling.
@@ -432,6 +433,8 @@ class InterfaceFactory:
         Args:
             evcc_url: EVCC URL
             ext_bat_mode: Extended battery mode flag
+            watch_battery_control: Warn when EVCC controls the battery EOS Connect
+                controls through its own inverter
             critical: Whether interface is critical (non-critical by default)
             
         Returns:
@@ -455,6 +458,7 @@ class InterfaceFactory:
                 ext_bat_mode=ext_bat_mode,
                 update_interval=10,
                 on_charging_state_change=None,
+                watch_battery_control=watch_battery_control,
             ),
         )
 

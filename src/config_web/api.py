@@ -25,7 +25,7 @@ from .schema import (
     REMOTE_DATA_SOURCE_TYPES,
 )
 from .entity_probe import probe_entity
-from .merger import central_connections
+from .merger import DERIVED_SECRET_KEYS, central_connections
 
 try:  # running from src/ as a script — src/ is on sys.path
     from interfaces.evcc_entities import (
@@ -37,6 +37,16 @@ except ImportError:  # imported as src.config_web (tests)
         connection_for,
         ha_entity_connection,
     )
+try:  # running from src/ - src/ is on sys.path
+    from interfaces.ha_services import service_calls_error
+    from loads.actions import setpoint_steps_error
+    from loads.modulation import validate_modulation_text
+    from loads.power_curve import validate_power_curve_text
+except ImportError:  # imported as src.config_web (tests)
+    from ..interfaces.ha_services import service_calls_error
+    from ..loads.actions import setpoint_steps_error
+    from ..loads.modulation import validate_modulation_text
+    from ..loads.power_curve import validate_power_curve_text
 from .timeseries_probe import probe
 
 try:  # running from src/ as a script — src/ is on sys.path
@@ -1714,10 +1724,25 @@ def _validate_updates(data: dict) -> list[dict]:
             continue
 
         err = _validate_single(field_def, value)
+        if not err and field_def.key in _CONTENT_VALIDATORS:
+            err = _CONTENT_VALIDATORS[field_def.key](value)
         if err:
             errors.append({"key": key, "error": err})
 
     return errors
+
+
+# Fields whose value is a small language of its own: checked for content after the
+# schema checks pass. Keyed by schema key; each takes the value and returns what is
+# wrong with it, or ''.
+_CONTENT_VALIDATORS = {
+    "managed_loads.power_curve": validate_power_curve_text,
+    "managed_loads.modulation_cop": validate_modulation_text,
+    "managed_loads.setpoint_steps": setpoint_steps_error,
+    "managed_loads.on_release": service_calls_error,
+    "managed_loads.on_block": service_calls_error,
+    "managed_loads.on_handback": service_calls_error,
+}
 
 
 def _is_empty(value) -> bool:
@@ -1835,6 +1860,18 @@ def _coerce_value(field_def, value):
     return value
 
 
+def _is_secret(full_key: str) -> bool:
+    """Whether the merged config's *full_key* holds a credential the API must not show.
+
+    A schema field of type ``password``, or one of the keys the merge derives from
+    such a field (``inverter.token`` is the data source's access token).
+    """
+    if full_key in DERIVED_SECRET_KEYS:
+        return True
+    field_def = _schema.get(full_key)
+    return bool(field_def and field_def.field_type == "password")
+
+
 def _mask_passwords(config: dict, prefix: str = "") -> dict:
     """Recursively mask password fields in a nested config dict."""
     result = {}
@@ -1843,13 +1880,18 @@ def _mask_passwords(config: dict, prefix: str = "") -> dict:
         if isinstance(value, dict):
             result[key] = _mask_passwords(value, full_key)
         elif isinstance(value, list):
-            result[key] = value
+            # A list section holds one dict per entry, and its schema keys carry no
+            # index: managed_loads.0.data_token is the field managed_loads.data_token.
+            # Nothing that saves reads this route - the settings page and the wizard
+            # load from /export - so a masked entry never travels back into the store.
+            result[key] = [
+                _mask_passwords(entry, full_key) if isinstance(entry, dict) else entry
+                for entry in value
+            ]
+        elif _is_secret(full_key):
+            result[key] = "********" if value else ""
         else:
-            field_def = _schema.get(full_key)
-            if field_def and field_def.field_type == "password":
-                result[key] = "********" if value else ""
-            else:
-                result[key] = value
+            result[key] = value
     return result
 
 
@@ -1865,8 +1907,7 @@ def _mask_passwords_flat(data: dict, section: str = "") -> dict:
     result = {}
     for key, value in data.items():
         lookup_key = key if "." in key else f"{section}.{key}" if section else key
-        field_def = _schema.get(lookup_key)
-        if field_def and field_def.field_type == "password":
+        if _is_secret(lookup_key):
             result[key] = "********" if value else ""
         else:
             result[key] = value

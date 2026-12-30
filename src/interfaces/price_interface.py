@@ -1917,10 +1917,13 @@ class PriceInterface(ForecastMetadataMixin):
             )
             return []
         except requests.exceptions.RequestException as e:
+            # Not str(e): requests puts the full URL into it, and the token is a
+            # query parameter of that URL.
+            status = getattr(getattr(e, "response", None), "status_code", None)
             logger.warning(
-                "[PRICE-IF] Energyforecast.de request failed (%s): %s",
+                "[PRICE-IF] Energyforecast.de request failed (%s%s)",
                 type(e).__name__,
-                str(e),
+                f", HTTP {status}" if status else "",
             )
             return []
 
