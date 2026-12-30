@@ -261,6 +261,22 @@ class TestItProbesTheConnectionTheSectionActuallyUses:
         assert args.args[0] == "homeassistant"
         assert args.args[2] == "http://ha.local:8123"
 
+    def test_an_openhab_item_is_probed_from_an_openhab_supplementary(self, client):
+        """Undotted like EVCC's ``pvEnergy`` - beside openHAB it is an item."""
+        args = self._probe_args(
+            client,
+            {
+                "key": "managed_loads.circuit_sensor",
+                "managed_loads.circuit_sensor": "WP_Kreis_HK1_aktiv",
+                **self.EVCC_CENTRAL,
+                "data_source.supplementary_type": "openhab",
+                "data_source.supplementary_url": "http://openhab.local:8080",
+            },
+        )
+
+        assert args.args[0] == "openhab"
+        assert args.args[2] == "http://openhab.local:8080"
+
     def test_an_evcc_state_key_is_still_probed_from_evcc_itself(self, client):
         """The fix only widens the entity-id shape test, nothing else."""
         args = self._probe_args(

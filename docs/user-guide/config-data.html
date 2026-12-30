@@ -165,7 +165,10 @@
                         EVCC meters that appliance, or an ordinary Home Assistant / openHAB entity
                         id when it does not. The name decides where it is read from &mdash; an entity
                         id goes to the supplementary data source below. Without one configured the
-                        sensor is simply not read, and the log says so once.</p>
+                        sensor is simply not read, and the log says so once. With an openHAB
+                        supplementary source, a plain item name such as <code>Heatpump_Power</code>
+                        goes there too; only EVCC's own <code>pvEnergy</code>, <code>pvPower</code>
+                        and <code>homePower</code> stay with EVCC.</p>
                     <p><strong>The supplementary data source.</strong> A few things are not EVCC's
                         to give: the optional battery temperature, an inverter you control
                         <em>through Home Assistant</em> (<code>inverter.type</code> set to

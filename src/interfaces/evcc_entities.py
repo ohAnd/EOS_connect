@@ -95,68 +95,97 @@ def evcc_entity_parts(name):
 
 # Home Assistant entity ids and EVCC state keys are dotted in exactly the same
 # way, so only the domain tells them apart: ``sensor.house_power`` is an entity
-# id, ``battery.soc`` is a path into EVCC's state document. Curated to the
-# domains these settings read - no EVCC state key starts with one of them, while
-# a binary_sensor, switch, input_boolean or select is as unmistakable as sensor.
-# used to be. A custom integration outside the list keeps answering False here;
-# extend it when one bites.
-_HA_ENTITY_DOMAINS = (
-    "alarm_control_panel",
-    "air_quality",
-    "automation",
-    "binary_sensor",
-    "button",
-    "calendar",
-    "camera",
-    "climate",
-    "cover",
-    "datetime",
-    "device_tracker",
-    "event",
-    "fan",
-    "group",
-    "humidifier",
-    "image",
-    "input_boolean",
-    "input_button",
-    "input_datetime",
-    "input_number",
-    "input_select",
-    "input_text",
-    "light",
-    "lock",
-    "media_player",
-    "number",
-    "person",
-    "remote",
-    "scene",
-    "script",
-    "select",
-    "sensor",
-    "siren",
-    "switch",
-    "time",
-    "todo",
-    "update",
-    "valve",
-    "vacuum",
-    "water_heater",
-    "weather",
+# id, ``battery.soc`` is a path into EVCC's state document.
+#
+# An entity id's domain is one of Home Assistant's own entity domains - its
+# entity platforms plus the helpers and core domains that hold state.
+# Integrations, custom ones included, put their entities *into* these domains
+# rather than adding new ones, so this is Home Assistant's list, not one per
+# installation. What can be missing is a domain Home Assistant adds later: until
+# it is added here, a name in it is routed like an EVCC state key, and its Test
+# says EVCC has no such key - visible, not silent.
+#
+# None of them may be a top-level key of EVCC's state document;
+# test_no_domain_shadows_an_evcc_state_key pins that for the keys read here.
+_HA_ENTITY_DOMAINS = frozenset(
+    {
+        # entity platforms
+        "ai_task",
+        "air_quality",
+        "alarm_control_panel",
+        "assist_satellite",
+        "binary_sensor",
+        "button",
+        "calendar",
+        "camera",
+        "climate",
+        "conversation",
+        "cover",
+        "date",
+        "datetime",
+        "device_tracker",
+        "event",
+        "fan",
+        "geo_location",
+        "humidifier",
+        "image",
+        "image_processing",
+        "lawn_mower",
+        "light",
+        "lock",
+        "media_player",
+        "notify",
+        "number",
+        "remote",
+        "scene",
+        "select",
+        "sensor",
+        "siren",
+        "stt",
+        "switch",
+        "text",
+        "time",
+        "todo",
+        "tts",
+        "update",
+        "vacuum",
+        "valve",
+        "wake_word",
+        "water_heater",
+        "weather",
+        # helpers and core domains that hold state
+        "automation",
+        "counter",
+        "group",
+        "input_boolean",
+        "input_button",
+        "input_datetime",
+        "input_number",
+        "input_select",
+        "input_text",
+        "person",
+        "schedule",
+        "script",
+        "sun",
+        "timer",
+        "zone",
+    }
 )
 
 
 def is_home_assistant_entity_id(name) -> bool:
     """Whether *name* is shaped like a Home Assistant entity id.
 
-    ``<known-domain>.<rest>`` - the shape that answers from ``/api/states``
-    rather than from inside EVCC's state document. Deliberately generous about
-    the slug - an empty one still counts, because ``ha_entity_connection`` uses
-    ``sensor.`` itself as the name it asks the rule about.
+    ``<domain>.<object_id>`` with one of Home Assistant's entity domains - the
+    shape that answers from ``/api/states`` rather than from inside EVCC's state
+    document. The object id is not checked: a half-typed ``binary_sensor.`` is
+    still meant for Home Assistant, and sending it to EVCC would only answer
+    that EVCC has no such key.
     """
     if not name or not isinstance(name, str):
         return False
-    parts = name.strip().split(".", 1)
-    return len(parts) == 2 and parts[0] in _HA_ENTITY_DOMAINS
+    domain, dot, _ = name.strip().partition(".")
+    return bool(dot) and domain in _HA_ENTITY_DOMAINS
 
 
 def is_evcc_state_key(name) -> bool:
@@ -168,6 +197,10 @@ def is_evcc_state_key(name) -> bool:
     ``sensor.`` was only ever the one such prefix this knew, so a binary_sensor
     circuit gate was served to the EVCC connection - which has no such key in
     its state document - and read back as nothing at all, forever.
+
+    Shape only, so an undotted openHAB item name answers True here as well;
+    ``connection_for`` settles that one, because only it knows whether an
+    openHAB connection is there to answer it.
     """
     if not name or not isinstance(name, str):
         return False
@@ -237,6 +270,36 @@ class Connection(namedtuple("Connection", "src url access_token ssl_ignore")):
         )
 
 
+# The undotted keys of EVCC's state document that EOS Connect reads or fills in:
+# ``pvEnergy`` is the PV auto-scaling counter the merger sets, ``pvPower`` and
+# ``homePower`` are what state_source reads for ``group:pv`` and ``group:home``.
+# An openHAB item name is undotted too, so beside an openHAB connection these are
+# the only undotted names EVCC keeps; see is_openhab_item_name.
+_EVCC_UNDOTTED_STATE_KEYS = frozenset({"pvEnergy", "pvPower", "homePower"})
+
+
+def is_openhab_item_name(name) -> bool:
+    """Whether *name*, on an EVCC site with openHAB beside it, is an openHAB item.
+
+    openHAB item names are letters, digits and underscores - never a dot, never
+    a colon - so a dotted name is EVCC's or Home Assistant's and a colon makes
+    it an EVCC reference. What is left is undotted, and EVCC's own undotted keys
+    look exactly the same: those listed in ``_EVCC_UNDOTTED_STATE_KEYS`` stay
+    with EVCC, every other one is an item. A key EVCC has but the list lacks
+    goes to openHAB then, and its Test says openHAB has no such item - visible,
+    not silent.
+    """
+    if not name or not isinstance(name, str):
+        return False
+    stripped = name.strip()
+    return (
+        bool(stripped)
+        and "." not in stripped
+        and ":" not in stripped
+        and stripped not in _EVCC_UNDOTTED_STATE_KEYS
+    )
+
+
 def evcc_serves_live(name) -> bool:
     """Whether EVCC itself answers *name* in a live read.
 
@@ -260,16 +323,24 @@ def connection_for(name, primary, supplementary, evcc_serves=evcc_serves_live):
     not, one required the supplementary URL and one did not, and the config UI's
     Test button once probed a host nothing read from.
 
+    With openHAB as the second connection the shape alone cannot decide an
+    undotted name - ``pvEnergy`` and ``Heatpump_Power`` look alike - so
+    ``is_openhab_item_name`` does, before EVCC is asked.
+
     Args:
-        name: The entity as configured - an EVCC reference, a live state key, or
-            a Home Assistant entity id.
+        name: The entity as configured - an EVCC reference, a live state key, a
+            Home Assistant entity id or an openHAB item name.
         primary: The configured data source connection.
         supplementary: The second connection, or None when none is configured.
         evcc_serves: Which names EVCC answers in this context. Live reads take
             the default; a history fetch passes ``is_evcc_reference``, because
             a state key has no history series behind it.
     """
-    if getattr(primary, "src", "") != "evcc" or evcc_serves(name):
+    if getattr(primary, "src", "") != "evcc":
+        return primary
+    if getattr(supplementary, "src", "") == "openhab" and is_openhab_item_name(name):
+        return supplementary
+    if evcc_serves(name):
         return primary
     return supplementary
 
@@ -282,8 +353,14 @@ def ha_entity_connection(primary, supplementary):
     shape EVCC never serves, whatever the id says. So the question is not which
     name was configured but which connection speaks that protocol at all, and
     the answer is the supplementary one on an EVCC site.
+
+    Decided on the source rather than by asking ``connection_for`` about a
+    made-up ``sensor.`` name: that kept this answer hostage to how generous the
+    entity-id shape test happened to be.
     """
-    return connection_for("sensor.", primary, supplementary)
+    if getattr(primary, "src", "") == "evcc":
+        return supplementary
+    return primary
 
 
 def connections_from_section(section):

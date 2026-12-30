@@ -16,12 +16,14 @@ try:  # running from src/ as a script — src/ is on sys.path
         connections_from_section,
         ha_entity_connection,
         is_evcc_reference,
+        is_home_assistant_entity_id,
     )
 except ImportError:  # imported as src.config_web (tests)
     from ..interfaces.evcc_entities import (
         connections_from_section,
         ha_entity_connection,
         is_evcc_reference,
+        is_home_assistant_entity_id,
     )
 
 from .store import ConfigStore
@@ -466,7 +468,11 @@ def _apply_evcc_virtual_entities(
 
     if evcc_now and not str(load.get("load_sensor", "") or "").strip():
         load["load_sensor"] = "group:home"
-    if evcc_now and "load_sensor" in stale and "sensor." in stale["load_sensor"]:
+    if (
+        evcc_now
+        and "load_sensor" in stale
+        and is_home_assistant_entity_id(stale["load_sensor"])
+    ):
         load["load_sensor"] = "group:home"
     if evcc_now:
         # Nothing to name for the wallbox, and naming it is actively wrong:
@@ -781,7 +787,7 @@ def _apply_central_ha_data_source(
                 # name left from a Home Assistant setup cannot resolve there, so
                 # it is replaced rather than carried over.
                 current = str(pv_auto.get("sensor_entity_id", "") or "").strip()
-                if not current or current.startswith("sensor."):
+                if not current or is_home_assistant_entity_id(current):
                     pv_auto["sensor_entity_id"] = "pvEnergy"
                 if evcc_resolved is not None:
                     evcc_resolved["pv_autoscaling.sensor_entity_id"] = pv_auto[

@@ -180,7 +180,8 @@ def test_stale_ha_sensor_names_are_prefilled_on_a_switch():
     An HA entity id fails the virtual-entity grammar, and a failed grammar check
     means the built-in default profile - silently, on a setup that looks
     configured. The prefill only claims names that are unmistakably Home
-    Assistant's ("sensor." prefix); anything else typed by a user stays.
+    Assistant's (an entity id, see is_home_assistant_entity_id); anything else
+    typed by a user stays.
     """
     result, _resolved = _run(
         EVCC_SETTINGS,
@@ -199,6 +200,24 @@ def test_stale_ha_sensor_names_are_prefilled_on_a_switch():
     # Without a consumer title configured, the additional load is dropped instead
     # of pointing somewhere wrong.
     assert result["load"]["additional_load_1_sensor"] == ""
+
+
+def test_any_entity_domain_counts_as_stale_not_only_sensor():
+    """A house load kept in a helper is as much Home Assistant's as a sensor.
+
+    The check used to be ``"sensor." in name`` - right for ``sensor.*``, right
+    by accident for ``binary_sensor.*``, and wrong for an ``input_number.*``.
+    """
+    result, _resolved = _run(
+        EVCC_SETTINGS,
+        load={
+            "source": "default",
+            "url": "",
+            "access_token": "",
+            "load_sensor": "input_number.house_load_w",
+        },
+    )
+    assert result["load"]["load_sensor"] == "group:home"
 
 
 def test_already_virtual_entities_are_kept():
