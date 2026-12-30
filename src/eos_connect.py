@@ -528,10 +528,15 @@ mqtt_interface = interface_factory.create_mqtt_interface(
 ) or MqttInterface(config_mqtt=config_manager.config["mqtt"], on_mqtt_command=None)
 
 # EVCC interface must be created BEFORE price interface (for EVCC price source support)
+# An inverter of its own means EOS Connect controls the battery directly - EVCC doing
+# the same is then a conflict to warn about (#438). Through EVCC ("evcc") there is one
+# controller, and "default" controls nothing.
 evcc_interface = interface_factory.create_evcc_interface(
     config_manager.config.get("evcc", {}).get("url", ""),
     ext_bat_mode=config_manager.config["inverter"]["type"] == "evcc",
     critical=False,
+    watch_battery_control=config_manager.config["inverter"]["type"]
+    not in ("evcc", "default"),
 ) or EvccInterface(
     url="",
     ext_bat_mode=config_manager.config["inverter"]["type"] == "evcc",

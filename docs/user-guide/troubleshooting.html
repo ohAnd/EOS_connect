@@ -337,6 +337,30 @@ KeyError: 0</code></pre>
                             successful run has stored a price curve. If it persists, check that
                             energyforecast.de is reachable from the container.</p>
 
+                        <h3 id="tb-evcc-battery-control">The battery ignores EOS Connect while EVCC runs</h3>
+                        <p><strong>What you see:</strong> EOS Connect reports <em>Charge from
+                                Grid</em>, but the battery does not charge &mdash; or it charges or
+                            holds at times EOS Connect did not plan. The alerts panel shows:</p>
+                        <pre><code>[EVCC] EVCC controls the home battery too (battery mode 'holddischarge' active;
+  enabled in EVCC: discharge lock while charging, grid charging below 0.25). ...</code></pre>
+                        <p>EVCC can control the battery of an inverter it is connected to on its own,
+                            and with an inverter configured here EOS Connect controls the same battery
+                            through it. Two systems then write to one battery, and the inverter decides
+                            which one wins. EVCC takes over in two situations: its discharge lock holds
+                            the battery while a vehicle charges &mdash; a heat pump boosting on its price
+                            limit counts as one &mdash; and its grid charging price limit charges the
+                            battery whenever the price drops below it. Both are easy to forget, and
+                            both mostly act at night.</p>
+                        <p><strong>Fix:</strong> let EOS Connect be the only one controlling the
+                            battery. In EVCC, click the battery line on the main page; in the
+                            <em>Home Battery</em> dialog, untick <em>Prevent home battery discharge in
+                                fast mode and during planned charging</em> under <em>Battery usage</em>,
+                            and remove the price limit under <em>Grid charging</em>. The alert names the
+                            settings it found switched on, and EOS Connect logs once when EVCC no
+                            longer controls the battery. If you want EVCC to keep control instead, set
+                            the inverter type to <code>evcc</code>: EOS Connect then steers the battery
+                            through EVCC, and there is nothing to override.</p>
+
                         <h3 id="tb-waiting-for-input">"Waiting for input data" after a start</h3>
                         <p><strong>Symptom:</strong> right after a start the dashboard shows
                             <em>Waiting for input data</em> instead of the chart: a list of the

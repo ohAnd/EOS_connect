@@ -13,6 +13,7 @@ from src.interfaces import evcc_interface as evcc_module
 from src.interfaces.evcc_interface import (
     EvccInterface,
     NEW_MODE_API_MIN_VERSION,
+    evcc_battery_control,
     HOLDDISCHARGE_MIN_VERSION,
 )
 
@@ -290,3 +291,117 @@ def test_only_heating_loadpoints_fall_back_to_the_safe_default(evcc_interface):
     details = evcc_interface.get_current_detail_data()
     assert len(details) == 1
     assert details[0]["connected"] is False
+
+
+# --- EVCC controlling the battery EOS Connect controls (#438) -------------------
+
+# What EVCC reported on the site in #438: a heat pump boosting on its price limit
+# made EVCC lock the GEN24's discharge, and a forgotten price limit let it charge
+# the battery from the grid - both while EOS Connect drove the same battery.
+STATE_438 = {
+    "batteryMode": "holddischarge",
+    "batteryDischargeControl": True,
+    "batteryGridChargeLimit": 0.25,
+    "loadpoints": [],
+}
+
+
+@pytest.mark.parametrize(
+    "state, expected",
+    [
+        (
+            STATE_438,
+            (
+                "holddischarge",
+                ("discharge lock while charging", "grid charging below 0.25"),
+            ),
+        ),
+        ({"batteryMode": "charge"}, ("charge", ())),
+        ({"batteryMode": "normal", "batteryDischargeControl": True},
+         (None, ("discharge lock while charging",))),
+        ({"batteryMode": "normal", "batteryGridChargeLimit": None}, (None, ())),
+        ({"batteryMode": "unknown", "batteryDischargeControl": False}, (None, ())),
+        ({"batteryMode": "somethingnew"}, (None, ())),
+        ({"batteryGridChargeLimit": True}, (None, ())),
+        ({}, (None, ())),
+        (None, (None, ())),
+    ],
+)
+def test_what_evcc_does_with_the_battery(state, expected):
+    assert evcc_battery_control(state) == expected
+
+
+def _warnings(caplog):
+    return [r for r in caplog.records if r.levelname == "WARNING"]
+
+
+def test_evcc_taking_the_battery_is_warned_about_once(evcc_interface, caplog):
+    """Polled every few seconds - the alert must not repeat at that rate."""
+    with caplog.at_level("INFO"):
+        for _ in range(3):
+            evcc_interface.check_battery_control(STATE_438)
+
+    warnings = _warnings(caplog)
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert "holddischarge" in message
+    assert "discharge lock while charging" in message
+    assert "grid charging below 0.25" in message
+    # The alerts panel marks it as needing the user's hand.
+    assert "| ACTION REQUIRED" in message
+
+
+def test_a_setting_switched_on_warns_while_idle(evcc_interface, caplog):
+    """The forgotten price limit in #438 bit only at night - say so by day."""
+    with caplog.at_level("INFO"):
+        evcc_interface.check_battery_control(
+            {"batteryMode": "normal", "batteryGridChargeLimit": 0.25}
+        )
+    assert len(_warnings(caplog)) == 1
+
+
+def test_a_change_warns_again_and_the_end_is_logged(evcc_interface, caplog):
+    with caplog.at_level("INFO"):
+        evcc_interface.check_battery_control({"batteryMode": "holddischarge"})
+        evcc_interface.check_battery_control({"batteryMode": "charge"})
+        evcc_interface.check_battery_control({"batteryMode": "normal"})
+
+    assert len(_warnings(caplog)) == 2
+    assert any(
+        "no longer controls" in r.getMessage()
+        for r in caplog.records
+        if r.levelname == "INFO"
+    )
+
+
+def test_a_clean_evcc_says_nothing(evcc_interface, caplog):
+    with caplog.at_level("INFO"):
+        evcc_interface.check_battery_control({"batteryMode": "normal"})
+    assert not [r for r in caplog.records if "[EVCC] EVCC" in r.getMessage()]
+
+
+def _run_one_poll(interface, monkeypatch, state):
+    """One pass of the polling loop against *state*, then stop."""
+    interface.update_interval = 0
+
+    def fetch():
+        interface._stop_event.set()
+        return state
+
+    monkeypatch.setattr(interface, "_EvccInterface__fetch_evcc_state_via_api", fetch)
+    interface._update_charging_state_loop()
+
+
+def test_the_poll_checks_the_battery_when_eos_controls_it(monkeypatch, caplog):
+    interface = EvccInterface(PLACEHOLDER_URL, watch_battery_control=True)
+    with caplog.at_level("INFO"):
+        _run_one_poll(interface, monkeypatch, STATE_438)
+    assert len(_warnings(caplog)) == 1
+
+
+def test_the_poll_leaves_it_alone_when_evcc_is_the_controller(monkeypatch, caplog):
+    """Inverter type evcc or display only: one controller, nothing to warn about."""
+    interface = EvccInterface(PLACEHOLDER_URL)
+    with caplog.at_level("INFO"):
+        _run_one_poll(interface, monkeypatch, STATE_438)
+    assert not _warnings(caplog)
