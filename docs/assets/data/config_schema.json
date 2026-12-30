@@ -3077,7 +3077,8 @@
       "level": "expert",
       "description": "Run Victron PV priority continuously for testing with live DC PV from GX register 850. Log live load, measured PV, and calculated phase setpoints. Disable all Victron register writes while this option is enabled.",
       "labels": [
-        "restart_required"
+        "restart_required",
+        "experimental"
       ],
       "help_url": "config-battery.html#victron-pv-priority",
       "validation": {},
@@ -3100,7 +3101,8 @@
       "level": "standard",
       "description": "Minimum plausible live household load in watts for Victron PV priority.",
       "labels": [
-        "restart_required"
+        "restart_required",
+        "experimental"
       ],
       "help_url": "config-battery.html#victron-pv-priority",
       "validation": {
@@ -3125,7 +3127,8 @@
       "level": "standard",
       "description": "Maximum plausible live household load in watts for Victron PV priority. Must be greater than the minimum. Out-of-range samples are discarded.",
       "labels": [
-        "restart_required"
+        "restart_required",
+        "experimental"
       ],
       "help_url": "config-battery.html#victron-pv-priority",
       "validation": {

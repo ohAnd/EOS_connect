@@ -167,7 +167,14 @@
                     </ul>
                     <p>Charging from the grid uses external control with every setting.</p>
 
-                    <h4 id="victron-pv-priority">Victron: PV priority</h4>
+                    <h4 id="victron-pv-priority">Victron: PV priority
+                        <span class="badge badge-experimental"><i class="fas fa-flask"
+                                aria-hidden="true"></i>experimental</span></h4>
+                    <p><strong>Experimental:</strong> the dry run has been checked on a real GX, but
+                        the hold itself has not yet regulated with real DC PV surplus. Start with
+                        <code>inverter.victron_pv_priority_dry_run</code> (below) on a sunny day and
+                        compare its <em>DRY RUN</em> lines with what the GX shows before you let it
+                        write. Feedback from a live system is welcome in an issue.</p>
                     <p><code>pv_priority</code> saves the current ESS mode before switching to External
                         Control. If EOS Connect cannot verify the switch, or the GX leaves External
                         Control during the hold, the log warns (<em>PV priority cannot hold</em>).</p>

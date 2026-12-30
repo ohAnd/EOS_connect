@@ -2525,7 +2525,7 @@ _ALL_FIELDS: list[FieldDef] = [
             "and calculated phase setpoints. Disable all Victron "
             "register writes while this option is enabled."
         ),
-        labels=["restart_required"],
+        labels=["restart_required", "experimental"],
         help_url="config-battery.html#victron-pv-priority",
         depends_on={
             "inverter.type": ["victron"],
@@ -2540,7 +2540,7 @@ _ALL_FIELDS: list[FieldDef] = [
         section="inverter",
         level="standard",
         description="Minimum plausible live household load in watts for Victron PV priority.",
-        labels=["restart_required"],
+        labels=["restart_required", "experimental"],
         help_url="config-battery.html#victron-pv-priority",
         validation={"min": 0},
         depends_on={
@@ -2559,7 +2559,7 @@ _ALL_FIELDS: list[FieldDef] = [
             "Maximum plausible live household load in watts for Victron PV priority. "
             "Must be greater than the minimum. Out-of-range samples are discarded."
         ),
-        labels=["restart_required"],
+        labels=["restart_required", "experimental"],
         help_url="config-battery.html#victron-pv-priority",
         validation={"min": 1},
         depends_on={
